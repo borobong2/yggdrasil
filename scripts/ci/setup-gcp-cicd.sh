@@ -6,7 +6,8 @@
 #   CLOUDSDK_ACTIVE_CONFIG_NAME=personal scripts/ci/setup-gcp-cicd.sh <PROJECT_ID>      # apply (owner, after approval)
 #
 # Creates: Workload Identity pool/provider (only borobong2/yggdrasil, refs/heads/main, environment production),
-# deploy SA with run.developer + artifactregistry.writer (repo) + serviceAccountUser (runtime SA only),
+# deploy SA with run.developer (service only) + jobsExecutor/viewer (backup job only) + artifactregistry.writer (repo)
+# + serviceAccountUser (runtime SA only),
 # backup bucket + backup SA + Cloud Run Job running scripts/backup/cloud-run-backup.sh.
 # Prereq: scripts/deploy.sh has run once (service, AR repo, runtime SA, DATABASE_URL secret exist).
 set -euo pipefail
@@ -68,8 +69,8 @@ g iam service-accounts describe "$deploy_sa" >/dev/null 2>&1 \
   || g iam service-accounts create "$DEPLOY_SA" --display-name "Yggdrasil GitHub deploy"
 g iam service-accounts add-iam-policy-binding "$deploy_sa" --role roles/iam.workloadIdentityUser \
   --member "principalSet://iam.googleapis.com/$pool_path/attribute.repository/$GITHUB_REPO" >/dev/null
-# Deploy revisions, move traffic, execute the backup job.
-g projects add-iam-policy-binding "$PROJECT_ID" --member "serviceAccount:$deploy_sa" --role roles/run.developer --condition None >/dev/null
+# Deploy revisions and move traffic on this one service (not project-wide).
+g run services add-iam-policy-binding "$SERVICE" --region "$REGION" --member "serviceAccount:$deploy_sa" --role roles/run.developer >/dev/null
 # Push images to this one repository.
 g artifacts repositories add-iam-policy-binding "$REPO" --location "$REGION" --member "serviceAccount:$deploy_sa" \
   --role roles/artifactregistry.writer >/dev/null
@@ -102,6 +103,10 @@ else
     --add-volume "name=backup,type=cloud-storage,bucket=$BUCKET" --add-volume-mount volume=backup,mount-path=/backup \
     --max-retries 0 --task-timeout 900s --cpu 1 --memory 1Gi
 fi
+# Deploy SA may only start the backup job and watch its execution (jobsExecutor lacks run.executions.get for --wait).
+for role in roles/run.jobsExecutor roles/run.viewer; do
+  g run jobs add-iam-policy-binding "$BACKUP_JOB" --region "$REGION" --member "serviceAccount:$deploy_sa" --role "$role" >/dev/null
+done
 
 cat <<EOF
 

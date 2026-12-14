@@ -10,6 +10,12 @@ on:
 
 permissions: {}
 
+# Whole runs are serialized (verify → preflight → deploy), so the HEAD check in preflight is not followed by a wait
+# in which another run could deploy. Never cancelled mid-way; a newer pending run replaces an older pending one.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
 jobs:
   verify:
     uses: ./.github/workflows/ci.yml
@@ -45,7 +51,8 @@ jobs:
         if: steps.config.outputs.ready == 'true'
         with:
           persist-credentials: false
-      - name: Still main HEAD?
+          fetch-depth: 0 # merge parents for the release-lineage check
+      - name: Still main HEAD, and a develop release merge?
         id: guard
         if: steps.config.outputs.ready == 'true'
         env:
@@ -58,11 +65,8 @@ jobs:
     if: needs.preflight.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # One production deploy at a time; a queued run is never cancelled mid-way, and the HEAD guard
-    # inside deploy-cloud-run.sh makes an older run skip instead of overwriting a newer release.
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: false
+    # deploy-cloud-run.sh checks HEAD again before touching Cloud Run: if main moved during the build this run
+    # fails as "superseded, NOT deployed" (never a green deployment) and the newer queued run deploys instead.
     environment:
       name: production
       url: ${{ steps.release.outputs.url }} # → deployment_status.environment_url → issue evidence
@@ -92,4 +96,7 @@ jobs:
           docker push "$IMAGE"
       - name: Backup → candidate → smoke → promote (auto-rollback)
         id: release
+        env:
+          # Optional production-environment secret: token of a page shared only for smoke tests (real DB read → 200).
+          SMOKE_SHARE_TOKEN: ${{ secrets.SMOKE_SHARE_TOKEN }}
         run: scripts/ci/deploy-cloud-run.sh release

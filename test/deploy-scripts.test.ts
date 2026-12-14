@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { Pool } from 'pg';
 import { createApp } from '../src/server/app.js';
 
 // Release logic of scripts/ci/deploy-cloud-run.sh against fake gcloud/git/curl (no GCP, no network),
@@ -50,6 +51,7 @@ broken=0
 [[ "$url" == https://live.test* && $serving == new ]] && fail live-smoke && broken=1
 [[ "$url" == https://live.test* && $serving == old ]] && fail old-broken && broken=1
 if [[ $broken == 1 ]]; then echo 'oops' >"$out"; printf 500; exit 0; fi
+transport=0; fail transport && transport=18
 case "$url" in
   */api/health) echo '{"ok":true}' >"$out"; printf 200 ;;
   */api/config) echo '{"supabaseUrl":"https://x.supabase.co","supabaseAnonKey":"anon"}' >"$out"; printf 200 ;;
@@ -57,6 +59,7 @@ case "$url" in
   */api/share/*) echo '{"error":"Not found"}' >"$out"; printf 404 ;;
   */) echo '<div id="root"></div>' >"$out"; printf 200 ;;
 esac
+exit $transport
 `;
 
 function sandbox() {
@@ -85,12 +88,51 @@ async function release(scenario: { fail?: string; head?: string; prev?: string; 
 }
 const did = (calls: string[], fragment: string) => calls.some((call) => call.includes(fragment));
 
-it('guard reports whether the commit is still main HEAD and fails closed when HEAD is unreadable', async () => {
-  expect((await release({ mode: 'guard' })).output).toContain('deploy=true');
-  const stale = await release({ mode: 'guard', head: NEWER });
-  expect(stale).toMatchObject({ code: 0 });
-  expect(stale.output).toContain('deploy=false');
-  expect((await release({ mode: 'guard', head: '' })).code).toBe(1);
+// Real git: a bare "origin" with main/develop, so the guard's HEAD and release-lineage checks run for real.
+function repo() {
+  const dir = mkdtempSync(join(tmpdir(), 'yg-guard-'));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: join(dir, 'work'), env, encoding: 'utf8' }).trim();
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', join(dir, 'origin.git')], { env });
+  execFileSync('git', ['init', '-q', '-b', 'main', join(dir, 'work')], { env });
+  git('remote', 'add', 'origin', join(dir, 'origin.git'));
+  const commit = (message: string) => { git('commit', '-q', '--allow-empty', '-m', message); return git('rev-parse', 'HEAD'); };
+  const merge = (branch: string) => { git('merge', '-q', '--no-ff', '-m', `merge ${branch}`, branch); return git('rev-parse', 'HEAD'); };
+  commit('base');
+  git('switch', '-q', '-c', 'develop'); commit('feature work'); git('switch', '-q', 'main');
+  const push = () => git('push', '-q', '-f', 'origin', 'main', 'develop');
+  return { dir, git, commit, merge, push };
+}
+async function guard(r: ReturnType<typeof repo>, sha: string) {
+  const output = join(mkdtempSync(join(r.dir, "out-")), "output");
+  const result = await run('bash', [deploy, 'guard'], { cwd: join(r.dir, 'work'), env: { ...process.env, SHA: sha, REMOTE: join(r.dir, 'origin.git'), GITHUB_OUTPUT: output, GIT_CONFIG_GLOBAL: '/dev/null' } })
+    .then((x) => ({ code: 0, ...x }), (e) => ({ code: e.code as number, stdout: e.stdout as string, stderr: e.stderr as string }));
+  return { ...result, output: existsSync(output) ? readFileSync(output, 'utf8') : '' };
+}
+
+it('guard: a develop release merge at main HEAD deploys; an older main commit skips; unreadable main fails', async () => {
+  const r = repo();
+  const release1 = r.merge('develop'); r.push();
+  expect(await guard(r, release1)).toMatchObject({ code: 0, output: 'deploy=true\n' });
+  r.git('switch', '-q', 'develop'); r.commit('more work'); r.git('switch', '-q', 'main');
+  const release2 = r.merge('develop'); r.push();
+  expect(await guard(r, release1)).toMatchObject({ code: 0, output: 'deploy=false\n' });
+  expect((await guard(r, release2)).output).toBe('deploy=true\n');
+  const broken = await run('bash', [deploy, 'guard'], { cwd: join(r.dir, 'work'), env: { ...process.env, SHA: release2, REMOTE: join(r.dir, 'missing.git') } }).catch((e) => e);
+  expect(broken.code).toBe(1);
+});
+
+it('guard refuses main commits that are not a merge of develop, whatever the PR checks said', async () => {
+  const r = repo();
+  r.git('switch', '-q', '-c', 'feat/x'); r.commit('unreleased feature'); r.git('switch', '-q', 'main');
+  const featureMerge = r.merge('feat/x'); r.push();
+  const refused = await guard(r, featureMerge);
+  expect(refused.code).toBe(1);
+  expect(refused.stdout).toContain('which is not on develop');
+  const direct = r.commit('direct push'); r.push();
+  const notMerge = await guard(r, direct);
+  expect(notMerge.code).toBe(1);
+  expect(notMerge.stdout).toContain('not a two-parent merge commit');
 });
 
 it('success: backup → candidate without traffic → smoke → promote → live smoke, in that order', async () => {
@@ -106,11 +148,19 @@ it('success: backup → candidate without traffic → smoke → promote → live
   expect(`${result.stdout}${result.stderr}`).not.toContain('SECRET-MARKER');
 });
 
-it('a stale run (main moved on) skips without touching GCP', async () => {
+it('a run that became stale inside the deploy job fails as not deployed (never a green deployment) without touching GCP', async () => {
   const result = await release({ head: NEWER });
-  expect(result.code).toBe(0);
+  expect(result.code).toBe(1);
+  expect(result.stdout).toContain('NOT deployed');
   expect(result.output).toContain('deployed=false');
   expect(result.gcloud).toEqual([]);
+});
+
+it('a curl transport error after a matching status fails the smoke, so the candidate never gets traffic', async () => {
+  const result = await release({ fail: 'transport' });
+  expect(result.code).toBe(1);
+  expect(result.stdout).toContain('curl exit 18');
+  expect(did(result.calls, 'update-traffic')).toBe(false);
 });
 
 it('backup failure stops before any revision (and so any migration) starts', async () => {
@@ -170,38 +220,63 @@ it('refuses split traffic and images not tagged with the commit', async () => {
 });
 
 // ---- smoke.sh against the real app ----
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 let server: ReturnType<typeof serve>;
 let base = '';
-let breakShare = false;
 beforeAll(async () => {
   process.env.SUPABASE_URL = 'https://smoke.supabase.co';
+  process.env.SUPABASE_ANON_KEY = 'anon-smoke';
   const app = createApp();
   const shell = readFileSync('index.html', 'utf8');
-  server = serve({ port: 0, fetch: (request) => {
-    const path = new URL(request.url).pathname;
-    if (path === '/') return new Response(shell, { headers: { 'content-type': 'text/html' } });
-    if (breakShare && path.startsWith('/api/share/')) return new Response('db down', { status: 500 });
-    return app.fetch(request);
-  } });
+  server = serve({ port: 0, fetch: (request) => new URL(request.url).pathname === '/' ? new Response(shell, { headers: { 'content-type': 'text/html' } }) : app.fetch(request) });
   await new Promise((done) => server.once('listening', done));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 afterAll(async () => {
   delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_ANON_KEY;
   await new Promise((done) => server.close(done));
+  await pool.end();
 });
 
-it('smoke.sh passes against the real app and fails when the DB-backed check breaks', async () => {
+it('smoke.sh passes against the real app and fails when the documents table is really unavailable', async () => {
   const ok = await run('bash', [smoke, base]).catch((error) => error);
-  expect(ok.stdout).not.toContain('FAIL');
+  expect(ok.stdout.split('\n').filter((line: string) => line.includes('FAIL'))).toEqual([]); // full lines on failure
   expect(ok.stdout.match(/smoke: ok/g)).toHaveLength(5);
-  breakShare = true;
-  const failed = await run('bash', [smoke, base]).catch((error) => error);
-  breakShare = false;
+  // Break the table the share lookup reads (isolated test DB; files run serially) and put it back.
+  await pool.query('ALTER TABLE documents RENAME TO documents_smoke_off');
+  let failed;
+  try { failed = await run('bash', [smoke, base]).catch((error) => error); }
+  finally { await pool.query('ALTER TABLE documents_smoke_off RENAME TO documents'); }
   expect(failed.code).toBe(1);
   expect(failed.stdout).toContain('FAIL db-share-lookup');
   expect(failed.stdout).not.toContain('smoke.supabase.co');
 }, 60_000);
+
+it('smoke.sh fails on an empty anon key, and SMOKE_SHARE_TOKEN adds a real shared-page read without logging the token', async () => {
+  const anon = process.env.SUPABASE_ANON_KEY;
+  delete process.env.SUPABASE_ANON_KEY;
+  const noKey = await run('bash', [smoke, base]).catch((error) => error);
+  expect(noKey.code).toBe(1);
+  expect(noKey.stdout).toContain('FAIL config');
+  process.env.SUPABASE_ANON_KEY = 'anon-smoke';
+  const owner = crypto.randomUUID();
+  const token = crypto.randomUUID().replaceAll('-', '');
+  await pool.query('INSERT INTO app_owners (owner_id) VALUES ($1)', [owner]);
+  await pool.query("INSERT INTO documents (id, owner_id, title, share_token) VALUES ($1, $2, 'smoke page', $3)", [crypto.randomUUID(), owner, token]);
+  try {
+    const shared = await run('bash', [smoke, base], { env: { ...process.env, SMOKE_SHARE_TOKEN: token } });
+    expect(shared.stdout).toContain('smoke: ok   db-share-page (/api/share/<token>) status=200');
+    expect(shared.stdout).not.toContain(token);
+    const missing = await run('bash', [smoke, base], { env: { ...process.env, SMOKE_SHARE_TOKEN: 'f'.repeat(32) } }).catch((error) => error);
+    expect(missing.code).toBe(1);
+    expect(missing.stdout).toContain('FAIL db-share-page');
+  } finally {
+    if (anon === undefined) delete process.env.SUPABASE_ANON_KEY; else process.env.SUPABASE_ANON_KEY = anon;
+    await pool.query('DELETE FROM documents WHERE owner_id = $1', [owner]);
+    await pool.query('DELETE FROM app_owners WHERE owner_id = $1', [owner]);
+  }
+});
 
 it('GCP setup plan: WIF limited to this repo/main/production, least-privilege roles, backup job runs the repo script', async () => {
   const { stderr } = await run('bash', [resolve('scripts/ci/setup-gcp-cicd.sh'), 'example-project'], { env: { ...process.env, DRY_RUN: '1' } });
@@ -209,7 +284,11 @@ it('GCP setup plan: WIF limited to this repo/main/production, least-privilege ro
   expect(stderr).toContain('principalSet://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/github/attribute.repository/borobong2/yggdrasil');
   const roles = [...stderr.matchAll(/--role (\S+)/g)].map((match) => match[1]).sort();
   expect(roles).toEqual(['roles/artifactregistry.writer', 'roles/iam.serviceAccountUser', 'roles/iam.workloadIdentityUser', 'roles/run.developer',
-    'roles/secretmanager.secretAccessor', 'roles/storage.objectCreator', 'roles/storage.objectViewer']);
+    'roles/run.jobsExecutor', 'roles/run.viewer', 'roles/secretmanager.secretAccessor', 'roles/storage.objectCreator', 'roles/storage.objectViewer']);
+  // Nothing project-wide: run roles sit on the service / backup job only.
+  expect(stderr).not.toMatch(/projects add-iam-policy-binding/);
+  expect(stderr).toMatch(/run services add-iam-policy-binding yggdrasil --region asia-northeast3 .*roles\/run\.developer/);
+  for (const role of ['jobsExecutor', 'viewer']) expect(stderr).toMatch(new RegExp(`run jobs add-iam-policy-binding yggdrasil-backup .*roles/run\\.${role}`));
   expect(stderr).toMatch(/iam service-accounts add-iam-policy-binding yggdrasil-run@example-project\.iam\.gserviceaccount\.com .*roles\/iam\.serviceAccountUser/);
   const encoded = stderr.match(/--args=-c,echo (\S+) \| base64 -d \| sh/)![1]!;
   expect(Buffer.from(encoded, 'base64').toString('utf8')).toBe(readFileSync('scripts/backup/cloud-run-backup.sh', 'utf8'));

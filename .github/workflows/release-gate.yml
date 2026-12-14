@@ -1,9 +1,15 @@
 # main only accepts release PRs from this repository's develop branch. Required check on main.
 # Runs on `edited` too, so retargeting an existing PR to main re-evaluates the gate.
+#
+# pull_request_target: GitHub runs this file as it is on the default branch (develop; GitHub changelog 2025-11-07),
+# not the PR's copy, so a PR cannot weaken the gate for itself. Changing the gate means landing that change on
+# develop first, through its own reviewed, CI-checked PR. Safe here because the job never checks out or runs
+# PR code and has no token permissions.
+# deploy.yml re-checks the merge lineage after the merge (scripts/ci/deploy-cloud-run.sh is_release).
 name: release-gate
 
 on:
-  pull_request:
+  pull_request_target:
     branches: [main]
     types: [opened, synchronize, reopened, edited]
 

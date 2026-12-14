@@ -2,11 +2,11 @@
 # Release an already-pushed image to Cloud Run: backup → candidate revision (no traffic) → smoke → promote → smoke → auto-rollback.
 # Called by .github/workflows/deploy.yml; also usable by hand (docs/deploy/cicd.md "수동 배포 대체 절차").
 #
-#   scripts/ci/deploy-cloud-run.sh guard     # exit 0; prints deploy=true|false (is SHA still main HEAD?)
+#   scripts/ci/deploy-cloud-run.sh guard     # deploy=true|false (still main HEAD?); exit 1 if main moved without a develop release merge
 #   scripts/ci/deploy-cloud-run.sh release   # the full release
 #
 # Env: PROJECT_ID, SHA (full commit), IMAGE (registry/…:SHA), BACKUP_JOB; optional REGION, SERVICE, REMOTE (default origin).
-# Exit codes (release): 0 deployed or skipped (stale SHA), 1 stopped/rolled back (production unchanged or restored),
+# Exit codes (release): 0 deployed, 1 not deployed: stale SHA / stopped / rolled back (production unchanged or restored),
 #                       2 ROLLBACK FAILED (production may be broken — act now).
 set -euo pipefail
 
@@ -29,11 +29,24 @@ is_head() {
   [[ "$head" == "$SHA" ]] || { say "skip: $SHA is not main HEAD ($head) — a newer commit deploys instead"; return 1; }
 }
 
+# Release lineage, checked after the merge and independent of the PR's own checks: main may only move by a
+# two-parent merge whose merged side is this repository's develop. Needs full history (checkout fetch-depth: 0).
+is_release() {
+  local self first second extra develop
+  read -r self first second extra <<<"$(git rev-list --parents -n 1 "$SHA")" || die "commit $SHA not available locally"
+  [[ "$self" == "$SHA" && -n "$first" && -n "$second" && -z "$extra" ]] \
+    || die "main $SHA is not a two-parent merge commit — only develop → main release PRs may deploy"
+  git fetch -q "$REMOTE" refs/heads/develop || die "could not fetch $REMOTE develop"
+  develop="$(git rev-parse FETCH_HEAD)"
+  git merge-base --is-ancestor "$second" "$develop" \
+    || die "main $SHA merged $second, which is not on develop — refusing to deploy"
+}
+
 [[ "${SHA:-}" =~ ^[0-9a-f]{40}$ ]] || die "SHA must be a full commit sha"
 
 case "${1:-}" in
   guard)
-    if is_head; then out deploy=true; else out deploy=false; fi
+    if is_head; then is_release; out deploy=true; else out deploy=false; fi
     exit 0 ;;
   release) ;;
   *) die "usage: $0 guard|release" ;;
@@ -41,7 +54,9 @@ esac
 
 : "${PROJECT_ID:?}" "${IMAGE:?}" "${BACKUP_JOB:?}"
 [[ "$IMAGE" == *":$SHA" ]] || die "IMAGE must be tagged with the commit SHA"
-is_head || { out deployed=false; exit 0; }
+# Inside the production job a stale SHA must not end green: GitHub would record a successful deployment
+# (and link it to issues) for a commit that never reached Cloud Run.
+is_head || { out deployed=false; die "superseded by a newer main commit — NOT deployed, production unchanged"; }
 
 # 1. Current serving revision = rollback point. Refuse anything but a single revision at 100%.
 prev="$(g run services describe "$SERVICE" --region "$REGION" --flatten='status.traffic[]' \
