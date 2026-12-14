@@ -176,9 +176,10 @@ export function DocumentsWorkspace({ token }: Props) {
   }
 
   async function share(doc: Document) {
-    if (!await flush()) return; // publish what is on screen
-    const response = await fetch(`/api/documents/${doc.id}/share`, { method: doc.shareToken ? 'DELETE' : 'POST', headers });
-    if (!response.ok) return setError(doc.shareToken ? '공유를 해제하지 못했습니다.' : '공유하지 못했습니다.');
+    const off = !!doc.shareToken;
+    if (!off && !await flush()) return; // publish what is on screen; turning off must never wait for a save
+    const response = await fetch(`/api/documents/${doc.id}/share`, { method: off ? 'DELETE' : 'POST', headers }).catch(() => null);
+    if (!response?.ok) return setError(off ? '공유를 해제하지 못했습니다. 링크가 아직 열려 있습니다.' : '공유하지 못했습니다.');
     const { shareToken }: Document = await response.json();
     setDocuments((all) => all.map((d) => d.id === doc.id ? { ...d, shareToken } : d));
     setCopied(null); setError('');

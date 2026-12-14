@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import pg from 'pg';
 import { app } from '../src/server/app.js';
 import { findSharedDocument } from '../src/server/share.js';
@@ -101,6 +101,49 @@ describe('public share links', () => {
     const body = async (id: string) => (await (await app.request(`/api/share/${await share(id)}`)).json()).body as string;
     expect(await body(markdown.id)).toBe('Do @Ship it and this, see [site](https://example.com) <#>');
     expect(await body(html.id)).toBe('<a href="#">todo</a><a href="#part">part</a>');
+  });
+
+  it('shares descendants however deep they are, and survives a parent loop', async () => {
+    const root = await create({ title: 'Deep' });
+    const token = await share(root.id);
+    const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    const ids = [root.id as string];
+    for (let depth = 1; depth <= 150; depth++) {
+      ids.push(crypto.randomUUID());
+      await client.query("INSERT INTO documents (id, owner_id, parent_id, title) VALUES ($1, '00000000-0000-4000-8000-000000000001', $2, $3)", [ids[depth], ids[depth - 1], `L${depth}`]);
+    }
+    expect(await status(token, ids[150])).toBe(200);
+    expect((await (await app.request(`/api/share/${token}/${ids[150]}`)).json()).path.map((item: { id: string }) => item.id)).toEqual(ids.slice(0, -1));
+    const outside = await create({ title: 'Loop' });
+    await client.query('UPDATE documents SET parent_id = id WHERE id = $1', [outside.id]); // the API forbids this
+    expect(await status(token, outside.id)).toBe(404);
+    await client.end();
+  });
+
+  it('answers from one snapshot when the page changes mid-request', async () => {
+    const root = await create({ title: 'Before' });
+    const token = await share(root.id);
+    const writer = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await writer.connect();
+    const query = pg.Client.prototype.query as (...args: unknown[]) => unknown;
+    let changed = false;
+    const spy = vi.spyOn(pg.Client.prototype, 'query').mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+      const result = query.apply(this, args);
+      const text = typeof args[0] === 'string' ? args[0] : (args[0] as { text: string }).text;
+      if (changed || !text.includes('WITH RECURSIVE')) return result as never;
+      changed = true; // right after the permission check: revoke, rename and add a child
+      return (result as Promise<unknown>).then(async (value) => {
+        await query.call(writer, "UPDATE documents SET title = 'After', share_token = NULL WHERE id = $1", [root.id]);
+        await query.call(writer, "INSERT INTO documents (id, owner_id, parent_id, title) VALUES ($1, '00000000-0000-4000-8000-000000000001', $2, 'Late')", [crypto.randomUUID(), root.id]);
+        return value;
+      }) as never;
+    });
+    try {
+      expect(await (await app.request(`/api/share/${token}`)).json()).toMatchObject({ title: 'Before', children: [] });
+      expect(changed).toBe(true);
+    } finally { spy.mockRestore(); await writer.end(); }
+    expect(await status(token)).toBe(404);
   });
 
   it('exports one scope check for other public resources', async () => {

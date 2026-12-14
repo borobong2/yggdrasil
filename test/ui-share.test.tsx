@@ -63,3 +63,24 @@ it('turns sharing on, copies the link and turns it off', async () => {
   await waitFor(() => expect(screen.queryByText('복사됨')).toBeNull());
   expect(fetcher.mock.calls.some(([path, init]) => path.endsWith('/share') && init?.method === 'DELETE')).toBe(true);
 });
+
+it('turns sharing off even when autosave is failing, and reports a failed unshare', async () => {
+  const page: Document = { id: '00000000-0000-4000-8000-000000000001', title: 'Parent', body: '', format: 'markdown', parentId: null, position: 0, archivedAt: null, icon: null, shareToken: token, createdAt: '2026-10-01Z', updatedAt: '2026-10-01Z' };
+  let offline = true;
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
+    if (init?.method === 'PATCH') return json({}, 500);
+    if (init?.method === 'DELETE') { if (offline) throw new TypeError('offline'); return json({ ...page, shareToken: null }); }
+    return json(path === '/api/documents' ? [page] : []);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  history.replaceState(null, '', `#document-${page.id}`);
+  render(<DocumentsWorkspace token="owner" />);
+  const toggle = await screen.findByRole('button', { name: '공유' });
+  fireEvent.change(screen.getByLabelText('제목'), { target: { value: 'Unsaved' } });
+  fireEvent.click(toggle);
+  expect((await screen.findByRole('alert')).textContent).toBe('공유를 해제하지 못했습니다. 링크가 아직 열려 있습니다.');
+  offline = false;
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle.getAttribute('aria-pressed')).toBe('false'));
+  await screen.findByText('저장 실패 · 다시 시도'); // the unsaved edit is still there to retry
+});
