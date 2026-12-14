@@ -753,6 +753,7 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
     expect(script).not.toMatch(/from 'node:fs'|require\('node:fs'\)|from 'fs'/);
     expect(script).not.toMatch(/\b(readFileSync|readdirSync|openSync|statSync|lstatSync|realpathSync|opendirSync|existsSync|readSync)\(/);
     expect(readFileSync('scripts/notion-rows.ts', 'utf8')).not.toMatch(/node:fs/);
+    expect(readFileSync('scripts/notion-db-import.ts', 'utf8')).not.toMatch(/node:fs|from 'fs'/);
     const io = readFileSync('scripts/notion-io.ts', 'utf8');
     const door = io.slice(io.indexOf('export const input = {'), io.indexOf('\nfunction readZip'));
     const methods = door.split('\n').filter((line) => /^  \w+: \(/.test(line));
