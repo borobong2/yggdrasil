@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { app } from '../src/server/app.js';
+import { issuePat, revokePat } from '../src/server/pats.js';
 import type { Database, DatabaseProperty, DatabaseRow } from '../src/contracts/databases.js';
 import type { Document, SharedDocument } from '../src/contracts/items.js';
 
@@ -182,5 +183,27 @@ describe('document databases', () => {
     expect((await send('POST', `/api/documents/${crypto.randomUUID()}/databases`, {})).status).toBe(404);
     expect((await send('POST', '/api/documents/not-a-uuid/databases', {})).status).toBe(400);
     expect((await send('GET', '/api/databases/not-a-uuid')).status).toBe(404);
+  });
+  it('takes a PAT as its owner (as the document routes do), and nothing else changes', async () => {
+    const { db } = await newDatabase();
+    const pat = await issuePat('00000000-0000-4000-8000-000000000001', 'db pat test');
+    const otherPat = await issuePat('00000000-0000-4000-8000-000000000002', 'db pat test');
+    const as = (token: string) => ({ authorization: `Bearer ${token}`, 'content-type': 'application/json' });
+    // Same owner: reads and writes; another owner's PAT: 404, as for a session.
+    expect((await send('GET', `/api/databases/${db.id}`, undefined, as(pat.token))).status).toBe(200);
+    const made = await ok<DatabaseProperty>(send('POST', `/api/databases/${db.id}/properties`, { name: 'PAT', type: 'text' }, as(pat.token)), 201);
+    const r = await ok<DatabaseRow>(send('POST', `/api/databases/${db.id}/rows`, { title: 'PAT row', values: { [made.id]: 'v' } }, as(pat.token)), 201);
+    expect((await values(db.id, r.id, { [made.id]: 'w' }, as(pat.token))).status).toBe(200);
+    for (const [method, path] of [['GET', `/api/databases/${db.id}`], ['POST', `/api/databases/${db.id}/rows`], ['PATCH', `/api/databases/${db.id}/rows/${r.id}`]] as const) {
+      expect((await send(method, path, method === 'GET' ? undefined : { values: {} }, as(otherPat.token))).status, `${method} ${path}`).toBe(404);
+    }
+    // A revoked PAT, an unknown one, and none at all: 401.
+    await revokePat('00000000-0000-4000-8000-000000000001', pat.id);
+    expect((await send('GET', `/api/databases/${db.id}`, undefined, as(pat.token))).status).toBe(401);
+    expect((await send('GET', `/api/databases/${db.id}`, undefined, as('ygpat_unknown'))).status).toBe(401);
+    expect((await app.request(`/api/databases/${db.id}`)).status).toBe(401);
+    // The session still works, and the public share route still needs no auth and gives nothing out of scope.
+    expect((await read(db.id)).rows.map((x) => x.title)).toEqual(['PAT row']);
+    expect((await app.request(`/api/share/not-a-token/databases/${db.id}`)).status).toBe(404);
   });
 });

@@ -1,14 +1,16 @@
 import type { Context, Hono } from 'hono';
-import { type AppEnv, ownerAuth } from '../auth.js';
+import type { AppEnv } from '../auth.js';
 import { createDatabase, createProperty, createRow, deleteProperty, getDatabase, renameDatabase, updateProperty, updateRowValues } from '../databases.js';
 import { DocumentValidationError } from '../documents.js';
 import { NotFoundError } from '../work.js';
+import { ownerOrPat } from './pats.js';
 
 // Rows are documents: title/body/icon go through PATCH /api/documents/:rowId, delete/restore through its archive/restore.
 export function registerDatabaseRoutes(app: Hono<AppEnv>): void {
-  app.use('/api/databases/*', ownerAuth);
+  // PATs too: scripts/notion-db-import.ts writes databases over HTTP, as the Notion import writes documents.
+  app.use('/api/databases/*', ownerOrPat);
   const owner = (c: Context<AppEnv>) => c.get('user').id;
-  // ownerAuth for this one comes from the document routes' `/api/documents/*`.
+  // Auth for this one (session or PAT) comes from the document routes' `/api/documents/*`.
   app.post('/api/documents/:id/databases', async (c) => { const body = await bodyOf(c); return execute(c, () => createDatabase(owner(c), c.req.param('id'), typeof body.title === 'string' ? body.title.trim().slice(0, 200) : ''), 201); });
   app.get('/api/databases/:id', (c) => execute(c, () => getDatabase(owner(c), c.req.param('id'), c.req.query('archived') === 'true')));
   app.patch('/api/databases/:id', async (c) => { const body = await bodyOf(c); return execute(c, () => renameDatabase(owner(c), c.req.param('id'), body.title)); });
