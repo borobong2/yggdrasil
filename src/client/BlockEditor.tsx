@@ -5,10 +5,11 @@ import type { Issue } from '../contracts/items.js';
 import { block, mentionToken, parseMarkdown, serializeMarkdown, tableCells } from './blocks.js';
 import type { Block, BlockType } from './blocks.js';
 import { statusLabels } from './format.js';
+import { FileImage, FileLink, type Upload } from './files.js';
 
 // One auto-growing <textarea> per block: native IME (Korean) and plain-text paste for free, and the block list
 // maps 1:1 to markdown. Unfocused blocks render inline markdown (bold, code, links, @mention chips).
-type Command = { type: BlockType | 'mention'; label: string; hint: string; keys: string[] };
+type Command = { type: BlockType | 'mention' | 'file'; label: string; hint: string; keys: string[] };
 const commands: Command[] = [
   { type: 'p', label: '텍스트', hint: '일반 문단', keys: ['text', 'paragraph', '텍스트', '문단'] },
   { type: 'h1', label: '제목 1', hint: '# 큰 제목', keys: ['h1', 'heading', '제목'] },
@@ -23,6 +24,7 @@ const commands: Command[] = [
   { type: 'callout', label: '콜아웃', hint: '강조 상자', keys: ['callout', 'note', '콜아웃', '강조'] },
   { type: 'table', label: '표', hint: '3×3 마크다운 표', keys: ['table', '표', '테이블'] },
   { type: 'toggle', label: '토글', hint: '접고 펼치는 목록', keys: ['toggle', 'details', '토글', '접기'] },
+  { type: 'file', label: '파일·이미지', hint: '이미지·PDF 올리기', keys: ['file', 'image', 'pdf', '파일', '이미지', '첨부'] },
   { type: 'mention', label: '할 일 언급', hint: '@ 할 일 연결', keys: ['mention', 'issue', 'todo', '할 일', '언급', '이슈'] },
 ];
 const shortcuts: Record<string, [BlockType, Partial<Block>?]> = {
@@ -41,9 +43,9 @@ export const typography: Record<BlockType, string> = {
 export const spacing: Partial<Record<BlockType, string>> = { h1: 'mt-6', h2: 'mt-5', h3: 'mt-3', code: 'my-1', table: 'my-1', callout: 'my-1', quote: 'my-0.5' };
 
 type Menu = { kind: 'slash' | 'mention'; blockId: string; start: number; query: string; index: number };
-type Props = { initial: string; issues: Issue[]; onChange: (markdown: string) => void; onMention: (issueId: string) => void };
+type Props = { initial: string; issues: Issue[]; onChange: (markdown: string) => void; onMention: (issueId: string) => void; onUpload: (file: File) => Upload };
 
-export function BlockEditor({ initial, issues, onChange, onMention }: Props) {
+export function BlockEditor({ initial, issues, onChange, onMention, onUpload }: Props) {
   const [blocks, setBlocks] = useState<Block[]>(() => { const parsed = parseMarkdown(initial); return parsed.length ? parsed : [block()]; });
   const [active, setActive] = useState<string | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
@@ -53,6 +55,9 @@ export function BlockEditor({ initial, issues, onChange, onMention }: Props) {
   const refs = useRef(new Map<string, HTMLTextAreaElement>());
   const pendingFocus = useRef<{ id: string; caret: number } | null>(null);
   const mounted = useRef(false);
+  const [uploading, setUploading] = useState(0);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const fileTarget = useRef('');
 
   useEffect(() => { if (mounted.current) onChange(serializeMarkdown(blocks)); mounted.current = true; }, [blocks]);
   useLayoutEffect(() => {
@@ -75,6 +80,31 @@ export function BlockEditor({ initial, issues, onChange, onMention }: Props) {
     return [...rest.slice(0, i), moving, ...rest.slice(i)];
   });
   const neighbor = (id: string, step: 1 | -1) => { const i = blocks.findIndex((b) => b.id === id); for (let j = i + step; j >= 0 && j < blocks.length; j += step) if (blocks[j]!.type !== 'divider') return blocks[j]; return undefined; };
+
+  // The reference goes in at once, so it is saved with the document however long the upload takes and wherever
+  // the user goes meanwhile; nothing writes to the body later except removing it when the upload fails.
+  function attach(afterId: string, files: File[]) {
+    if (!files.length) return;
+    const uploads = files.map(onUpload);
+    const added = uploads.map((upload) => block('p', upload.markdown));
+    setBlocks((all) => {
+      const i = all.findIndex((b) => b.id === afterId);
+      const empty = all[i]?.type === 'p' && !all[i]!.text.trim();
+      const j = i < 0 ? all.length : empty ? i : i + 1;
+      return [...all.slice(0, j), ...added, ...all.slice(j + (empty ? 1 : 0))];
+    });
+    for (const { markdown, done } of uploads) {
+      setUploading((count) => count + 1);
+      void done.then((ok) => {
+        setUploading((count) => count - 1);
+        if (ok) return;
+        setBlocks((all) => {
+          const rest = all.flatMap((b) => { if (!b.text.includes(markdown)) return [b]; const text = b.text.replace(markdown, ''); return text.trim() ? [{ ...b, text }] : []; });
+          return rest.length ? rest : [block()];
+        });
+      });
+    }
+  }
 
   const menuItems = (current: Menu) => {
     const q = current.query.toLowerCase();
@@ -116,6 +146,12 @@ export function BlockEditor({ initial, issues, onChange, onMention }: Props) {
       return focus(b.id, head.length + token.length);
     }
     if (item.type === 'mention') { patch(b.id, { text: `${head}@${tail}` }); setMenu({ kind: 'mention', blockId: b.id, start: head.length, query: '', index: 0 }); return focus(b.id, head.length + 1); }
+    if (item.type === 'file') {
+      patch(b.id, { text: head + tail });
+      fileTarget.current = b.id;
+      fileInput.current?.click();
+      return focus(b.id, head.length);
+    }
     if (item.type === 'divider') {
       const next = block('p', tail);
       splice(b.id, head.trim() ? [{ ...b, text: head }, block('divider'), next] : [block('divider'), next]);
@@ -178,6 +214,9 @@ export function BlockEditor({ initial, issues, onChange, onMention }: Props) {
   // Multi-line plain text becomes blocks; formatting from rich sources is dropped because only text/plain is read.
   function paste(b: Block, event: ClipboardEvent<HTMLTextAreaElement>) {
     const text = event.clipboardData.getData('text/plain');
+    const files = Array.from(event.clipboardData.files ?? []);
+    // Screenshots carry no text and a copied Finder file carries its name; office apps add a picture to real text.
+    if (files.length && (!text || files.some((file) => file.name === text))) { event.preventDefault(); return attach(b.id, files); }
     if (rawTypes.includes(b.type) || !text.includes('\n')) return;
     const parsed = parseMarkdown(text);
     if (!parsed.length) return;
@@ -199,7 +238,14 @@ export function BlockEditor({ initial, issues, onChange, onMention }: Props) {
   }
 
   let number = 0;
-  return <div className="relative pb-24" onClick={(event) => {
+  return <div className="relative pb-24" onDragOver={(event) => { if (event.dataTransfer.types?.includes('Files')) event.preventDefault(); }}
+    onDrop={(event) => {
+      const files = Array.from(event.dataTransfer.files ?? []);
+      if (!files.length) return;
+      event.preventDefault();
+      attach((event.target as HTMLElement).closest('[data-row]')?.getAttribute('data-row') ?? blocks[blocks.length - 1]!.id, files);
+    }}
+    onClick={(event) => {
     if (event.target !== event.currentTarget) return;
     const last = blocks[blocks.length - 1]!;
     if (last.type === 'p' && !last.text) return focus(last.id, 0);
@@ -230,14 +276,14 @@ export function BlockEditor({ initial, issues, onChange, onMention }: Props) {
           {b.type === 'todo' && <span className="flex h-7 w-6 shrink-0 items-center"><input type="checkbox" aria-label="완료" checked={!!b.checked} onChange={() => patch(b.id, { checked: !b.checked })} className="size-4 accent-[var(--color-accent)]" /></span>}
           {b.type === 'toggle' && <button type="button" aria-label={open.has(b.id) ? '토글 접기' : '토글 펼치기'} aria-expanded={open.has(b.id)} className="grid h-7 w-6 shrink-0 place-items-center text-muted"
             onClick={() => setOpen((current) => { const next = new Set(current); if (!next.delete(b.id)) next.add(b.id); return next; })}><ChevronRight className={`size-4 transition-transform ${open.has(b.id) ? 'rotate-90' : ''}`} /></button>}
-          {b.type === 'table' && !editing && b.text && <div className="min-w-0 flex-1 cursor-text" onClick={(event) => { if (!(event.target as HTMLElement).closest('a')) focus(b.id, b.text.length); }}><Table text={b.text} /></div>}
+          {b.type === 'table' && !editing && b.text && <div className="min-w-0 flex-1 cursor-text" onClick={(event) => { if (!(event.target as HTMLElement).closest('a, button')) focus(b.id, b.text.length); }}><Table text={b.text} /></div>}
           {b.type === 'callout' && <span aria-hidden className="w-9 shrink-0 select-none self-stretch rounded-l-md bg-sunken pt-3 pl-3 leading-7">💡</span>}
           {(b.type !== 'table' || editing || !b.text) && <div className={`min-w-0 flex-1 ${b.type === 'table' ? 'rounded-md border border-line px-3 py-2' : ''} ${b.type === 'quote' ? 'border-l-[3px] border-ink/70 pl-3' : ''} ${b.type === 'callout' ? 'rounded-r-md bg-sunken py-3 pr-3 pl-2' : ''} ${b.type === 'code' ? 'rounded-md bg-sunken px-4 py-3' : ''} ${b.type === 'todo' && b.checked ? 'text-faint line-through' : ''}`}>
             {editing || !b.text
               ? <AutoTextarea b={b} hint={hint} refs={refs} className={typography[b.type]}
                 onFocus={() => setActive(b.id)} onBlur={() => { setActive((current) => current === b.id ? null : current); setMenu((current) => current?.blockId === b.id ? null : current); }}
                 onChange={(event) => change(b, event)} onKeyDown={(event) => keyDown(b, event)} onPaste={(event) => paste(b, event)} />
-              : <div className={`cursor-text whitespace-pre-wrap break-words ${typography[b.type]}`} onClick={(event) => { if (!(event.target as HTMLElement).closest('a')) focus(b.id, b.text.length); }}>
+              : <div className={`cursor-text whitespace-pre-wrap break-words ${typography[b.type]}`} onClick={(event) => { if (!(event.target as HTMLElement).closest('a, button')) focus(b.id, b.text.length); }}>
                 {b.type === 'toggle' ? <><Inline text={b.text.split('\n')[0]!} />{open.has(b.id) && b.text.includes('\n') && <div className="text-muted"><Inline text={b.text.slice(b.text.indexOf('\n') + 1)} /></div>}</>
                   : b.type === 'code' ? b.text : <Inline text={b.text} />}
               </div>}
@@ -247,6 +293,9 @@ export function BlockEditor({ initial, issues, onChange, onMention }: Props) {
         {menu?.blockId === b.id && <CommandMenu menu={menu} items={menuItems(menu)} choose={(item) => choose(menu, item)} hover={(index) => setMenu({ ...menu, index })} />}
       </div>;
     })}
+    <input ref={fileInput} type="file" multiple hidden aria-label="파일 선택" accept="image/png,image/jpeg,image/gif,image/webp,application/pdf"
+      onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; attach(fileTarget.current, files); }} />
+    {uploading > 0 && <p role="status" className="pt-2 text-xs text-faint">파일 올리는 중…</p>}
   </div>;
 }
 
@@ -284,7 +333,7 @@ export function Table({ text }: { text: string }) {
 }
 
 // Inline markdown renderer for unfocused blocks. React elements only: no HTML injection.
-const inlineRe = /\[@([^\]]*)\]\(#issue-([0-9a-f-]{36})\)|\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|~~([^~]+)~~|\*([^*\s][^*]*)\*/g;
+const inlineRe = /\[@([^\]]*)\]\(#issue-([0-9a-f-]{36})\)|\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|~~([^~]+)~~|\*([^*\s][^*]*)\*|!\[([^\]]*)\]\((\/files\/[0-9a-f-]{36})\)/g;
 export function Inline({ text }: { text: string }) {
   const parts: ReactNode[] = [];
   let last = 0;
@@ -292,6 +341,8 @@ export function Inline({ text }: { text: string }) {
     if (m.index > last) parts.push(text.slice(last, m.index));
     const key = m.index;
     if (m[2]) parts.push(<a key={key} href={`#issue-${m[2]}`} data-mention={m[2]} className="mx-0.5 inline-flex items-center rounded bg-accent-soft px-1.5 text-[0.92em] font-medium text-accent-ink no-underline hover:bg-accent-soft/70">@{m[1]}</a>);
+    else if (m[10]) parts.push(<FileImage key={key} path={m[10]} alt={m[9]!} />);
+    else if (m[3] && /^\/files\/[0-9a-f-]{36}$/.test(m[4]!)) parts.push(<FileLink key={key} path={m[4]!} name={m[3]} />);
     else if (m[3]) parts.push(/^(https?:|mailto:|#)/.test(m[4]!) ? <a key={key} href={m[4]} target={m[4]!.startsWith('#') ? undefined : '_blank'} rel="noreferrer" className="text-accent-ink underline decoration-line-strong underline-offset-2">{m[3]}</a> : m[0]);
     else if (m[5]) parts.push(<strong key={key}>{m[5]}</strong>);
     else if (m[6]) parts.push(<code key={key} className="rounded bg-sunken px-1 font-mono text-[0.88em] text-danger">{m[6]}</code>);

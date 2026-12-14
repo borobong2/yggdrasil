@@ -170,6 +170,16 @@ export const documents = pgTable('documents', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull()
 });
 
+export const documentFiles = pgTable('document_files', {
+  id: uuid('id').primaryKey(),
+  ownerId: uuid('owner_id').notNull().references(() => appOwners.ownerId),
+  documentId: uuid('document_id').notNull().references(() => documents.id),
+  path: text('path').notNull().unique(),
+  mime: text('mime').notNull(),
+  size: integer('size').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull()
+});
+
 export const documentIssueLinks = pgTable('document_issue_links', {
   documentId: uuid('document_id').notNull().references(() => documents.id, { onDelete: 'cascade' }),
   issueId: uuid('issue_id').notNull().references(() => issues.id, { onDelete: 'cascade' }),

@@ -5,7 +5,7 @@ import { BlockEditor } from '../src/client/BlockEditor';
 import { todo } from './ui-fixtures';
 afterEach(cleanup);
 const edit = (element: HTMLElement, value: string) => fireEvent.change(element, { target: { value, selectionStart: value.length, selectionEnd: value.length } });
-const setup = (initial = '') => { const changed = vi.fn(), mention = vi.fn(); const rendered = render(<BlockEditor initial={initial} issues={[todo({ id: '00000000-0000-4000-8000-000000000001' })]} onChange={changed} onMention={mention} />); return { ...rendered, changed, mention }; };
+const setup = (initial = '') => { const changed = vi.fn(), mention = vi.fn(); const rendered = render(<BlockEditor initial={initial} issues={[todo({ id: '00000000-0000-4000-8000-000000000001' })]} onChange={changed} onMention={mention} onUpload={() => ({ markdown: '', done: Promise.resolve(true) })} />); return { ...rendered, changed, mention }; };
 it.each([['# ', 'h1'], ['## ', 'h2'], ['### ', 'h3'], ['- ', 'bullet'], ['1. ', 'numbered'], ['[] ', 'todo'], ['> ', 'quote'], ['```', 'code'], ['---', 'divider']])('converts markdown shortcut %s to %s', (shortcut, type) => {
   const { container, changed } = setup(); const input = screen.getByRole('textbox'); fireEvent.focus(input); edit(input, shortcut);
   expect(container.querySelector(`[data-type="${type}"]`)).toBeTruthy(); expect(changed).toHaveBeenCalled();
