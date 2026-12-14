@@ -252,49 +252,72 @@ it('refuses split traffic and images not tagged with the commit', async () => {
 // The app under test gets its own scratch database: this file breaks the documents table on purpose, and the
 // shared test DB may be in use by another run at the same time (e.g. a pre-push hook in another checkout).
 const sharedUrl = process.env.DATABASE_URL!;
-const scratch = `yggdrasil_test_smoke_${crypto.randomUUID().slice(0, 8)}`;
-const admin = new Pool({ connectionString: sharedUrl });
-let pool: Pool;
-let getDb: typeof import('../src/server/db.js').getDb;
-let server: ReturnType<typeof serve>;
+type Scratch = { name: string; admin: Pool; pool?: Pool; server?: ReturnType<typeof serve>; getDb?: typeof import('../src/server/db.js').getDb };
+const smokeDb: Scratch = { name: `yggdrasil_test_smoke_${crypto.randomUUID().slice(0, 8)}`, admin: new Pool({ connectionString: sharedUrl }) };
 let base = '';
+
+// Releases whatever setup got to, each step on its own, and always drops the scratch DB — also when setup failed
+// half-way (e.g. migration error before the server existed).
+async function teardown(state: Scratch) {
+  const steps: Array<() => unknown> = [
+    () => state.server && new Promise<void>((done) => state.server!.close(() => done())),
+    () => state.getDb?.().$client.end(),
+    () => state.pool?.end(),
+    () => state.admin.query(`DROP DATABASE IF EXISTS ${state.name} WITH (FORCE)`),
+    () => state.admin.end()
+  ];
+  const errors: unknown[] = [];
+  const within = (work: Promise<unknown>) => Promise.race([work, new Promise((_, fail) => setTimeout(() => fail(new Error('teardown step timed out')), 5_000).unref())]);
+  for (const step of steps) await within(Promise.resolve().then(() => step())).catch((error) => errors.push(error));
+  if (errors.length) throw new AggregateError(errors, 'scratch DB teardown');
+}
+
 beforeAll(async () => {
-  await admin.query(`CREATE DATABASE ${scratch}`);
-  const url = Object.assign(new URL(sharedUrl), { pathname: `/${scratch}` }).toString();
-  pool = new Pool({ connectionString: url });
-  await pool.query('GRANT USAGE ON SCHEMA public TO PUBLIC');
-  await migrate(drizzle(pool), { migrationsFolder: 'drizzle' });
+  await smokeDb.admin.query(`CREATE DATABASE ${smokeDb.name}`);
+  const url = Object.assign(new URL(sharedUrl), { pathname: `/${smokeDb.name}` }).toString();
+  smokeDb.pool = new Pool({ connectionString: url });
+  await smokeDb.pool.query('GRANT USAGE ON SCHEMA public TO PUBLIC');
+  await migrate(drizzle(smokeDb.pool), { migrationsFolder: 'drizzle' });
   process.env.DATABASE_URL = url; // server modules call getDb() at import time, so import the app only now
   const { createApp } = await import('../src/server/app.js');
-  ({ getDb } = await import('../src/server/db.js'));
+  ({ getDb: smokeDb.getDb } = await import('../src/server/db.js'));
   process.env.SUPABASE_URL = 'https://smoke.supabase.co';
   process.env.SUPABASE_ANON_KEY = 'anon-smoke';
   const app = createApp();
   const shell = readFileSync('index.html', 'utf8');
-  server = serve({ port: 0, fetch: (request) => new URL(request.url).pathname === '/' ? new Response(shell, { headers: { 'content-type': 'text/html' } }) : app.fetch(request) });
+  const server = serve({ port: 0, fetch: (request) => new URL(request.url).pathname === '/' ? new Response(shell, { headers: { 'content-type': 'text/html' } }) : app.fetch(request) });
+  smokeDb.server = server;
   await new Promise((done) => server.once('listening', done));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }, 60_000);
 afterAll(async () => {
   delete process.env.SUPABASE_URL;
   delete process.env.SUPABASE_ANON_KEY;
-  await new Promise((done) => server?.close(done));
-  if (getDb) await getDb().$client.end();
   process.env.DATABASE_URL = sharedUrl;
-  await pool?.end();
-  await admin.query(`DROP DATABASE IF EXISTS ${scratch} WITH (FORCE)`);
-  await admin.end();
+  await teardown(smokeDb);
 });
+
+it('scratch DB teardown finishes and drops the database when setup stopped before the server existed', async () => {
+  const half: Scratch = { name: `yggdrasil_test_smoke_${crypto.randomUUID().slice(0, 8)}`, admin: new Pool({ connectionString: sharedUrl }) };
+  await half.admin.query(`CREATE DATABASE ${half.name}`);
+  half.pool = new Pool({ connectionString: Object.assign(new URL(sharedUrl), { pathname: `/${half.name}` }).toString() });
+  await half.pool.query('SELECT 1'); // then "migration failed": open pool, no app, no server
+  await teardown(half);
+  const check = new Pool({ connectionString: sharedUrl });
+  try {
+    expect((await check.query('SELECT 1 FROM pg_database WHERE datname = $1', [half.name])).rowCount).toBe(0);
+  } finally { await check.end(); }
+}, 15_000);
 
 it('smoke.sh passes against the real app and fails when the documents table is really unavailable', async () => {
   const ok = await run('bash', [smoke, base], { env: hostEnv() }).catch((error) => error);
   expect(ok.stdout.split('\n').filter((line: string) => line.includes('FAIL'))).toEqual([]); // full lines on failure
   expect(ok.stdout.match(/smoke: ok/g)).toHaveLength(5);
   // Break the table the share lookup reads — in this file's scratch DB only — and put it back.
-  await pool.query('ALTER TABLE documents RENAME TO documents_smoke_off');
+  await smokeDb.pool!.query('ALTER TABLE documents RENAME TO documents_smoke_off');
   let failed;
   try { failed = await run('bash', [smoke, base], { env: hostEnv() }).catch((error) => error); }
-  finally { await pool.query('ALTER TABLE documents_smoke_off RENAME TO documents'); }
+  finally { await smokeDb.pool!.query('ALTER TABLE documents_smoke_off RENAME TO documents'); }
   expect(failed.code).toBe(1);
   expect(failed.stdout).toContain('FAIL db-share-lookup');
   expect(failed.stdout).not.toContain('smoke.supabase.co');
