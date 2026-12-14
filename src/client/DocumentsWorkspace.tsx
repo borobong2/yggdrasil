@@ -63,6 +63,10 @@ export function DocumentsWorkspace({ token }: Props) {
   const sending = useRef<SaveJob | null>(null);
   const timer = useRef<number | undefined>(undefined);
   const titleInput = useRef<HTMLInputElement>(null);
+  const root = useRef<HTMLElement>(null);
+  // Property and cell inputs commit on blur. Leaving (Back, another row, closing, unload) must not skip that:
+  // blurring first puts the draft into the save queue before it is flushed.
+  const commitDraft = () => { const field = document.activeElement; if ((field instanceof HTMLInputElement || field instanceof HTMLSelectElement) && root.current?.contains(field)) field.blur(); };
   const iconPicker = useRef<HTMLDivElement>(null);
   const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
 
@@ -84,6 +88,7 @@ export function DocumentsWorkspace({ token }: Props) {
   useEffect(() => { try { localStorage.setItem(expandedKey, JSON.stringify([...expanded])); } catch { /* per-viewer convenience only */ } }, [expanded]);
   useEffect(() => {
     const onHash = async () => {
+      commitDraft();
       const target = location.hash;
       if (!hashRow()) rowPushed.current = false;
       if (!visualRoute() && !hashId() && target !== '#/documents') return;
@@ -92,7 +97,7 @@ export function DocumentsWorkspace({ token }: Props) {
       setShowVisuals(visualRoute());
       const id = hashId(); if (id || target === '#/documents') await open(id, hashRow());
     };
-    const onLeave = () => { for (const job of pending.current.values()) { const { path, body } = saveRequest(job); void fetch(path, { method: 'PATCH', headers: { ...headers, ...json }, body, keepalive: true }).catch(() => {}); } };
+    const onLeave = () => { commitDraft(); for (const job of pending.current.values()) { const { path, body } = saveRequest(job); void fetch(path, { method: 'PATCH', headers: { ...headers, ...json }, body, keepalive: true }).catch(() => {}); } };
     window.addEventListener('hashchange', onHash); window.addEventListener('pagehide', onLeave);
     return () => { window.removeEventListener('hashchange', onHash); window.removeEventListener('pagehide', onLeave); onLeave(); };
   }, [token]);
@@ -156,6 +161,7 @@ export function DocumentsWorkspace({ token }: Props) {
   const valuePending = (rowId: string, propertyId: string) => [pending.current.get(`values:${rowId}`), sending.current?.key === `values:${rowId}` ? sending.current : undefined].some((job) => job && propertyId in job.changes);
 
   async function open(id: string | null, row: string | null = null) {
+    commitDraft();
     if (!await flush()) return;
     setSelectedId(id); setRowId(id ? row : null); setStatus('idle');
     if (!row) setFull(false);
@@ -168,6 +174,7 @@ export function DocumentsWorkspace({ token }: Props) {
    * keeps the current row open (as switching pages does), so a quick A→B never drops or crosses edits.
    */
   async function openRow(id: string, trigger?: HTMLElement) {
+    commitDraft();
     const seq = ++rowSeq.current;
     if (trigger) rowTrigger.current = trigger;
     if (!await flush() || seq !== rowSeq.current) return;
@@ -186,6 +193,7 @@ export function DocumentsWorkspace({ token }: Props) {
     else { rowPushed.current = true; location.hash = hashFor(host, id); }
   }
   async function closeRow() {
+    commitDraft();
     rowSeq.current++;
     if (!await flush()) return; // keep the panel and its edits on screen; the status offers a retry
     if (!hashRow()) { setRowId(null); setFull(false); return; }
@@ -314,7 +322,7 @@ export function DocumentsWorkspace({ token }: Props) {
 
   async function openVisuals() { if (await flush()) { location.hash = '#/documents/visuals'; setShowVisuals(true); } }
 
-  return <section aria-label="문서" className={`grid gap-4 ${htmlSelected ? 'xl:grid-cols-[280px_minmax(0,1fr)]' : 'md:grid-cols-[248px_minmax(0,1fr)] xl:grid-cols-[280px_minmax(0,1fr)]'} md:gap-6`}>
+  return <section ref={root} aria-label="문서" className={`grid gap-4 ${htmlSelected ? 'xl:grid-cols-[280px_minmax(0,1fr)]' : 'md:grid-cols-[248px_minmax(0,1fr)] xl:grid-cols-[280px_minmax(0,1fr)]'} md:gap-6`}>
     <aside aria-label="페이지 목록" className={`h-fit space-y-4 md:sticky md:top-16 ${selected ? htmlSelected ? 'max-xl:hidden' : 'max-md:hidden' : ''}`}>
       {pages.length > 3 && <div>
         <h2 className="eyebrow flex items-center gap-1 px-2 pb-1"><Clock className="size-3" />최근</h2>

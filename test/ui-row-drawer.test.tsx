@@ -269,3 +269,14 @@ it('sends one property save at a time, so a slow answer never lands after a newe
   await waitFor(() => expect(within(screen.getByRole('table', { name: '작업' })).getAllByText('second')).toHaveLength(1));
   expect(note().value).toBe('second');
 });
+
+it.each([['Back to the page', `#document-${host}`], ['another app tab', '#/board']])('commits a property draft that still has focus when leaving by %s', async (_, hash) => {
+  const fetcher = server({ withTable: true }); vi.stubGlobal('fetch', fetcher);
+  history.replaceState(null, '', `#document-${host}/row-${rowA}`);
+  render(<DocumentsWorkspace token="" />);
+  const note = within(await screen.findByLabelText('속성')).getByLabelText('메모') as HTMLInputElement;
+  note.focus();
+  fireEvent.change(note, { target: { value: 'Typed, never blurred' } });
+  go(hash);
+  await waitFor(() => expect(valuePatches(fetcher)).toEqual([[rowA, { values: { 'p-note': 'Typed, never blurred' } }]]), { timeout: 2000 });
+});
