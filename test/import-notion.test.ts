@@ -35,7 +35,7 @@ beforeEach(() => {
   outside = join(work, 'outside-marker.md');
   writeFileSync(outside, '# 바깥 표식\n');
   symlinkSync(outside, join(input, P, '바깥 링크 9a2b3c4d5e6f40718293a4b5c6d7e8f9.md'));
-  symlinkSync(join(input, SUB_DIR, `하위 페이지 4a2b3c4d5e6f40718293a4b5c6d7e8f4`, '그림.png'), join(input, P, '안쪽 링크.png'));
+  symlinkSync(`가짜 홈 ${HOME}/하위 페이지 4a2b3c4d5e6f40718293a4b5c6d7e8f4/그림.png`, join(input, P, '안쪽 링크.png'));
   mkdirSync(join(input, '__MACOSX', P), { recursive: true });
   writeFileSync(join(input, '__MACOSX', P, '._가짜 홈 1a2b3c4d5e6f40718293a4b5c6d7e8f1.md'), '\x00\x05\x16\x07 AppleDouble');
   // Plans make their temp dirs in this test's own TMPDIR, inside work: removed with it even when a test fails before
@@ -690,6 +690,28 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
     } finally { for (const dir of locked) chmodSync(dir, 0o755); }
   });
 
+  it('follows a symlink only when its own path and every path it leads to are kept', () => {
+    const source = join(work, 'links'); copyModern(source, ['동명', '고아 폴더']);
+    const page = join(source, 'Workspace', '루트 A');
+    // Into an excluded page, lexically and through a chain; a folder link; a link to a kept file still works.
+    symlinkSync('../루트 B/secret.png', join(page, 'leak.png'));
+    symlinkSync('hop.png', join(page, 'chain.png')); symlinkSync('../루트 B/secret.png', join(page, 'hop-target.png'));
+    symlinkSync('hop-target.png', join(page, 'hop.png'));
+    symlinkSync('../루트 B', join(page, 'folder-link'));
+    symlinkSync('그림.png', join(page, 'alias.png'));
+    appendFileSync(join(source, 'Workspace', `루트 A ${A}.md`), '![a](%EB%A3%A8%ED%8A%B8%20A/alias.png) ![l](%EB%A3%A8%ED%8A%B8%20A/leak.png)\n');
+    chmodSync(join(source, 'Workspace', '루트 B'), 0o000);
+    try {
+      const { result: p, seen } = traced(() => plan(source, { allowlist: [A] }));
+      expect(seen.filter(([, rel]) => /루트 B|secret/.test(rel))).toEqual([]);
+      // leak, chain (through hop), hop-target, hop, folder-link: all refused before anything in 루트 B is touched.
+      expect(p.rejected.map((r) => r.reason)).toEqual(Array(5).fill('제외된 경로를 가리킴'));
+      expect([...p.fileRefs.values()].map((f) => f.rel).sort()).toEqual(['Workspace/루트 A/alias.png', 'Workspace/루트 A/그림.png', 'Workspace/루트 A/자식/report.pdf'].sort());
+      expect(report(p)).not.toMatch(/루트 B|secret/);
+      p.cleanup();
+    } finally { chmodSync(join(source, 'Workspace', '루트 B'), 0o755); }
+  });
+
   it('keeps file system access in notion-io.ts, and every read of the export behind gate()', () => {
     const script = readFileSync('scripts/import-notion.ts', 'utf8');
     expect(script).not.toMatch(/from 'node:fs'|require\('node:fs'\)|from 'fs'/);
@@ -698,7 +720,7 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
     const io = readFileSync('scripts/notion-io.ts', 'utf8');
     const door = io.slice(io.indexOf('export const input = {'), io.indexOf('\nfunction readZip'));
     const methods = door.split('\n').filter((line) => /^  \w+: \(/.test(line));
-    expect(methods.length).toBe(7);
+    expect(methods.length).toBe(9);
     for (const line of methods) expect(door.slice(door.indexOf(line)).split('\n').slice(0, 2).join('\n')).toMatch(/gate\('/);
   });
 

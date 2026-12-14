@@ -5,7 +5,7 @@
 // access to `ioTrace`, so tests can prove nothing left out is ever opened. `own` is everything else: the mapping and
 // log in the state dir, temp dirs for extracted zips, and the user's own lists, none of them inside the export.
 import {
-  appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync,
+  appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync,
   realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dirent
 } from 'node:fs';
 import { join, posix, resolve as resolvePath } from 'node:path';
@@ -35,6 +35,10 @@ export type ZipIndex = { entries: ZipEntry[]; read(position: number, length: num
 export const input = {
   list: (rel: string, abs: string, verdict: Verdict): Dirent[] =>
     gate('list', rel, verdict, () => readdirSync(abs, { withFileTypes: true })),
+  /** A symlink's own text, not followed: where it points can be judged before anything there is touched. */
+  readlink: (rel: string, abs: string, verdict: Verdict) => gate('stat', rel, verdict, () => readlinkSync(abs)),
+  /** The path itself, a link not followed. */
+  lstat: (rel: string, abs: string, verdict: Verdict) => gate('stat', rel, verdict, () => lstatSync(abs)),
   realpath: (rel: string, abs: string, verdict: Verdict) => gate('stat', rel, verdict, () => realpathSync(abs)),
   stat: (rel: string, abs: string, verdict: Verdict) => gate('stat', rel, verdict, () => statSync(abs)),
   text: (rel: string, abs: string, verdict: Verdict) => gate('read', rel, verdict, () => readFileSync(abs, 'utf8')),

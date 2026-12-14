@@ -31,7 +31,8 @@ const HASH = /\s+([0-9a-f]{32})$/i;
 // Code spans and fenced blocks are matched first and left alone; otherwise a markdown link or image.
 const LINK = /(`+)[\s\S]*?\1|(!?)\[((?:[^\]\\\n]|\\.)*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)(\s+"[^"\n]*")?\)/g;
 
-type Entry = { rel: string; abs: string; size: number };
+/** `target`: for a symlink, the path inside the export it points to; it is judged along with `rel` on every read. */
+type Entry = { rel: string; abs: string; size: number; target?: string };
 export type Node = {
   key: string; kind: 'page' | 'db' | 'folder' | 'more'; title: string; rawTitle: string; hash?: string;
   md?: Entry; csv?: Entry; dir: string; children: Node[]; parent?: Node; of?: Node; part?: number;
@@ -147,7 +148,8 @@ function walk(inputDir: string, overlays: { abs: string; rel: string }[], judge:
   if (!fromExport.stat('', root, null).isDirectory()) throw new Error('입력은 Notion export zip을 푼 폴더여야 합니다. zip 파일이면 먼저 압축을 푸세요.');
   const files = new Map<string, Entry>(); const dirs = new Map<string, string[]>([['', []]]);
   const zips: Entry[] = []; const rejected: Issue[] = []; const seen = new Set([root]); let clashes = 0;
-  const visit = (absDir: string, relDir: string, base: string) => {
+  // `base`: the folder links must stay in (the export, or an extracted zip), and `baseRel` its path in the export.
+  const visit = (absDir: string, relDir: string, base: string, baseRel: string) => {
     // macOS unzip leftovers: AppleDouble `._x.md` files would otherwise turn into garbage pages.
     const entries = fromExport.list(relDir, absDir, relDir ? judge(relDir + '/') : null)
       .filter((e) => !(e.name === '__MACOSX' || e.name === '.DS_Store' || e.name.startsWith('._')))
@@ -157,33 +159,51 @@ function walk(inputDir: string, overlays: { abs: string; rel: string }[], judge:
       const rel = posix.join(relDir, e.name.normalize('NFC'));
       let abs = join(absDir, e.name); let isDir = e.isDirectory(); let size: number | undefined;
       const placeholder = () => { if (PAGE_FILE.test(rel) && !files.has(rel)) files.set(rel, { rel, abs: '', size: 0 }); };
+      let target: string | undefined;
       if (e.isSymbolicLink()) {
-        // Judged before it is followed, as a folder and as a file: a link left out is not even resolved.
-        if (judge(rel) || judge(rel + '/')) { placeholder(); continue; }
-        let real: string;
-        try { real = fromExport.realpath(rel, abs, null); } catch { rejected.push({ where: rel, what: 'symlink', reason: '대상 없음' }); continue; }
-        if (!inside(base, real)) { rejected.push({ where: rel, what: 'symlink', reason: '입력 폴더 밖' }); continue; }
-        const stat = fromExport.stat(rel, real, null);
-        abs = real; isDir = stat.isDirectory(); size = stat.isFile() ? stat.size : undefined;
-        if (!isDir && size === undefined) continue;
+        // Judged before it is followed: the link's own path, then where its text points, then where it really ends up
+        // (links may chain). Each must be inside the export and kept by rule R; nothing is touched before that.
+        // Judged as files: folder links are not followed (below).
+        if (judge(rel)) { placeholder(); continue; }
+        const refuse = (reason: string) => { rejected.push({ where: rel, what: 'symlink', reason }); };
+        const toRel = (absPath: string) => posix.join(baseRel, posix.relative(base, absPath));
+        // Hop by hop, never resolving more than one link at a time: each hop's path is judged before it is looked at,
+        // and every folder on the way must be a plain folder (folder links are not followed).
+        let at = abs; let found: { abs: string; size: number } | null = null; let why = '';
+        for (let hop = 0; hop < 8 && !found && !why; hop++) {
+          const text = fromExport.readlink(hop ? toRel(at) : rel, at, null);
+          const next = resolvePath(posix.dirname(at), text);
+          if (posix.isAbsolute(text) || !inside(base, next)) { why = '입력 폴더 밖'; break; }
+          if (judge(toRel(next))) { why = '제외된 경로를 가리킴'; break; }
+          const folders = posix.relative(base, posix.dirname(next)).split('/').filter(Boolean);
+          if (folders.some((_, k) => { const dir = join(base, ...folders.slice(0, k + 1)); return fromExport.lstat(toRel(dir), dir, null).isSymbolicLink(); })) { why = '폴더 symlink 는 따라가지 않음'; break; }
+          let stat;
+          try { stat = fromExport.lstat(toRel(next), next, null); } catch { why = '대상 없음'; break; }
+          if (stat.isSymbolicLink()) { at = next; continue; }
+          if (stat.isDirectory()) why = '폴더 symlink 는 따라가지 않음';
+          else if (stat.isFile()) found = { abs: next, size: stat.size };
+          else why = '대상 없음';
+        }
+        if (!found) { refuse(why || '순환 symlink'); continue; }
+        target = toRel(found.abs); abs = found.abs; size = found.size;
       } else if (!isDir && !e.isFile()) continue;
       if (isDir) {
         if (judge(rel + '/')) continue;
         if (seen.has(abs)) { rejected.push({ where: rel, what: 'symlink', reason: '순환 또는 중복 폴더' }); continue; }
         seen.add(abs);
         if (!dirs.has(rel)) { dirs.get(relDir)!.push(rel); dirs.set(rel, []); }
-        visit(abs, rel, base);
+        visit(abs, rel, base, baseRel);
         continue;
       }
       if (judge(rel)) { placeholder(); continue; }
       size ??= fromExport.stat(rel, abs, null).size;
       if (ext(rel) === '.zip') zips.push({ rel, abs, size });
       else if (files.has(rel) && files.get(rel)!.abs) clashes++;
-      else files.set(rel, { rel, abs, size });
+      else files.set(rel, { rel, abs, size, target });
     }
   };
-  visit(root, '', root);
-  for (const overlay of overlays) visit(overlay.abs, overlay.rel, overlay.abs);
+  visit(root, '', root, '');
+  for (const overlay of overlays) visit(overlay.abs, overlay.rel, overlay.abs, overlay.rel);
   return { root, files, dirs, zips, rejected, clashes };
 }
 
@@ -289,7 +309,9 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   for (const rel of known.paths()) {
     const verdict = nameRule(rel); if (verdict?.why === '판정 불가') unsure.add(verdict.unit);
   }
-  const read = (file: Entry) => fromExport.text(file.rel, file.abs, nameRule(file.rel));
+  // A file is opened only when its path, and for a symlink the path it points to, are both kept.
+  const verdictOf = (file: Entry) => nameRule(file.rel) ?? (file.target ? nameRule(file.target) : null);
+  const read = (file: Entry) => fromExport.text(file.rel, file.abs, verdictOf(file));
   const titleIssues: Issue[] = [];
   const checkTitle = (node: Node) => {
     const raw = node.rawTitle.normalize('NFC').replace(/\s+/g, ' ').trim();
@@ -386,7 +408,7 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
       if (!mime) reason = `허용되지 않는 형식(${ext(file.rel) || '확장자 없음'})`;
       else if (file.size > MAX_FILE_BYTES) reason = '20MiB 초과';
       else {
-        const head = fromExport.head(file.rel, file.abs, nameRule(file.rel), 12);
+        const head = fromExport.head(file.rel, file.abs, verdictOf(file), 12);
         if (!isAllowedFile(mime, head)) reason = '내용이 형식과 다름';
       }
       verdicts.set(file.rel, reason);
@@ -447,7 +469,7 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   const referenced = new Set([...fileRefs.values()].map((f) => f.rel));
   return {
     root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist, clashes, isExcluded, isRuledOut, known, nameRule, unsure,
-    bytes: (file: Entry) => fromExport.bytes(file.rel, file.abs, nameRule(file.rel)),
+    bytes: (file: Entry) => fromExport.bytes(file.rel, file.abs, verdictOf(file)),
     rejected: rejected.filter((r) => !isExcluded(r.where)),
     titleIssues: titleIssues.filter((t) => !excluded.has(t.node!)),
     zips: zips.filter((z) => !isExcluded(z.rel)),
