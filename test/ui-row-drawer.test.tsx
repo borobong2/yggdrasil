@@ -435,4 +435,28 @@ it('applies a title filter to the title edited in the panel: the row stays while
   fireEvent.click(within(drawer()).getByLabelText('행 문서 닫기'));
   await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
   await waitFor(() => expect(rowIds()).toEqual([rowB]));
+  cleanup(); // reload: the same rows as right after closing
+  render(<DocumentsWorkspace token="" />);
+  await tableOf();
+  await waitFor(() => expect(rowIds()).toEqual([rowB]));
+});
+
+it('re-sorts on the title edited in the panel, the same order a reload gives', async () => {
+  vi.stubGlobal('fetch', server({ withTable: true, view: { ...emptyView(), sorts: [{ property: 'title', direction: 'asc' }] } }));
+  history.replaceState(null, '', `#document-${host}`);
+  render(<DocumentsWorkspace token="" />);
+  const table = await tableOf();
+  const rowIds = () => [...document.querySelectorAll('table[data-database] tbody tr[data-row-id]')].map((tr) => tr.getAttribute('data-row-id'));
+  await waitFor(() => expect(rowIds()).toEqual([rowA, rowB]));
+  fireEvent.click((await table.findAllByLabelText('Same 열기'))[0]!);
+  await waitFor(() => expect(rowTitle().value).toBe('Same'));
+  fireEvent.change(rowTitle(), { target: { value: 'zzzz-final' } });
+  await within(drawer()).findByText('저장됨');
+  fireEvent.click(within(drawer()).getByLabelText('행 문서 닫기'));
+  await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
+  expect(rowIds()).toEqual([rowB, rowA]);
+  cleanup();
+  render(<DocumentsWorkspace token="" />);
+  await tableOf();
+  await waitFor(() => expect(rowIds()).toEqual([rowB, rowA]));
 });
