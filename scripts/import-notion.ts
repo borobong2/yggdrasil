@@ -111,7 +111,7 @@ process.once('exit', () => { for (const dir of temps) rmSync(dir, { recursive: t
 export function plan(input: string, options: Filters = {}) {
   let temp: string | undefined;
   const cleanup = () => { if (temp) { rmSync(temp, { recursive: true, force: true }); temps.delete(temp); } };
-  const overlays: { abs: string; rel: string }[] = []; const tried = new Set<string>(); const failed: Issue[] = [];
+  const overlays: { abs: string; rel: string }[] = []; const tried = new Set<string>(); const failed: Issue[] = []; const skipped = new Set<string>();
   try {
     for (let round = 0; ; round++) {
       const p = planOnce(input, options, overlays);
@@ -119,7 +119,13 @@ export function plan(input: string, options: Filters = {}) {
       if (!todo.length || round === 10) {
         for (const z of todo) failed.push({ where: z.rel, what: 'zip', reason: 'zip 중첩이 너무 깊음' });
         // Judged against the final tree: a page found in a later zip may have excluded an earlier one.
-        return { ...p, zips: failed.filter((f) => !p.isExcluded(f.where)).map((f) => ({ ...f, where: maskIds(f.where) })), temp, cleanup };
+        // Pages skipped inside zips never became nodes; count each excluded page once, like the ones on disk.
+        const units = new Map<string, string>();
+        for (const rel of skipped) { const rule = p.nameRule(rel); if (rule) units.set(rule.unit, rule.why); }
+        const covered = (unit: string) => [...p.excludedKeys, ...units.keys()].some((key) => key !== unit && unit.startsWith(key + '/')) || p.excludedKeys.has(unit);
+        const excluded = { ...p.excluded };
+        for (const [unit, why] of units) if (!covered(unit)) excluded[why] = (excluded[why] ?? 0) + 1;
+        return { ...p, excluded, zips: failed.filter((f) => !p.isExcluded(f.where)).map((f) => ({ ...f, where: maskIds(f.where) })), temp, cleanup };
       }
       // Shallowest first: multi-part zips at the top may hold the pages that decide whether a deeper zip is excluded.
       const depth = (rel: string) => rel.split('/').length;
@@ -133,7 +139,13 @@ export function plan(input: string, options: Filters = {}) {
         tried.add(z.abs);
         const at = posix.dirname(z.rel) === '.' ? '' : posix.dirname(z.rel);
         // Only entries outside excluded pages are written; the rest are read from the zip's index and skipped.
-        try { overlays.push({ abs: extractZip(z.abs, temp, (name) => !p.isExcluded(posix.join(at, name))), rel: at }); }
+        const keep = (name: string) => {
+          const rel = posix.join(at, name);
+          if (!p.isExcluded(rel)) return true;
+          if (/\.(md|csv)$/i.test(name)) skipped.add(rel);
+          return false;
+        };
+        try { overlays.push({ abs: extractZip(z.abs, temp, keep), rel: at }); }
         catch (error) { failed.push({ where: z.rel, what: 'zip', reason: (error as Error).message }); }
       }
     }
@@ -209,15 +221,17 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   // Folders are also judged by name alone, for a page whose .md is not (yet) visible, e.g. still inside another
   // part zip: a folder whose id or title is excluded, or, with an allowlist, whose first id is not allowlisted.
   const allowed = options.allowlist && new Set(options.allowlist);
-  const excludedByName = (rel: string) => {
+  // Returns the excluded page's own path (its key) and why, for a path inside it.
+  const nameRule = (rel: string): { why: string; unit: string } | null => {
     const parts = rel.split('/'); const leaf = parts.pop()!;
     if (/\.(md|csv)$/i.test(leaf)) parts.push(leaf.replace(/(_all)?\.(md|csv)$/i, ''));
     const folders = parts.map((name) => ({ id: name.match(HASH)?.[1]?.toLowerCase(), title: name.replace(HASH, '').normalize('NFC').trim() }));
-    if (folders.some((f) => f.id && rules.has(f.id) || rules.has(f.title))) return true;
-    const top = folders.find((f) => f.id);
-    return !!(allowed && top && !allowed.has(top.id!));
+    const ruled = folders.findIndex((f) => f.id && rules.has(f.id) || rules.has(f.title));
+    if (ruled >= 0) return { why: '제외 규칙', unit: parts.slice(0, ruled + 1).join('/') };
+    const top = folders.findIndex((f) => f.id);
+    return allowed && top >= 0 && !allowed.has(folders[top]!.id!) ? { why: 'allowlist 밖', unit: parts.slice(0, top + 1).join('/') } : null;
   };
-  const isExcluded = (rel: string) => excludedEntries.has(rel) || excludedDirs.some((dir) => rel.startsWith(dir)) || excludedByName(rel);
+  const isExcluded = (rel: string) => excludedEntries.has(rel) || excludedDirs.some((dir) => rel.startsWith(dir)) || !!nameRule(rel);
 
   const nodeByRel = new Map<string, Node>(); const byHash = new Map<string, Node | null>();
   for (const n of all) {
@@ -297,7 +311,7 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   }
   const referenced = new Set([...fileRefs.values()].map((f) => f.rel));
   return {
-    root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist, clashes, isExcluded,
+    root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist, clashes, isExcluded, nameRule, excludedKeys: new Set([...excluded.keys()].map((n) => n.key)),
     rejected: rejected.filter((r) => !isExcluded(r.where)),
     titleIssues: titleIssues.filter((t) => !excluded.has(t.node!)),
     zips: zips.filter((z) => !isExcluded(z.rel)),
@@ -487,6 +501,7 @@ export async function apply(p: Plan, options: { baseUrl: string; token: string; 
 }
 
 const MAX_PAGE_BYTES = 50 * 1024 * 1024;
+const MAX_INNER_ZIP_BYTES = 1024 * 1024 * 1024;
 
 /** A small zip reader (stored and deflate, zip64): reads the index, refuses the whole zip on an entry that would land
  *  outside it, a symlink or encryption, then writes only the entries `keep` accepts into a new dir under `base`. */
@@ -544,10 +559,11 @@ function extractZip(zip: string, base: string, keep: (name: string) => boolean):
         if (!inside(dir, target)) throw new Error('폴더 밖을 가리키는 항목이 있어 풀지 않음');
         if (existsSync(target)) continue;
         mkdirSync(join(target, '..'), { recursive: true });
-        const page = /\.(md|csv)$/i.test(name);
+        const kind = /\.(md|csv)$/i.test(name) ? 'page' : /\.zip$/i.test(name) ? 'zip' : 'file';
         // ponytail: an attachment over the upload limit is only ever refused, so it becomes an empty file of the same size.
-        if (!page && entry.unpacked > MAX_FILE_BYTES) { writeFileSync(target, ''); truncateSync(target, entry.unpacked); continue; }
-        if (entry.unpacked > MAX_PAGE_BYTES) throw new Error('너무 큰 페이지 항목');
+        if (kind === 'file' && entry.unpacked > MAX_FILE_BYTES) { writeFileSync(target, ''); truncateSync(target, entry.unpacked); continue; }
+        // ponytail: entries are inflated in memory; a zip inside a zip over 1 GiB must be extracted by hand first.
+        if (kind === 'page' && entry.unpacked > MAX_PAGE_BYTES || kind === 'zip' && entry.unpacked > MAX_INNER_ZIP_BYTES) throw new Error(kind === 'zip' ? '안쪽 zip이 1GiB를 넘어 먼저 따로 풀어야 함' : '너무 큰 페이지 항목');
         const local = read(entry.offset, 30);
         if (local.readUInt32LE(0) !== 0x04034b50) throw new Error('zip 손상');
         const raw = read(entry.offset + 30 + local.readUInt16LE(26) + local.readUInt16LE(28), entry.packed);

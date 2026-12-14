@@ -321,6 +321,45 @@ describe('YG-115 Notion import: nested zips', () => {
     expect(tree(input)).toEqual(before);
   });
 
+  it('opens an inner zip larger than the attachment limit and keeps its pages and PDFs', () => {
+    const pdf = (n: number) => Buffer.concat([Buffer.from(`%PDF-1.4 ${n}\n`), Buffer.alloc(11 * 1024 * 1024)]);
+    const inner = zip([
+      { name: `${P}/큰 첨부 cc2b3c4d5e6f40718293a4b5c6d7e8f8.md`, data: '# 큰 첨부\n\n[a](%ED%81%B0%20%EC%B2%A8%EB%B6%80%20cc2b3c4d5e6f40718293a4b5c6d7e8f8/a.pdf) [b](%ED%81%B0%20%EC%B2%A8%EB%B6%80%20cc2b3c4d5e6f40718293a4b5c6d7e8f8/b.pdf)\n' },
+      { name: `${P}/큰 첨부 cc2b3c4d5e6f40718293a4b5c6d7e8f8/a.pdf`, data: pdf(1) },
+      { name: `${P}/큰 첨부 cc2b3c4d5e6f40718293a4b5c6d7e8f8/b.pdf`, data: pdf(2) },
+      { name: `${P}/작은 쪽 dd2b3c4d5e6f40718293a4b5c6d7e8f8.md`, data: '# 작은 쪽\n' }
+    ]);
+    expect(inner.length).toBeGreaterThan(20 * 1024 * 1024);
+    writeFileSync(join(input, 'Part-5.zip'), zip([{ name: 'inner.zip', data: inner }]));
+    const p = plan(input, { exclude: [OTHER] });
+    expect(p.zips).toEqual([]);
+    expect(p.docs.map((d) => d.title)).toEqual(expect.arrayContaining(['큰 첨부', '작은 쪽']));
+    expect([...p.fileRefs.values()].filter((f) => f.rel.endsWith('.pdf') && f.size > 1024).map((f) => f.size)).toEqual([pdf(1).length, pdf(2).length]);
+    expect(p.rejectedFiles.size).toBe(2); // the fixture's own .txt and fake .png only
+    p.cleanup();
+  });
+
+  it('counts excluded roots the same whether they come as folders or inside a part zip', () => {
+    // Same two roots, once on disk and once packed in one part zip: one allowed, one not.
+    const pages = [
+      { name: `${P}/허용 ee2b3c4d5e6f40718293a4b5c6d7e8f8.md`, data: '# 허용\n' },
+      { name: `${P}/불허 ff2b3c4d5e6f40718293a4b5c6d7e8f8.md`, data: '# 불허\n' },
+      { name: `${P}/불허 ff2b3c4d5e6f40718293a4b5c6d7e8f8/하위 0a2b3c4d5e6f40718293a4b5c6d7e8f8.md`, data: '# 하위\n' }
+    ];
+    const flat = join(work, 'flat'); const packed = join(work, 'packed');
+    for (const page of pages) { mkdirSync(join(flat, page.name, '..'), { recursive: true }); writeFileSync(join(flat, page.name), page.data); }
+    mkdirSync(packed); writeFileSync(join(packed, 'Part-1.zip'), zip(pages));
+    const allow = ['ee2b3c4d5e6f40718293a4b5c6d7e8f8'];
+    const [a, b] = [plan(flat, { allowlist: allow }), plan(packed, { allowlist: allow })];
+    expect(a.excluded).toEqual({ 'allowlist 밖': 1 });
+    expect(b.excluded).toEqual(a.excluded);
+    expect(b.docs.map((d) => d.title)).toEqual(a.docs.map((d) => d.title));
+    const [c, d] = [plan(flat, { exclude: ['불허'] }), plan(packed, { exclude: ['불허'] })];
+    expect(d.excluded).toEqual(c.excluded);
+    expect(c.excluded).toEqual({ '제외 규칙': 1 });
+    for (const p of [a, b, c, d]) p.cleanup();
+  });
+
   it('never opens or names a zip under an excluded page', () => {
     writeFileSync(join(input, P, `남의 공유 페이지 ${OTHER}`, `첨부 ${OTHER}.zip`), zip([{ name: 'evil/../../x.md', data: '# 비밀\n' }]));
     for (const filters of [{ exclude: [OTHER] }, { allowlist: [HOME] }]) {
