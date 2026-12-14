@@ -29,6 +29,7 @@ it.skipIf(!hasTools && !process.env.CI)('restore-db.sh replaces app data with th
     await migrate(drizzle(db), { migrationsFolder: 'drizzle' });
     const marker = crypto.randomUUID();
     await db.query('INSERT INTO app_owners (owner_id) VALUES ($1)', [marker]);
+    await db.query('CREATE TABLE "spaced name" (id int)'); // TOC names may contain spaces
     const migrations = (await one('SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations')).n;
     const dump = join(dir, 'backup.dump');
     await run('pg_dump', ['--format=custom', '-Z0', '--no-owner', '--no-privileges', '--schema=public', '--schema=drizzle', `--dbname=${url}`, `--file=${dump}`], { env });
@@ -39,7 +40,7 @@ it.skipIf(!hasTools && !process.env.CI)('restore-db.sh replaces app data with th
     const acl = await one(`SELECT nspacl::text AS acl FROM pg_namespace WHERE nspname = 'public'`);
     const restored = await run('bash', [resolve('scripts/backup/restore-db.sh'), dump], { env });
     expect(restored.stdout).toMatch(/restore: ok backup\.dump — public tables: \d+, migrations: \d+/);
-    expect(await one(`SELECT to_regclass('public.post_backup_feature') IS NULL AS gone`)).toEqual({ gone: true });
+    expect(await one(`SELECT to_regclass('public.post_backup_feature') IS NULL AS gone, to_regclass('public."spaced name"') IS NOT NULL AS spaced`)).toEqual({ gone: true, spaced: true });
     expect(await one(`SELECT count(*)::int AS n FROM information_schema.columns WHERE table_name = 'app_owners' AND column_name = 'post_backup'`)).toEqual({ n: 0 });
     expect((await db.query('SELECT owner_id FROM app_owners')).rows).toEqual([{ owner_id: marker }]);
     expect(await one('SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations')).toEqual({ n: migrations });
@@ -61,10 +62,43 @@ it.skipIf(!hasTools && !process.env.CI)('restore-db.sh replaces app data with th
     await db.query('CREATE SCHEMA outside_app; CREATE VIEW outside_app.owner_view AS SELECT owner_id FROM public.app_owners');
     const dependent = await restore(dump);
     expect(dependent.code).toBe(1);
-    expect(dependent.stderr).toContain('objects outside public/drizzle depend on app objects and would be removed: relation outside_app.owner_view');
+    expect(dependent.stderr).toContain('objects outside public/drizzle depend on app objects and would be removed:');
+    expect(dependent.stderr).toContain('view outside_app.owner_view');
     expect(dependent.stderr).toContain('restore: FAIL restore rolled back — database unchanged');
     expect(await one(`SELECT to_regclass('outside_app.owner_view') IS NOT NULL AS view, to_regclass('public.keep_me') IS NOT NULL AS kept`)).toEqual({ view: true, kept: true });
     await db.query('DROP SCHEMA outside_app CASCADE');
+
+    // A dependency that is not an object of another schema: a column default there using a public sequence.
+    await db.query(`CREATE SEQUENCE public.verify_seq; CREATE SCHEMA outside_app;
+      CREATE TABLE outside_app.audit (id bigint DEFAULT nextval('public.verify_seq'))`);
+    const hidden = await restore(dump);
+    expect(hidden.code).toBe(1);
+    expect(hidden.stderr).toContain('default value for column id of table outside_app.audit');
+    expect(await one(`SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef WHERE adrelid = 'outside_app.audit'::regclass`)).toEqual({ def: `nextval('verify_seq'::regclass)` });
+    await db.query('DROP SCHEMA outside_app CASCADE; DROP SEQUENCE public.verify_seq');
+
+    // Publication membership (Supabase realtime) belongs to the database: kept across the restore, with its column
+    // list and row filter.
+    await db.query(`CREATE PUBLICATION restore_pub FOR TABLE public.app_owners (owner_id) WHERE (owner_id IS NOT NULL) WITH (publish = 'insert')`);
+    const published = await restore(dump);
+    expect(published.stdout).toContain('restore: ok');
+    expect(await one(`SELECT attnames::text AS cols, rowfilter FROM pg_publication_tables WHERE pubname = 'restore_pub'`)).toEqual({ cols: '{owner_id}', rowfilter: '(owner_id IS NOT NULL)' });
+    await db.query('DROP PUBLICATION restore_pub');
+
+    // Anything else outside the app schemas that changes while restoring (here an event trigger granting on another
+    // schema during DDL) is caught by the before/after fingerprint and rolls everything back.
+    await db.query('CREATE TABLE keep_me_2 (id int)');
+    await db.query(`CREATE SCHEMA outside_app; CREATE TABLE outside_app.t (id int);
+      CREATE FUNCTION outside_app.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands() WHERE schema_name = 'public')
+           AND NOT has_table_privilege('public', 'outside_app.t', 'SELECT') THEN GRANT SELECT ON outside_app.t TO PUBLIC; END IF; END $$;
+      CREATE EVENT TRIGGER restore_side_effect ON ddl_command_end EXECUTE FUNCTION outside_app.on_ddl()`);
+    const changed = await restore(dump);
+    expect(changed.code).toBe(1);
+    expect(changed.stderr).toContain('state outside public/drizzle changed during the restore:');
+    expect(changed.stderr).toContain('grant: outside_app.t');
+    expect(await one(`SELECT to_regclass('public.keep_me_2') IS NOT NULL AS kept, has_table_privilege('public', 'outside_app.t', 'SELECT') AS granted`)).toEqual({ kept: true, granted: false });
+    await db.query('DROP EVENT TRIGGER restore_side_effect; DROP SCHEMA outside_app CASCADE');
 
     // A dump that fails half-way through (bad row in the uncompressed data, after the schemas were dropped):
     // the single transaction rolls back and the database stays exactly as it was.
@@ -73,6 +107,7 @@ it.skipIf(!hasTools && !process.env.CI)('restore-db.sh replaces app data with th
     expect(at).toBeGreaterThan(0);
     bytes.write('z'.repeat(marker.length), at);
     writeFileSync(join(dir, 'broken.dump'), bytes);
+    await db.query('CREATE TABLE IF NOT EXISTS keep_me (id int)');
     const broken = await restore(join(dir, 'broken.dump'));
     expect(broken.code).toBe(1);
     expect(broken.stderr).toContain('restore: FAIL restore rolled back — database unchanged');
