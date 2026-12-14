@@ -48,7 +48,7 @@ export function DocumentsWorkspace({ token }: Props) {
 
   const selected = documents.find((d) => d.id === selectedId) ?? null;
   const htmlSelected = selected?.format === 'html';
-  const children = (parentId: string | null) => documents.filter((d) => d.parentId === parentId);
+  const children = (parentId: string | null) => documents.filter((d) => d.parentId === parentId && !d.databaseId); // database rows live in their table
   const ancestors = (doc: Document | null): Document[] => { const chain: Document[] = []; for (let d = doc; d?.parentId;) { d = documents.find((x) => x.id === d!.parentId) ?? null; if (d) chain.unshift(d); } return chain; };
   const isInside = (id: string, ancestorId: string) => ancestors(documents.find((d) => d.id === id) ?? null).some((d) => d.id === ancestorId);
 
@@ -303,7 +303,7 @@ export function DocumentsWorkspace({ token }: Props) {
             <div className="mt-4 md:ml-0">
               {selected.format === 'html'
                 ? <HtmlDocument key={selected.id} body={selected.body} onChange={body => edit(selected.id, { body })} />
-                : <FileToken value={token}><BlockEditor key={selected.id} initial={selected.body} issues={issues} onChange={(body) => edit(selected.id, { body })} onMention={(issueId) => void mention(issueId)} onUpload={(file) => startUpload(selected.id, file, headers)} /></FileToken>}
+                : <FileToken value={token}><BlockEditor key={selected.id} initial={selected.body} issues={issues} onChange={(body) => edit(selected.id, { body })} onMention={(issueId) => void mention(issueId)} onUpload={(file) => startUpload(selected.id, file, headers)} database={{ documentId: selected.id, headers }} /></FileToken>}
             </div>
             {children(selected.id).length > 0 && <ul aria-label="하위 페이지" className="mb-6 space-y-0.5">{children(selected.id).map((doc) => <li key={doc.id}>
               <button type="button" className="flex items-center gap-2 rounded-md px-1 py-1 text-[15px] underline decoration-line-strong underline-offset-4 hover:bg-sunken" onClick={() => void open(doc.id)}>

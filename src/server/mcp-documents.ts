@@ -52,7 +52,8 @@ export function registerDocumentTools(server: McpServer, ownerId: string): void 
     const docs = [...await listDocuments(ownerId), ...(includeArchived ? await listDocuments(ownerId, true) : [])];
     const needle = q?.toLocaleLowerCase();
     // ponytail: filters in memory over one owner's pages; push into SQL if a workspace grows past a few thousand docs.
-    return docs.filter((doc) => (parentId === undefined || doc.parentId === parentId) && (!needle || `${doc.title}\n${doc.body}`.toLocaleLowerCase().includes(needle)))
+    // Database rows belong to their table, not the page list.
+    return docs.filter((doc) => !doc.databaseId && (parentId === undefined || doc.parentId === parentId) && (!needle || `${doc.title}\n${doc.body}`.toLocaleLowerCase().includes(needle)))
       .slice(0, limit).map(({ id, title, icon, format, parentId, position, archivedAt, updatedAt }) => ({ id, title, icon, format, parentId, position, archivedAt, updatedAt }));
   }));
   const linkInput = z.object({ documentId: z.uuid(), todo: todoRef }).strict();

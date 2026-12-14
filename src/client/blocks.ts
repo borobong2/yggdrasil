@@ -1,8 +1,9 @@
 // Markdown <-> flat block list for the document editor. The stored body stays plain markdown (MCP read_document).
 // Conventions: callout = GitHub alert `> [!NOTE]`, toggle = `<details><summary>`; issue mention = `[@title](#issue-<id>)`.
 // Table (YG-48) = GFM pipe table kept as its markdown text; tableCells() reads it for rendering.
+// Database = a ```database fence holding the database id; other readers see a code block, nothing is lost.
 // ponytail: blocks are flat (no nesting); indented sub-lists survive as raw text inside their parent item.
-export type BlockType = 'p' | 'h1' | 'h2' | 'h3' | 'bullet' | 'numbered' | 'todo' | 'quote' | 'code' | 'divider' | 'callout' | 'toggle' | 'table';
+export type BlockType = 'p' | 'h1' | 'h2' | 'h3' | 'bullet' | 'numbered' | 'todo' | 'quote' | 'code' | 'divider' | 'callout' | 'toggle' | 'table' | 'database';
 export type Block = { id: string; type: BlockType; text: string; checked?: boolean; lang?: string };
 
 let seq = 0;
@@ -10,6 +11,7 @@ export const blockId = () => `b${Date.now().toString(36)}${(seq++).toString(36)}
 export const block = (type: BlockType = 'p', text = '', extra: Partial<Block> = {}): Block => ({ id: blockId(), type, text, ...extra });
 
 const listTypes: BlockType[] = ['bullet', 'numbered', 'todo'];
+const databaseIdRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const fenceRe = /^(`{3,}|~{3,})\s*([^`\s]*)\s*$/;
 const startsBlock = (line: string) => /^(#{1,3} |[-*+] |\d+[.)] |>|```|~~~|<details>\s*$)/.test(line) || /^(-{3,}|\*{3,}|_{3,})\s*$/.test(line);
 
@@ -50,7 +52,8 @@ export function parseMarkdown(markdown: string): Block[] {
       const close = new RegExp(`^${m[1]![0] === '`' ? '`' : '~'}{${m[1]!.length},}\\s*$`);
       const body: string[] = [];
       while (++i < lines.length && !close.test(lines[i]!)) body.push(lines[i]!);
-      blocks.push(block('code', body.join('\n'), m[2] ? { lang: m[2] } : {}));
+      if (m[2] === 'database' && body.length === 1 && databaseIdRe.test(body[0]!.trim())) blocks.push(block('database', body[0]!.trim()));
+      else blocks.push(block('code', body.join('\n'), m[2] ? { lang: m[2] } : {}));
     } else if (/^<details>\s*$/.test(line)) {
       const body: string[] = [];
       while (++i < lines.length && !/^<\/details>\s*$/.test(lines[i]!)) body.push(lines[i]!);
@@ -89,6 +92,7 @@ function serializeBlock(b: Block, number: number): string {
     case 'quote': return quoted(b.text);
     case 'callout': return `> [!NOTE]\n${quoted(b.text)}`;
     case 'divider': return '---';
+    case 'database': return `\`\`\`database\n${b.text}\n\`\`\``;
     case 'code': {
       const fence = '`'.repeat(Math.max(3, ...(b.text.match(/`{3,}/g) ?? []).map((run) => run.length + 1)));
       return `${fence}${b.lang ?? ''}\n${b.text}\n${fence}`;
