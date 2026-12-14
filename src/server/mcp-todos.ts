@@ -28,7 +28,7 @@ const createItem = z.object({ area: name, ...todoFields, prefix: prefix.nullable
 
 export function registerTodoTools(server: McpServer, ownerId: string): void {
   server.registerTool('create_todo', {
-    description: 'Create a todo in an area (커리어, 개인, 루틴, 잡일, 수익화, 부동산, 결혼, …). Defaults: area 개인, epic 일반, status todo, priority p3. Missing areas/epics are created. scheduledAt (start/planned), targetAt (internal completion target), dueAt (real deadline) are optional and independent; equal or reversed dates are valid. Dates are all-day, offset timestamps are timed. Optional recurrence makes it a repeating series (dueAt defaults to the first slot). An epic with a default ticket prefix (e.g. 프로젝트/yggdrasil → YG) gives the todo its next key unless prefix is null. For several todos use create_todos.',
+    description: 'Create a todo in an area (커리어, 개인, 루틴, 잡일, 수익화, 부동산, 결혼, …). Defaults: area 개인, epic 일반, status todo, priority p3. Missing areas/epics are created (projects/milestones are not). If the epic name is in several projects/milestones of the area, pass project (and milestone) to pick one, otherwise the call fails. scheduledAt (start/planned), targetAt (internal completion target), dueAt (real deadline) are optional and independent; equal or reversed dates are valid. Dates are all-day, offset timestamps are timed. Optional recurrence makes it a repeating series (dueAt defaults to the first slot). An epic with a default ticket prefix (e.g. 프로젝트/yggdrasil → YG) gives the todo its next key unless prefix is null. For several todos use create_todos.',
     inputSchema: createItem, annotations: todoWrite
   }, (input) => result(() => createTodo(ownerId, input, 'mcp')));
   server.registerTool('create_todos', {
@@ -42,7 +42,7 @@ export function registerTodoTools(server: McpServer, ownerId: string): void {
   server.registerTool('list_todos', {
     description: 'List your todos, compact (notes cut to 120 characters unless includeNotes). Default: open (backlog/todo/doing), not archived. Done-only lists are newest completion first; otherwise priority, then due date. dueAfter is inclusive, dueBefore exclusive. Pass nextCursor back as cursor for more.',
     inputSchema: z.object({
-      status: z.array(todoFields.status).min(1).max(4).optional(), area: name.optional(), epic: name.optional(),
+      status: z.array(todoFields.status).min(1).max(4).optional(), area: name.optional(), epic: name.optional(), project: name.optional(),
       hold: z.enum(['waiting', 'blocked', 'scheduled', 'none']).optional(), dueBefore: todoFields.dueAt.unwrap().optional(), dueAfter: todoFields.dueAt.unwrap().optional(),
       hasKey: z.boolean().optional(), q: z.string().trim().min(1).max(200).optional().describe('Substring of title, key or notes'),
       includeArchived: z.boolean().optional(), includeNotes: z.boolean().optional(),
@@ -114,17 +114,19 @@ function registerTodoResources(server: McpServer, ownerId: string) {
   });
 }
 
+/** area/project/milestone/epic, skipping 미배정 levels. */
+const place = (todo: Todo) => [todo.area, todo.project, todo.milestone, todo.epic].filter(Boolean).join('/');
 const due = (todo: Todo) => todo.dueAt && formatDay(todo.dueAt, todo.dueAllDay);
 const target = (todo: Todo) => todo.targetAt && formatDay(todo.targetAt, todo.targetAllDay);
 const scheduled = (todo: Todo) => todo.scheduledAt && formatDay(todo.scheduledAt, todo.scheduledAllDay);
 function markdown(uri: URL, text: string) { return { contents: [{ uri: uri.href, mimeType: 'text/markdown', text }] }; }
 function list(title: string, todos: Todo[], heading = '#') { return `${heading} ${title}\n\n${todos.length ? todos.map(line).join('\n') : '_없음_'}\n`; }
 function line(todo: Todo) {
-  const parts = [todo.priority.toUpperCase(), `${todo.area}/${todo.epic}`, todo.status, todo.dueAt && `마감 ${due(todo)}`, todo.scheduledAt && `시작/예정 ${scheduled(todo)}`, todo.targetAt && `내부 완료 목표 ${target(todo)}`, todo.hold && [todo.hold, todo.holdReason].filter(Boolean).join(': '), todo.recurrence && `반복 ${recurrenceLabel(todo.recurrence)}`];
+  const parts = [todo.priority.toUpperCase(), place(todo), todo.status, todo.dueAt && `마감 ${due(todo)}`, todo.scheduledAt && `시작/예정 ${scheduled(todo)}`, todo.targetAt && `내부 완료 목표 ${target(todo)}`, todo.hold && [todo.hold, todo.holdReason].filter(Boolean).join(': '), todo.recurrence && `반복 ${recurrenceLabel(todo.recurrence)}`];
   return `- [${todo.status === 'done' ? 'x' : ' '}] ${todo.key ? `${todo.key}: ` : ''}${todo.title} — ${parts.filter(Boolean).join(' · ')} (id: ${todo.id})`;
 }
 function detail(todo: Todo) {
-  const rows = [['키', todo.key], ['id', todo.id], ['영역', `${todo.area}/${todo.epic}`], ['상태', todo.status], ['우선순위', todo.priority.toUpperCase()], ['마감', due(todo)], ['시작/예정', scheduled(todo)], ['내부 완료 목표', target(todo)],
+  const rows = [['키', todo.key], ['id', todo.id], ['영역', place(todo)], ['상태', todo.status], ['우선순위', todo.priority.toUpperCase()], ['마감', due(todo)], ['시작/예정', scheduled(todo)], ['내부 완료 목표', target(todo)],
     ['완료', todo.completedAt && formatDay(todo.completedAt, false)], ['보관', todo.archivedAt && formatDay(todo.archivedAt, false)],
     ['보류', todo.hold && [todo.hold, todo.holdReason].filter(Boolean).join(': ')], ['예상', todo.estimateMinutes && `${todo.estimateMinutes}분`], ['실제', todo.actualMinutes && `${todo.actualMinutes}분`], ['반복', todo.recurrence && recurrenceLabel(todo.recurrence)], ['출처', todo.source]];
   return `# ${todo.title}\n\n${rows.filter(([, value]) => value).map(([label, value]) => `- ${label}: ${value}`).join('\n')}\n${todo.notes ? `\n## 메모\n\n${todo.notes}\n` : ''}`;

@@ -1,12 +1,14 @@
-import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
-import type { Epic, GitHubSummary, Goal, Issue, IssueStatus, Priority } from '../contracts/items.js';
+import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import type { Epic, GitHubSummary, Goal, Issue, IssueStatus, Milestone, Priority, Project } from '../contracts/items.js';
 import { getDb } from './db.js';
-import { epics, goals, issueEvidence, issues, recurrences } from './schema.js';
+import { epics, goals, issueEvidence, issues, milestones, projects, recurrences } from './schema.js';
 import { spawnNext, toRecurrence } from './recurrences.js';
 import { allocateKey } from './ticket-keys.js';
 
 const db = getDb();
 export class NotFoundError extends Error {}
+/** YG-112: a placement that cannot hold (milestone outside the given project). */
+export class WorkValidationError extends Error {}
 
 export async function createGoal(ownerId: string, title: string): Promise<Goal> { return goal((await db.insert(goals).values({ id: crypto.randomUUID(), ownerId, title }).returning())[0]!); }
 export async function listGoals(ownerId: string): Promise<Goal[]> { return (await db.select().from(goals).where(eq(goals.ownerId, ownerId)).orderBy(desc(goals.createdAt), desc(goals.id))).map(goal); }
@@ -14,10 +16,49 @@ export async function getGoal(ownerId: string, id: string): Promise<Goal> { retu
 export async function updateGoal(ownerId: string, id: string, title: string): Promise<Goal> { return goal(await changed(goals, ownerId, id, { title })); }
 export async function deleteGoal(ownerId: string, id: string): Promise<void> { await removed(goals, ownerId, id); }
 
-export async function createEpic(ownerId: string, goalId: string, title: string): Promise<Epic> { await goalRow(ownerId, goalId); return epic((await db.insert(epics).values({ id: crypto.randomUUID(), ownerId, goalId, title }).returning())[0]!); }
+// YG-112 projects (in a goal) and milestones (in a project, optional target day).
+export async function createProject(ownerId: string, goalId: string, title: string): Promise<Project> { await goalRow(ownerId, goalId); return project((await db.insert(projects).values({ id: crypto.randomUUID(), ownerId, goalId, title }).returning())[0]!); }
+export async function listProjects(ownerId: string): Promise<Project[]> { return (await db.select().from(projects).where(eq(projects.ownerId, ownerId)).orderBy(asc(projects.createdAt), asc(projects.id))).map(project); }
+export async function updateProject(ownerId: string, id: string, title: string): Promise<Project> { return project(await changed(projects, ownerId, id, { title })); }
+export async function createMilestone(ownerId: string, projectId: string, title: string, targetDate: string | null = null): Promise<Milestone> { await projectRow(ownerId, projectId); return milestone((await db.insert(milestones).values({ id: crypto.randomUUID(), ownerId, projectId, title, targetDate }).returning())[0]!); }
+export async function listMilestones(ownerId: string): Promise<Milestone[]> { return (await db.select().from(milestones).where(eq(milestones.ownerId, ownerId)).orderBy(sql`${milestones.targetDate} ASC NULLS LAST`, asc(milestones.createdAt), asc(milestones.id))).map(milestone); }
+export async function updateMilestone(ownerId: string, id: string, changes: Partial<{ title: string; targetDate: string | null }>): Promise<Milestone> { return milestone(await changed(milestones, ownerId, id, changes)); }
+
+/** YG-112 placement: undefined = leave as is, null = 미배정. Omitting `goalId` places by project/milestone. */
+export type EpicPlace = { projectId?: string | null; milestoneId?: string | null };
+export async function createEpic(ownerId: string, goalId: string | null, title: string, place: EpicPlace = {}): Promise<Epic> {
+  const at = await placement(ownerId, place);
+  if (goalId && at.goalId && goalId !== at.goalId) throw new WorkValidationError('Project is in another goal');
+  const parent = at.goalId ?? goalId;
+  if (!parent) throw new WorkValidationError('Pass goalId, projectId or milestoneId');
+  await goalRow(ownerId, parent);
+  return epic((await db.insert(epics).values({ id: crypto.randomUUID(), ownerId, goalId: parent, title, projectId: at.projectId ?? null, milestoneId: at.milestoneId ?? null }).returning())[0]!);
+}
 export async function listEpics(ownerId: string): Promise<Epic[]> { return (await db.select().from(epics).where(eq(epics.ownerId, ownerId)).orderBy(desc(epics.createdAt), desc(epics.id))).map(epic); }
 export async function getEpic(ownerId: string, id: string): Promise<Epic> { return epic(await epicRow(ownerId, id)); }
-export async function updateEpic(ownerId: string, id: string, title: string): Promise<Epic> { return epic(await changed(epics, ownerId, id, { title })); }
+/** Renames and/or moves an epic. Moving into a project of another goal moves the epic (and its issues' area) to that goal. Issues, keys and history stay. */
+export async function updateEpic(ownerId: string, id: string, changes: { title?: string } & EpicPlace): Promise<Epic> {
+  const { title, ...place } = changes;
+  const current = await epicRow(ownerId, id);
+  const at = place.projectId === undefined && place.milestoneId === undefined ? {} : await placement(ownerId, place, current);
+  return epic(await changed(epics, ownerId, id, { ...(title ? { title } : {}), ...at }));
+}
+
+/**
+ * Where an epic lands: a milestone implies its project, a project implies its goal. A new project without a milestone is 마일스톤 미배정;
+ * `milestoneId: null` alone keeps the current project; `projectId: null` makes it fully 미배정 in its current goal.
+ */
+async function placement(ownerId: string, place: EpicPlace, current?: { projectId: string | null }): Promise<{ goalId?: string; projectId?: string | null; milestoneId?: string | null }> {
+  if (place.milestoneId) {
+    const row = await milestoneRow(ownerId, place.milestoneId);
+    if (place.projectId !== undefined && place.projectId !== row.projectId) throw new WorkValidationError('Milestone is not in that project');
+    const parent = await projectRow(ownerId, row.projectId);
+    return { goalId: parent.goalId, projectId: parent.id, milestoneId: row.id };
+  }
+  if (place.projectId) { const row = await projectRow(ownerId, place.projectId); return { goalId: row.goalId, projectId: row.id, milestoneId: null }; }
+  if (place.projectId === null) return { projectId: null, milestoneId: null };
+  return place.milestoneId === null ? { projectId: current?.projectId ?? null, milestoneId: null } : {};
+}
 export async function deleteEpic(ownerId: string, id: string): Promise<void> { await removed(epics, ownerId, id); }
 
 /** `prefix` undefined = the epic's default (YG-36), null = no key. */
@@ -71,13 +112,17 @@ export async function updateIssue(ownerId: string, id: string, input: Partial<{ 
 export async function deleteIssue(ownerId: string, id: string): Promise<void> { await removed(issues, ownerId, id); }
 
 async function goalRow(ownerId: string, id: string) { const row = (await db.select().from(goals).where(and(eq(goals.id, id), eq(goals.ownerId, ownerId))).limit(1))[0]; if (!row) throw new NotFoundError(); return row; }
+async function projectRow(ownerId: string, id: string) { const row = (await db.select().from(projects).where(and(eq(projects.id, id), eq(projects.ownerId, ownerId))).limit(1))[0]; if (!row) throw new NotFoundError(); return row; }
+async function milestoneRow(ownerId: string, id: string) { const row = (await db.select().from(milestones).where(and(eq(milestones.id, id), eq(milestones.ownerId, ownerId))).limit(1))[0]; if (!row) throw new NotFoundError(); return row; }
 async function epicRow(ownerId: string, id: string) { const row = (await db.select().from(epics).where(and(eq(epics.id, id), eq(epics.ownerId, ownerId))).limit(1))[0]; if (!row) throw new NotFoundError(); return row; }
 async function issueRow(ownerId: string, id: string) { const row = (await db.select().from(issues).where(and(eq(issues.id, id), eq(issues.ownerId, ownerId))).limit(1))[0]; if (!row) throw new NotFoundError(); return row; }
 
 async function changed(table: typeof goals, ownerId: string, id: string, changes: Partial<{ title: string }>): Promise<typeof goals.$inferSelect>;
-async function changed(table: typeof epics, ownerId: string, id: string, changes: Partial<{ title: string }>): Promise<typeof epics.$inferSelect>;
+async function changed(table: typeof epics, ownerId: string, id: string, changes: Partial<{ title: string; goalId: string; projectId: string | null; milestoneId: string | null }>): Promise<typeof epics.$inferSelect>;
+async function changed(table: typeof projects, ownerId: string, id: string, changes: Partial<{ title: string }>): Promise<typeof projects.$inferSelect>;
+async function changed(table: typeof milestones, ownerId: string, id: string, changes: Partial<{ title: string; targetDate: string | null }>): Promise<typeof milestones.$inferSelect>;
 async function changed(table: typeof issues, ownerId: string, id: string, changes: Partial<{ title: string; status: IssueStatus; priority: Priority; dueAt: Date | null; dueAllDay: boolean }>): Promise<typeof issues.$inferSelect>;
-async function changed(table: typeof goals | typeof epics | typeof issues, ownerId: string, id: string, changes: object) {
+async function changed(table: typeof goals | typeof epics | typeof issues | typeof projects | typeof milestones, ownerId: string, id: string, changes: object) {
   const row = (await db.update(table).set({ ...changes, updatedAt: new Date() }).where(and(eq(table.id, id), eq(table.ownerId, ownerId))).returning())[0];
   if (!row) throw new NotFoundError();
   return row;
@@ -88,5 +133,7 @@ async function removed(table: typeof goals | typeof epics | typeof issues, owner
 }
 
 function goal(row: typeof goals.$inferSelect): Goal { return { id: row.id, title: row.title, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() }; }
-function epic(row: typeof epics.$inferSelect): Epic { return { ...goal(row), goalId: row.goalId, keyPrefix: row.keyPrefix }; }
+function epic(row: typeof epics.$inferSelect): Epic { return { ...goal(row), goalId: row.goalId, keyPrefix: row.keyPrefix, projectId: row.projectId, milestoneId: row.milestoneId }; }
+function project(row: typeof projects.$inferSelect): Project { return { ...goal(row), goalId: row.goalId }; }
+function milestone(row: typeof milestones.$inferSelect): Milestone { return { ...goal(row), projectId: row.projectId, targetDate: row.targetDate }; }
 export function issue(row: typeof issues.$inferSelect): Issue { return { id: row.id, title: row.title, epicId: row.epicId, status: row.status, position: row.position, priority: row.priority, dueAt: row.dueAt?.toISOString() ?? null, dueAllDay: row.dueAllDay, hold: row.hold, holdReason: row.holdReason, scheduledAt: row.scheduledAt?.toISOString() ?? null, scheduledAllDay: row.scheduledAllDay, targetAt: row.targetAt?.toISOString() ?? null, targetAllDay: row.targetAllDay, notes: row.notes, estimateMinutes: row.estimateMinutes, actualMinutes: row.actualMinutes, source: row.source, key: row.key, links: row.links, completedAt: row.completedAt?.toISOString() ?? null, archivedAt: row.archivedAt?.toISOString() ?? null, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() }; }

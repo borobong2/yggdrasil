@@ -4,10 +4,11 @@ import { createCapture } from './captures.js';
 import { DocumentValidationError, getDocument } from './documents.js';
 import { registerDocumentTools } from './mcp-documents.js';
 import { planningTree } from './planning.js';
+import type { PlanningEpic } from '../contracts/items.js';
 import { searchWorkspace } from './search.js';
 import { findDeliveryPlanCapture, generateDeliveryPlan } from './delivery-plans.js';
 import { AIConfigurationRequired, generateOpenAIDeliveryPlan, type DeliveryPlanProvider } from './openai.js';
-import { NotFoundError } from './work.js';
+import { NotFoundError, WorkValidationError } from './work.js';
 import { InvalidPrefixError } from './ticket-keys.js';
 import { TodoValidationError } from './todos.js';
 import { clip, registerTodoTools } from './mcp-todos.js';
@@ -27,11 +28,14 @@ export function createMcpServer(ownerId: string, provider: DeliveryPlanProvider 
     inputSchema: z.object({ id: z.string().uuid() }).strict(), annotations: readOnly
   }, ({ id }) => result(() => getDocument(ownerId, id)));
   server.registerTool('read_planning_tree', {
-    description: 'Read your Goal → Epic → Issue hierarchy and progress. Archived todos are left out; notes are cut to 120 characters unless includeNotes.',
+    description: 'Read your Goal → Project → Milestone → Epic → Issue hierarchy and progress. goal.epics are epics without a project (미배정), project.epics those without a milestone; every epic appears once. Milestones carry targetDate. Archived todos are left out; notes are cut to 120 characters unless includeNotes.',
     inputSchema: z.object({ includeNotes: z.boolean().optional() }).strict().default({}), annotations: readOnly
   }, ({ includeNotes }) => result(async () => {
     const tree = await planningTree(ownerId);
-    return includeNotes ? tree : tree.map((goal) => ({ ...goal, epics: goal.epics.map((epic) => ({ ...epic, issues: epic.issues.map((issue) => ({ ...issue, notes: clip(issue.notes) })) })) }));
+    if (includeNotes) return tree;
+    const clipped = <T extends PlanningEpic>(epics: T[]) => epics.map((epic) => ({ ...epic, issues: epic.issues.map((issue) => ({ ...issue, notes: clip(issue.notes) })) }));
+    return tree.map((goal) => ({ ...goal, epics: clipped(goal.epics),
+      projects: goal.projects.map((project) => ({ ...project, epics: clipped(project.epics), milestones: project.milestones.map((milestone) => ({ ...milestone, epics: clipped(milestone.epics) })) })) }));
   }));
   server.registerTool('create_capture', {
     description: 'Preserve a new capture in your inbox. Does not create planned work.',
@@ -58,7 +62,7 @@ export async function result(run: () => Promise<unknown>) {
   try {
     return { content: [{ type: 'text' as const, text: JSON.stringify(await run()) }] };
   } catch (error) {
-    const text = error instanceof NotFoundError ? 'Not found' : error instanceof AIConfigurationRequired ? 'AI configuration required'
+    const text = error instanceof NotFoundError ? 'Not found' : error instanceof WorkValidationError ? error.message : error instanceof AIConfigurationRequired ? 'AI configuration required'
       : error instanceof TodoValidationError || error instanceof DocumentValidationError ? error.message : error instanceof InvalidPrefixError ? 'Invalid prefix' : 'Operation failed. Please try again.';
     return { isError: true, content: [{ type: 'text' as const, text }] };
   }
