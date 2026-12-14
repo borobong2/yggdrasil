@@ -20,8 +20,10 @@ import { registerGitHubRoutes } from './routes/github.js';
 import { registerBriefingRoutes } from './routes/briefing.js';
 import { registerReviewRoutes } from './routes/review.js';
 import { registerShareRoutes } from './routes/share.js';
+import { registerDocumentFileRoutes } from './routes/document-files.js';
+import { type FileStorage, storageFromEnv } from './storage.js';
 
-export function createApp(provider?: SuggestionProvider, deliveryPlanProvider?: DeliveryPlanProvider) {
+export function createApp(provider?: SuggestionProvider, deliveryPlanProvider?: DeliveryPlanProvider, storage: FileStorage | undefined = storageFromEnv()) {
   const app = new Hono<AppEnv>();
   registerHealthRoute(app);
   registerSearchRoutes(app);
@@ -34,6 +36,7 @@ export function createApp(provider?: SuggestionProvider, deliveryPlanProvider?: 
   registerEvidenceRoutes(app);
   registerPatRoutes(app);
   registerDocumentRoutes(app);
+  registerDocumentFileRoutes(app, storage);
   registerPlanningRoutes(app);
   registerBoardRoutes(app);
   registerTodoRoutes(app);
@@ -41,7 +44,7 @@ export function createApp(provider?: SuggestionProvider, deliveryPlanProvider?: 
   registerGitHubRoutes(app);
   registerBriefingRoutes(app);
   registerReviewRoutes(app);
-  registerShareRoutes(app);
+  registerShareRoutes(app, storage);
   return app;
 }
 

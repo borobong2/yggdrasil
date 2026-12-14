@@ -25,6 +25,7 @@
     { "idx": 20, "version": "7", "when": 1792526400000, "tag": "0020_document_format", "breakpoints": true },
     {"idx": 21, "version": "7", "when": 1792972969001, "tag": "0021_issue_target_date", "breakpoints": true},
     { "idx": 22, "version": "7", "when": 1797249000000, "tag": "0022_projects_milestones", "breakpoints": true },
-    {"idx": 23, "version": "7", "when": 1797249787665, "tag": "0023_document_share", "breakpoints": true}
+    {"idx": 23, "version": "7", "when": 1797249787665, "tag": "0023_document_share", "breakpoints": true},
+    {"idx": 24, "version": "7", "when": 1797250000000, "tag": "0024_document_files", "breakpoints": true}
   ]
 }

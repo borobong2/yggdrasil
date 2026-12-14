@@ -5,6 +5,7 @@ import type { Document, DocumentFormat, Issue } from '../contracts/items.js';
 import { BlockEditor } from './BlockEditor.js';
 import { HtmlDocument } from './HtmlDocument.js';
 import { statusLabels } from './format.js';
+import { FileToken, reportUpload, startUpload, useUploadFailure } from './files.js';
 
 type Props = { token: string };
 type Status = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
@@ -34,6 +35,7 @@ export function DocumentsWorkspace({ token }: Props) {
   const [newFormat, setNewFormat] = useState<DocumentFormat>('markdown');
   const [status, setStatus] = useState<Status>('idle');
   const [error, setError] = useState('');
+  const uploadFailure = useUploadFailure();
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState<string | null>(null);
   const [drag, setDrag] = useState<{ id: string; over?: string | null; zone?: Zone } | null>(null);
@@ -73,6 +75,8 @@ export function DocumentsWorkspace({ token }: Props) {
     window.addEventListener('hashchange', onHash); window.addEventListener('pagehide', onLeave);
     return () => { window.removeEventListener('hashchange', onHash); window.removeEventListener('pagehide', onLeave); onLeave(); };
   }, [token]);
+  // The cleanup above already sent what was unsaved; a late autosave would overwrite newer edits.
+  useEffect(() => () => { window.clearTimeout(timer.current); pending.current.clear(); }, []);
   useEffect(() => {
     if (!selectedId) return setLinks([]);
     let current = true;
@@ -257,6 +261,7 @@ export function DocumentsWorkspace({ token }: Props) {
 
     <div className={`min-w-0 space-y-3 ${selected ? '' : 'max-md:hidden'}`}>
       {error && <p role="alert" className="alert">{error}</p>}
+      {uploadFailure && <p role="alert" className="alert flex items-start gap-2"><span className="min-w-0 flex-1 break-all">{uploadFailure}</span><button type="button" aria-label="업로드 오류 닫기" onClick={() => reportUpload('')}>×</button></p>}
       {!selected ? <div className="card empty py-20">{selectedId && !loading ? '페이지를 찾을 수 없습니다. 휴지통에 있는지 확인하세요.' : '왼쪽에서 페이지를 고르거나 새 페이지를 만드세요.'}</div>
         : <article className="card min-h-[70dvh]" aria-label={selected.title}>
           <div className="flex h-11 items-center gap-1 border-b border-line px-2 text-sm text-faint md:px-4">
@@ -298,7 +303,7 @@ export function DocumentsWorkspace({ token }: Props) {
             <div className="mt-4 md:ml-0">
               {selected.format === 'html'
                 ? <HtmlDocument key={selected.id} body={selected.body} onChange={body => edit(selected.id, { body })} />
-                : <BlockEditor key={selected.id} initial={selected.body} issues={issues} onChange={(body) => edit(selected.id, { body })} onMention={(issueId) => void mention(issueId)} />}
+                : <FileToken value={token}><BlockEditor key={selected.id} initial={selected.body} issues={issues} onChange={(body) => edit(selected.id, { body })} onMention={(issueId) => void mention(issueId)} onUpload={(file) => startUpload(selected.id, file, headers)} /></FileToken>}
             </div>
             {children(selected.id).length > 0 && <ul aria-label="하위 페이지" className="mb-6 space-y-0.5">{children(selected.id).map((doc) => <li key={doc.id}>
               <button type="button" className="flex items-center gap-2 rounded-md px-1 py-1 text-[15px] underline decoration-line-strong underline-offset-4 hover:bg-sunken" onClick={() => void open(doc.id)}>

@@ -3,6 +3,7 @@ import type { SharedDocument } from '../contracts/items.js';
 import { Inline, spacing, Table, typography } from './BlockEditor.js';
 import { parseMarkdown } from './blocks.js';
 import type { Block } from './blocks.js';
+import { SharedFiles } from './files.js';
 import { buildHtmlPreview } from './html-document.js';
 
 /** The anonymous view behind `/s/:token[/:docId]`. Plain links and full page loads: nothing here can write. */
@@ -28,7 +29,7 @@ export function PublicShare() {
     <div className="mt-4">
       {page.format === 'html'
         ? <iframe title="HTML 문서 읽기" sandbox="" srcDoc={buildHtmlPreview(page.body)} className="block h-[75dvh] min-h-96 w-full rounded-md border border-line bg-surface" />
-        : <Markdown body={page.body} />}
+        : <SharedFiles value={`/s/${token}`}><Markdown body={page.body} /></SharedFiles>}
     </div>
     {page.children.length > 0 && <ul aria-label="하위 페이지" className="mt-8 space-y-1 border-t border-line pt-4">
       {page.children.map((child) => <li key={child.id}><a href={href(child.id)} className="text-[15px] underline decoration-line-strong underline-offset-4">{child.icon} {child.title}</a></li>)}

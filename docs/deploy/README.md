@@ -34,6 +34,7 @@ export P=<PROJECT_ID>                                          # 이후 명령�
 
 - 조직 `personal` → 프로젝트 `yggdrasil`, 리전 Northeast Asia (Seoul), Free 플랜.
 - DB 비밀번호는 비밀번호 관리자에 저장.
+- 문서 파일 업로드(YG-114): Storage → New bucket → 이름 `document-files`, **Public 끄기**, 정책은 추가하지 않는다. Project Settings → API의 `service_role` key를 `SUPABASE_SERVICE_ROLE_KEY`로 등록한다(서버 전용, 브라우저에 노출 금지). 없으면 업로드·조회만 503.
 - Project Settings → API: `Project URL`(= `SUPABASE_URL`), `anon` key(= `SUPABASE_ANON_KEY`).
 - Connect → **Session pooler** 연결 문자열(= `DATABASE_URL`, 포트 5432).
   Cloud Run 아웃바운드는 IPv4라 직접 연결(IPv6 전용) 대신 pooler를 쓴다. 트랜잭션 pooler(6543)는 마이그레이션에 쓰지 않는다. SSL 파라미터는 [data-migration.md](data-migration.md)(YG-19)를 따른다.
@@ -82,6 +83,7 @@ scripts/deploy.sh $P secret SUPABASE_URL
 scripts/deploy.sh $P secret SUPABASE_ANON_KEY
 scripts/deploy.sh $P secret YGGDRASIL_ALLOWED_EMAILS     # 예: me@gmail.com (쉼표 구분)
 scripts/deploy.sh $P secret OPENAI_API_KEY               # 선택. 없으면 AI 제안만 꺼진다
+scripts/deploy.sh $P secret SUPABASE_SERVICE_ROLE_KEY    # 선택. 없으면 문서 파일 업로드만 503
 openssl rand -hex 32 | scripts/deploy.sh $P secret GITHUB_WEBHOOK_SECRET   # 선택. 없으면 /api/webhooks/github가 503
 scripts/deploy.sh $P
 ```
