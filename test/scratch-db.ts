@@ -18,25 +18,35 @@ type SessionCount = (client: PoolClient, name: string) => Promise<number>;
 const countSessions: SessionCount = async (client, name) =>
   (await client.query('SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1', [name])).rows[0].n;
 
-// The wait is a wall-clock deadline (poll round trips count), and once it passes the DROP is always sent. Resolves
-// only after the DROP finished or failed on the server, so the caller may close the admin pool right after.
+// The wait is a wall-clock deadline (poll round trips count). Whatever happens while waiting — deadline reached or a
+// poll failing (e.g. statement timeout 57014) — the DROP is still sent. Settles only after the DROP finished or
+// failed on the server, so the caller may close the admin pool right after; a poll or DROP error is rethrown then.
 export async function dropScratch(admin: Pool, name: string, options: { waitMs?: number; sessions?: SessionCount } = {}) {
   const { waitMs = SCRATCH_SESSION_WAIT_MS, sessions = countSessions } = options;
   const deadline = Date.now() + waitMs;
+  const limit = `SET statement_timeout = ${SCRATCH_STATEMENT_TIMEOUT_MS}`;
   const client = await admin.connect();
-  let broken = false;
+  const errors: unknown[] = [];
   try {
-    await client.query(`SET statement_timeout = ${SCRATCH_STATEMENT_TIMEOUT_MS}`);
-    while (Date.now() < deadline && (await sessions(client, name)) > 0) {
-      await new Promise((done) => setTimeout(done, Math.min(50, Math.max(0, deadline - Date.now()))));
+    try {
+      await client.query(limit);
+      while (Date.now() < deadline && (await sessions(client, name)) > 0) {
+        await new Promise((done) => setTimeout(done, Math.min(50, Math.max(0, deadline - Date.now()))));
+      }
+    } catch (error) {
+      errors.push(error); // stop waiting, drop anyway
     }
-    await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
-  } catch (error) {
-    broken = true;
-    throw error;
+    try {
+      await client.query(limit); // a failed or odd poll may have changed it
+      await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+    } catch (error) {
+      errors.push(error);
+    }
   } finally {
-    client.release(broken); // a connection that failed is discarded, not returned to the pool
+    client.release(errors.length > 0); // a connection that saw an error is discarded, not returned to the pool
   }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, `dropping ${name}`);
 }
 
 // A pool on a scratch database: the session terminations its own teardown may cause (57P01) are expected and

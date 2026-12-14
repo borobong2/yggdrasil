@@ -53,3 +53,24 @@ it('dropScratch keeps its wall-clock deadline when polls are slow and a session 
     await admin.end();
   }
 }, 30_000);
+
+// A poll that fails (here a real statement timeout, 57014, after it lowered the limit) still ends in a DROP, and its
+// error is reported, not swallowed.
+it('dropScratch still drops when a session poll fails, and reports the poll error', async () => {
+  const admin = new Pool({ connectionString: process.env.DATABASE_URL });
+  const name = `yggdrasil_test_drop_${crypto.randomUUID().slice(0, 8)}`;
+  await admin.query(`CREATE DATABASE ${name}`);
+  try {
+    const failing = async (client: PoolClient) => {
+      await client.query('SET statement_timeout = 100');
+      await client.query('SELECT pg_sleep(1)');
+      return 1;
+    };
+    const outcome = await dropScratch(admin, name, { sessions: failing }).then(() => undefined, (error) => error);
+    expect(outcome).toMatchObject({ code: '57014' });
+    expect((await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', [name])).rowCount).toBe(0);
+  } finally {
+    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => {});
+    await admin.end();
+  }
+}, 30_000);
