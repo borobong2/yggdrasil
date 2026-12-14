@@ -224,7 +224,10 @@ describe('document databases', () => {
     const refusals = [await send('POST', `/api/documents/${elsewhere.id}/databases`, { id }), await send('POST', `/api/documents/${theirs.id}/databases`, { id }, other)];
     for (const response of refusals) { expect(response.status).toBe(400); expect(await response.json()).toEqual({ error: 'Duplicate database id' }); }
     // Not a uuid: 400. Without an id: a new one each time, as before.
-    expect((await send('POST', `/api/documents/${host.id}/databases`, { id: 'nope' })).status).toBe(400);
+    for (const bad of ['nope', null, '', 7, {}, []]) {
+      const response = await send('POST', `/api/documents/${host.id}/databases`, { id: bad });
+      expect(response.status, JSON.stringify(bad)).toBe(400); expect(await response.json()).toEqual({ error: 'Invalid ID' });
+    }
     const [x, y] = [await newDatabase(), await newDatabase()];
     expect(x.db.id).not.toBe(y.db.id);
     const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
