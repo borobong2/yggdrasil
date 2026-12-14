@@ -11,7 +11,7 @@ export function registerDatabaseRoutes(app: Hono<AppEnv>): void {
   app.use('/api/databases/*', ownerOrPat);
   const owner = (c: Context<AppEnv>) => c.get('user').id;
   // Auth for this one (session or PAT) comes from the document routes' `/api/documents/*`.
-  app.post('/api/documents/:id/databases', async (c) => { const body = await bodyOf(c); return execute(c, () => createDatabase(owner(c), c.req.param('id'), typeof body.title === 'string' ? body.title.trim().slice(0, 200) : ''), 201); });
+  app.post('/api/documents/:id/databases', async (c) => { const body = await bodyOf(c); return execute(c, () => createDatabase(owner(c), c.req.param('id'), typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '', body.id ?? undefined), 201); });
   app.get('/api/databases/:id', (c) => execute(c, () => getDatabase(owner(c), c.req.param('id'), c.req.query('archived') === 'true')));
   app.patch('/api/databases/:id', async (c) => { const body = await bodyOf(c); return execute(c, () => renameDatabase(owner(c), c.req.param('id'), body.title)); });
   app.post('/api/databases/:id/properties', async (c) => { const body = await bodyOf(c); return execute(c, () => createProperty(owner(c), c.req.param('id'), body), 201); });

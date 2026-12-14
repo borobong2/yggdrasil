@@ -255,7 +255,7 @@ export function report(d: DbPlan): string {
 }
 
 // ---- apply ---------------------------------------------------------------------------------------------------------
-type DbState = { version: 1; target: string; dbs: Record<string, { hostId?: string; hostNonce?: string; databaseId?: string; hostBody?: boolean;
+type DbState = { version: 1; target: string; dbs: Record<string, { hostId?: string; hostNonce?: string; databaseId?: string; made?: boolean; hostBody?: boolean;
   rows: Record<string, { id?: string; nonce?: string; values?: string; doc?: string }>; files: Record<string, { id: string; done?: boolean }> }> };
 type Live = { id: string; documentId: string; properties: { id: string; name: string; type: PropertyType }[]; rows: { id: string; title: string }[] };
 
@@ -301,9 +301,13 @@ export async function applyDatabases(p: Plan, d: DbPlan, options: { baseUrl: str
       }
       save();
     }
-    // ponytail: no API lists a page's databases, so a database whose creation reply was lost stays behind empty and
-    // unreferenced; the rerun makes a new one. Add a list endpoint if that ever matters.
-    if (!st.databaseId) { st.databaseId = (await call('POST', `/api/documents/${st.hostId}/databases`, { title: db.title }) as { id: string }).id; save(); stats.dbs++; log(`created database ${db.node.key}`); }
+    // The database's id is ours and recorded first: a create whose reply was lost is sent again with it, and the
+    // server returns the one it made instead of a second.
+    if (!st.made) {
+      st.databaseId ??= randomUUID(); save();
+      await call('POST', `/api/documents/${st.hostId}/databases`, { id: st.databaseId, title: db.title });
+      st.made = true; save(); stats.dbs++; log(`created database ${db.node.key}`);
+    }
     // Every rerun proves the mapping is this token's owner's: another owner's database is a 404.
     const live = await call('GET', `/api/databases/${st.databaseId}`).catch((error: { status?: number }) => {
       throw error.status === 404 ? new Error('매핑된 DB를 이 토큰으로 볼 수 없습니다(다른 소유자의 토큰이거나 삭제됨). --state-dir 를 확인하세요.') : error;

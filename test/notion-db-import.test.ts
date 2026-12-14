@@ -289,9 +289,7 @@ describe('YG-127 Notion DB import: apply', () => {
       await expect(importAll(p, d, me.token, state, failing)).rejects.toThrow('network down');
       await importAll(p, d, me.token, state);
       const s = await dbShape(me.id);
-      // ponytail: a database whose creation reply was lost stays behind empty (no API lists them); nothing else extra.
-      const dbs = s.dbs.length - (lost === 'reply' && s.dbs.length === 2 ? 1 : 0);
-      expect(dbs, `${k} ${lost}`).toBe(1);
+      expect(s.dbs, `${k} ${lost}`).toHaveLength(1);
       expect(s.text, `${k} ${lost}`).toEqual(expected);
     }
     p.cleanup();
