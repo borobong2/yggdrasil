@@ -208,3 +208,8 @@ dialog::backdrop { background: oklch(0.2 0.01 150 / 0.28); }
 [data-database] .db-chip[data-color="purple"] { background: oklch(0.94 0.04 300); color: oklch(0.45 0.13 300); }
 [data-database] .db-chip[data-color="pink"] { background: oklch(0.94 0.04 350); color: oklch(0.47 0.14 355); }
 [data-database] .db-chip[data-color="red"] { background: oklch(0.94 0.04 25); color: oklch(0.5 0.16 27); }
+[data-database] .db-view-button[data-active] { color: var(--color-accent); }
+[data-database] .db-count { margin-left: 2px; padding: 0 5px; border-radius: 999px; background: var(--color-accent-soft); font-size: 11px; line-height: 16px; }
+[data-database] .db-group th { background: var(--color-sunken); }
+[data-database] tr[data-outside-view] > * { opacity: 0.6; }
+[data-database] .db-popover[aria-label="필터"] { width: min(340px, calc(100vw - 32px)); }

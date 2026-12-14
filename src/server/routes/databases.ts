@@ -1,6 +1,6 @@
 import type { Context, Hono } from 'hono';
 import type { AppEnv } from '../auth.js';
-import { createDatabase, createProperty, createRow, deleteProperty, getDatabase, renameDatabase, updateProperty, updateRowValues } from '../databases.js';
+import { createDatabase, createProperty, createRow, deleteProperty, getDatabase, updateDatabase, updateProperty, updateRowValues } from '../databases.js';
 import { DocumentValidationError } from '../documents.js';
 import { NotFoundError } from '../work.js';
 import { ownerOrPat } from './pats.js';
@@ -14,7 +14,7 @@ export function registerDatabaseRoutes(app: Hono<AppEnv>): void {
   // as one, null included: only a body without it gets a new id.
   app.post('/api/documents/:id/databases', async (c) => { const body = await bodyOf(c); return execute(c, () => createDatabase(owner(c), c.req.param('id'), typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '', 'id' in body ? body.id : undefined), 201); });
   app.get('/api/databases/:id', (c) => execute(c, () => getDatabase(owner(c), c.req.param('id'), c.req.query('archived') === 'true')));
-  app.patch('/api/databases/:id', async (c) => { const body = await bodyOf(c); return execute(c, () => renameDatabase(owner(c), c.req.param('id'), body.title)); });
+  app.patch('/api/databases/:id', async (c) => { const body = await bodyOf(c); return execute(c, () => updateDatabase(owner(c), c.req.param('id'), body)); });
   app.post('/api/databases/:id/properties', async (c) => { const body = await bodyOf(c); return execute(c, () => createProperty(owner(c), c.req.param('id'), body), 201); });
   app.patch('/api/databases/:id/properties/:propertyId', async (c) => { const body = await bodyOf(c); return execute(c, () => updateProperty(owner(c), c.req.param('id'), c.req.param('propertyId'), body)); });
   app.delete('/api/databases/:id/properties/:propertyId', (c) => execute(c, () => deleteProperty(owner(c), c.req.param('id'), c.req.param('propertyId'))));

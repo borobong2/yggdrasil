@@ -186,6 +186,8 @@ export const databases = pgTable('databases', {
   ownerId: uuid('owner_id').notNull().references(() => appOwners.ownerId),
   documentId: uuid('document_id').notNull().references(() => documents.id),
   title: text('title').notNull().default(''),
+  /** The saved view (sorts, filters, grouping, hidden columns); read through cleanView. */
+  view: jsonb('view').$type<unknown>().notNull().default({}),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull()
 });
 

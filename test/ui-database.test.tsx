@@ -6,6 +6,7 @@ import { notifyDatabaseChanged, unsavedCells, updateRowValue, updateRowValues } 
 import { BlockEditor } from '../src/client/BlockEditor';
 import { parseMarkdown, serializeMarkdown } from '../src/client/blocks';
 import type { Database } from '../src/contracts/databases';
+import { emptyView } from '../src/contracts/database-view';
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 const dbId = '11111111-1111-4111-8111-111111111111';
@@ -22,7 +23,7 @@ function fixture(): Database {
     { id: 'p-note', name: '메모', type: 'text', position: 4, options: [] }],
   rows: [
     { id: rowA, title: '같은 제목', icon: null, position: 0, archivedAt: null, updatedAt: '2026-12-14Z', values: { 'p-status': 'o-done', 'p-due': { start: '2026-12-14', end: '2026-12-20' }, 'p-pts': 1200, 'p-ok': true, 'p-note': '메모' } },
-    { id: rowB, title: '같은 제목', icon: null, position: 1, archivedAt: null, updatedAt: '2026-12-14Z', values: {} }] };
+    { id: rowB, title: '같은 제목', icon: null, position: 1, archivedAt: null, updatedAt: '2026-12-14Z', values: {} }], view: emptyView() };
 }
 
 /** Owner API over one in-memory database; records every write. */
@@ -39,6 +40,7 @@ function server(failures = 0) {
     if (path === `/api/databases/${dbId}` && method === 'GET') return json(db);
     let m: RegExpMatchArray | null;
     if (method === 'PATCH' && failures > 0) { failures--; return json({ error: 'unavailable' }, 503); }
+    if (path === `/api/databases/${dbId}` && method === 'PATCH') { if (body.view) db.view = body.view; if (body.title !== undefined) db.title = body.title; return json(db); }
     if ((m = path.match(/rows\/(.+)$/)) && method === 'PATCH') { const row = db.rows.find((r) => r.id === m![1])!; for (const [k, v] of Object.entries(body.values)) { if (v === null) delete row.values[k]; else row.values[k] = v as never; } return json(row); }
     if (path.endsWith('/rows') && method === 'POST') { const row = { id: '55555555-5555-4555-8555-555555555555', title: '제목 없음', icon: null, position: 2, archivedAt: null, updatedAt: '', values: {} }; db.rows.push(row); return json(row, 201); }
     if ((m = path.match(/^\/api\/documents\/(.+)\/archive$/))) { const i = db.rows.findIndex((r) => r.id === m![1]); trash.push(...db.rows.splice(i, 1)); return json({}); }
@@ -338,4 +340,127 @@ it('lets the last edit win across a page switch and the row panel, even when an 
   expect(writes.map((w) => w.body.values['p-note'])).toEqual(['old-delayed', 'panel-last']);
   expect(db.rows[1]!.values['p-note']).toBe('panel-last');
   await waitFor(() => expect(screen.getAllByRole('button', { name: /· 메모$/ })[1]!.textContent).toBe('panel-last'));
+});
+
+// View settings (sort, filter, group, hidden properties)
+const shownRows = (container: HTMLElement) => [...container.querySelectorAll('tbody tr[data-row-id]')].map((tr) => tr.getAttribute('data-row-id'));
+const toolbar = () => within(screen.getByRole('toolbar', { name: '보기 설정' }));
+const viewWrites = (writes: { path: string; body: any }[]) => writes.filter((w) => w.path === `/api/databases/${dbId}`).map((w) => w.body.view);
+
+it('filters, sorts, groups and hides from the toolbar, opens rows by document id, and brings every row back on reset', async () => {
+  const { db, writes } = server();
+  const onOpenRow = vi.fn();
+  const { container } = render(<DatabaseTable databaseId={dbId} headers={headers} onOpenRow={onOpenRow} />);
+  await screen.findByRole('table', { name: '작업' });
+  fireEvent.click(toolbar().getByRole('button', { name: /^필터/ }));
+  fireEvent.click(screen.getByRole('button', { name: '필터 추가' }));
+  fireEvent.change(screen.getByRole('combobox', { name: '필터 1 속성' }), { target: { value: 'p-status' } });
+  fireEvent.change(screen.getByRole('combobox', { name: '필터 1 조건' }), { target: { value: 'is_empty' } });
+  expect(shownRows(container)).toEqual([rowB]);
+  // Both rows are titled alike: the open button still carries the row's document id, never a display index.
+  fireEvent.click(screen.getByRole('button', { name: '같은 제목 열기' }));
+  expect(onOpenRow).toHaveBeenCalledWith(rowB, expect.any(HTMLElement));
+  fireEvent.change(screen.getByRole('combobox', { name: '필터 1 조건' }), { target: { value: 'is_not_empty' } });
+  expect(shownRows(container)).toEqual([rowA]);
+  fireEvent.click(screen.getByRole('button', { name: '필터 1 삭제' }));
+  // Sort: rowB has no score, so it goes last either way.
+  fireEvent.click(toolbar().getByRole('button', { name: /^정렬/ }));
+  fireEvent.click(screen.getByRole('button', { name: '정렬 추가' }));
+  fireEvent.change(screen.getByRole('combobox', { name: '정렬 1 속성' }), { target: { value: 'p-pts' } });
+  fireEvent.change(screen.getByRole('combobox', { name: '정렬 1 방향' }), { target: { value: 'desc' } });
+  expect(shownRows(container)).toEqual([rowA, rowB]);
+  fireEvent.click(toolbar().getByRole('button', { name: /^그룹/ }));
+  fireEvent.change(screen.getByRole('combobox', { name: '그룹 기준' }), { target: { value: 'p-status' } });
+  expect([...container.querySelectorAll('tr[data-group]')].map((tr) => tr.textContent)).toEqual(['완료1', '값 없음1']);
+  fireEvent.click(toolbar().getByRole('button', { name: /^속성/ }));
+  fireEvent.click(screen.getByRole('checkbox', { name: '메모' }));
+  expect(screen.queryByRole('columnheader', { name: /메모/ })).toBeNull();
+  await waitFor(() => expect(db.view).toEqual({ sorts: [{ property: 'p-pts', direction: 'desc' }], filters: [], groupBy: 'p-status', hidden: ['p-note'] }));
+  fireEvent.click(toolbar().getByRole('button', { name: '보기 초기화' }));
+  expect(shownRows(container)).toEqual([rowA, rowB]);
+  expect(screen.getByRole('columnheader', { name: /메모/ })).toBeTruthy();
+  await waitFor(() => expect(db.view).toEqual(emptyView()));
+  // Only the view was ever written: rows, values and titles are what they were.
+  expect(writes.every((w) => w.method === 'PATCH' && w.path === `/api/databases/${dbId}` && Object.keys(w.body).join() === 'view')).toBe(true);
+  expect(db.rows).toEqual(fixture().rows);
+});
+
+it('keeps a row that an edit moves out of the filter, with the edit saved, until the view changes or the page reopens', async () => {
+  const { db } = server();
+  db.view = { ...emptyView(), filters: [{ property: 'p-status', operator: 'is', value: 'o-done' }] };
+  const first = render(<DatabaseTable databaseId={dbId} headers={headers} onOpenRow={vi.fn()} />);
+  await screen.findByRole('table', { name: '작업' });
+  expect(shownRows(first.container)).toEqual([rowA]);
+  fireEvent.click(screen.getByRole('button', { name: '같은 제목 · 상태' }));
+  fireEvent.change(screen.getByRole('combobox', { name: '상태' }), { target: { value: 'o-todo' } });
+  await waitFor(() => expect(db.rows[0]!.values['p-status']).toBe('o-todo'));
+  expect(shownRows(first.container)).toEqual([rowA]);
+  expect(first.container.querySelector(`tr[data-row-id="${rowA}"]`)!.hasAttribute('data-outside-view')).toBe(true);
+  expect(unsavedCells(dbId)).toEqual([]);
+  first.unmount();
+  // Reopened: the saved view applies again; the row panel's open row (by id) stays in the table, marked.
+  const panel = render(<DatabaseTable databaseId={dbId} headers={headers} onOpenRow={vi.fn()} openRowId={rowA} />);
+  await screen.findByRole('table', { name: '작업' });
+  expect(shownRows(panel.container)).toEqual([rowA]);
+  expect(panel.container.querySelector(`tr[aria-current="true"]`)!.getAttribute('data-row-id')).toBe(rowA);
+  panel.rerender(<DatabaseTable databaseId={dbId} headers={headers} onOpenRow={vi.fn()} openRowId={null} />); // panel closed
+  expect(shownRows(panel.container)).toEqual([]);
+  expect(screen.getByText('보기 조건에 맞는 행이 없습니다')).toBeTruthy();
+  fireEvent.click(toolbar().getByRole('button', { name: '보기 초기화' }));
+  expect(shownRows(panel.container)).toEqual([rowA, rowB]);
+  expect(db.rows[0]!.values['p-status']).toBe('o-todo');
+});
+
+it('applies the saved view read only on a share link: a summary, no controls', async () => {
+  const { db, writes } = server();
+  db.view = { sorts: [], filters: [{ property: 'p-status', operator: 'is', value: 'o-done' }], groupBy: null, hidden: ['p-note'] };
+  const { container } = render(<DatabaseTable databaseId={dbId} shareToken={'T'.repeat(32)} />);
+  await screen.findByRole('table', { name: '작업' });
+  expect(shownRows(container)).toEqual([rowA]);
+  expect(screen.queryByRole('toolbar', { name: '보기 설정' })).toBeNull();
+  expect(screen.getByText('보기: 필터 1개 · 숨긴 속성 1개')).toBeTruthy();
+  expect(screen.queryByRole('columnheader', { name: /메모/ })).toBeNull();
+  expect(screen.queryByRole('button', { name: /필터|정렬|보기 초기화/ })).toBeNull();
+  expect(writes).toEqual([]);
+});
+
+it('falls back to the saved view when saving a change fails, and the view outlives the table', async () => {
+  const { db } = server(1);
+  const first = render(<DatabaseTable databaseId={dbId} headers={headers} />);
+  await screen.findByRole('table', { name: '작업' });
+  fireEvent.click(toolbar().getByRole('button', { name: /^그룹/ }));
+  fireEvent.change(screen.getByRole('combobox', { name: '그룹 기준' }), { target: { value: 'p-ok' } });
+  expect(first.container.querySelectorAll('tr[data-group]')).toHaveLength(2);
+  expect(await screen.findByText('보기 설정을 저장하지 못했습니다.')).toBeTruthy();
+  await waitFor(() => expect(first.container.querySelectorAll('tr[data-group]')).toHaveLength(0));
+  fireEvent.change(screen.getByRole('combobox', { name: '그룹 기준' }), { target: { value: 'p-ok' } });
+  await waitFor(() => expect(db.view.groupBy).toBe('p-ok'));
+  first.unmount();
+  const again = render(<DatabaseTable databaseId={dbId} headers={headers} />);
+  await screen.findByRole('table', { name: '작업' });
+  expect([...again.container.querySelectorAll('tr[data-group]')].map((tr) => tr.textContent)).toEqual(['체크됨1', '체크 안 됨1']);
+});
+
+it('sends view changes one at a time, the latest last', async () => {
+  const { db, writes } = server();
+  const real = globalThis.fetch as ReturnType<typeof vi.fn>;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let first = true;
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    if (init?.method === 'PATCH' && first) { first = false; await held; }
+    return real(path, init);
+  }));
+  render(<DatabaseTable databaseId={dbId} headers={headers} />);
+  await screen.findByRole('table', { name: '작업' });
+  fireEvent.click(toolbar().getByRole('button', { name: /^그룹/ }));
+  const group = screen.getByRole('combobox', { name: '그룹 기준' });
+  fireEvent.change(group, { target: { value: 'p-ok' } });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  fireEvent.change(group, { target: { value: 'p-status' } });
+  fireEvent.change(group, { target: { value: '' } });
+  fireEvent.change(group, { target: { value: 'p-status' } });
+  release();
+  await waitFor(() => expect(viewWrites(writes).map((v) => v.groupBy)).toEqual(['p-ok', 'p-status']));
+  expect(db.view.groupBy).toBe('p-status');
 });

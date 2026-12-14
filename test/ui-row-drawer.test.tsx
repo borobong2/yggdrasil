@@ -5,6 +5,7 @@ import { DocumentsWorkspace } from '../src/client/DocumentsWorkspace';
 import { PublicShare } from '../src/client/PublicShare';
 import { notifyDatabaseChanged, retryUnsaved } from '../src/client/database-api';
 import type { Database } from '../src/contracts/databases';
+import { emptyView } from '../src/contracts/database-view';
 import type { Document, SharedDocument } from '../src/contracts/items';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -21,11 +22,11 @@ const patches = (fetcher: ReturnType<typeof vi.fn>) => fetcher.mock.calls.filter
 beforeEach(() => { history.replaceState(null, '', '/'); localStorage.clear(); HTMLElement.prototype.hidePopover = () => {}; });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); retryUnsaved('11111111-1111-4111-8111-111111111111', []); }); // the cell store is module-wide: drop what a test left failed
 
-function server(options: { failSave?: () => boolean; gone?: () => boolean; withTable?: boolean; upload?: Promise<void>; holdValues?: () => Promise<void> | undefined } = {}) {
+function server(options: { failSave?: () => boolean; gone?: () => boolean; withTable?: boolean; upload?: Promise<void>; holdValues?: () => Promise<void> | undefined; view?: Database['view'] } = {}) {
   const values: Record<string, Record<string, unknown>> = { [rowA]: { 'p-note': 'A note' }, [rowB]: {} };
   const table = (): Database => ({ id: database, documentId: host, title: '작업',
     properties: [{ id: 'p-note', name: '메모', type: 'text', options: [], position: 0 }, { id: 'p-ok', name: '확인', type: 'checkbox', options: [], position: 1 }],
-    rows: documents.filter((d) => d.databaseId && !(options.gone?.() && d.id === rowA)).map((d) => ({ id: d.id, title: d.title, icon: null, position: d.position, values: values[d.id] as Database['rows'][number]['values'], archivedAt: null, updatedAt: d.updatedAt })) });
+    rows: documents.filter((d) => d.databaseId && !(options.gone?.() && d.id === rowA)).map((d) => ({ id: d.id, title: d.title, icon: null, position: d.position, values: values[d.id] as Database['rows'][number]['values'], archivedAt: null, updatedAt: d.updatedAt })), view: options.view ?? emptyView() });
   let documents = [doc(options.withTable ? { body: `Intro\n\n\`\`\`database\n${database}\n\`\`\`` } : {}), doc({ id: rowA, title: 'Same', body: 'A body', parentId: host, databaseId: database }), doc({ id: rowB, title: 'Same', body: 'B body', parentId: host, databaseId: database, position: 1 }), doc({ id: other, title: 'Other', position: 1 }), doc({ id: plain, title: 'Plain child', parentId: host, position: 2 })];
   return vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/issues') return json([]);
@@ -211,7 +212,7 @@ it('opens a row added after the page loaded by reading it once', async () => {
 it('shows rows read only on a public link: open buttons on the table, values without inputs on the row page', async () => {
   const token = 'T'.repeat(32);
   const data: Database = { id: database, documentId: host, title: '작업', properties: [{ id: 'p-note', name: '메모', type: 'text', options: [], position: 0 }, { id: 'p-ok', name: '확인', type: 'checkbox', options: [], position: 1 }],
-    rows: [{ id: rowA, title: 'Same', icon: null, position: 0, values: { 'p-note': 'A note', 'p-ok': true }, archivedAt: null, updatedAt: '2026-12-01Z' }] };
+    rows: [{ id: rowA, title: 'Same', icon: null, position: 0, values: { 'p-note': 'A note', 'p-ok': true }, archivedAt: null, updatedAt: '2026-12-01Z' }], view: emptyView() };
   const page = (changes: Partial<SharedDocument>): SharedDocument => ({ id: host, rootId: host, title: 'Host', icon: null, format: 'markdown', databaseId: null, body: `\`\`\`database\n${database}\n\`\`\``, path: [], children: [], ...changes });
   const fetcher = vi.fn(async (path: string, _init?: RequestInit) => json(path.includes('/databases/') ? data : path.endsWith(rowA) ? page({ id: rowA, title: 'Same', body: 'Row body', databaseId: database, path: [{ id: host, title: 'Host', icon: null }] }) : page({})));
   vi.stubGlobal('fetch', fetcher);
@@ -391,4 +392,29 @@ it('guards a deleted row again once it is restored: a 503 keeps the panel and th
   expect(valuePatches(fetcher).at(-1)).toEqual([rowA, { values: { 'p-note': 'After restore' } }]);
   fireEvent.click(within(drawer()).getByLabelText('행 문서 닫기'));
   await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
+});
+
+it('keeps the open row in a filtered table while a panel edit takes it out of the filter; closing leaves the view as saved', async () => {
+  const fetcher = server({ withTable: true, view: { ...emptyView(), filters: [{ property: 'p-note', operator: 'contains', value: 'note' }] } }); vi.stubGlobal('fetch', fetcher);
+  history.replaceState(null, '', `#document-${host}`);
+  render(<DocumentsWorkspace token="" />);
+  const table = await tableOf();
+  const rowIds = () => [...document.querySelectorAll('table[data-database] tbody tr[data-row-id]')].map((tr) => tr.getAttribute('data-row-id'));
+  await waitFor(() => expect(rowIds()).toEqual([rowA]));
+  fireEvent.click(table.getByLabelText('Same 열기'));
+  await waitFor(() => expect(location.hash).toBe(`#document-${host}/row-${rowA}`));
+  const note = within(await screen.findByLabelText('속성')).getByLabelText('메모');
+  fireEvent.change(note, { target: { value: 'Zed' } }); fireEvent.blur(note);
+  await within(drawer()).findByText('저장됨');
+  expect(valuePatches(fetcher)).toEqual([[rowA, { values: { 'p-note': 'Zed' } }]]);
+  // Still the same row document in the panel and in the table, flagged as outside the view.
+  expect(within(drawer()).getByText('A body')).toBeTruthy();
+  expect(rowIds()).toEqual([rowA]);
+  expect(document.querySelector(`tr[data-row-id="${rowA}"]`)!.hasAttribute('data-outside-view')).toBe(true);
+  fireEvent.click(within(drawer()).getByLabelText('행 문서 닫기'));
+  await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
+  expect(location.hash).toBe(`#document-${host}`);
+  await waitFor(() => expect(rowIds()).toEqual([]));
+  expect(within(screen.getByRole('toolbar', { name: '보기 설정' })).getByRole('button', { name: /^필터/ }).textContent).toBe('필터1');
+  expect(fetcher.mock.calls.filter(([path, init]) => path === `/api/databases/${database}` && init?.method === 'PATCH')).toEqual([]); // opening rows never touches the view
 });
