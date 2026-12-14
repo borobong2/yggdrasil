@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
+import { dropScratch, tolerateScratchDrop } from './scratch-db.js';
 import { expect, it } from 'vitest';
 
 // scripts/backup/restore-db.sh (runbook docs/deploy/cicd.md §8) against a scratch database on the test server:
@@ -20,7 +21,7 @@ it.skipIf(!hasTools && !process.env.CI)('restore-db.sh replaces app data with th
   const name = `yggdrasil_test_restore_${crypto.randomUUID().slice(0, 8)}`;
   const url = Object.assign(new URL(process.env.DATABASE_URL!), { pathname: `/${name}` }).toString();
   await admin.query(`CREATE DATABASE ${name}`);
-  const db = new Pool({ connectionString: url });
+  const db = tolerateScratchDrop(new Pool({ connectionString: url }));
   const dir = mkdtempSync(join(tmpdir(), 'yg-restore-'));
   const env = { ...process.env, PATH, DATABASE_URL: url };
   const one = async (sql: string) => (await db.query(sql)).rows[0];
@@ -120,7 +121,7 @@ it.skipIf(!hasTools && !process.env.CI)('restore-db.sh replaces app data with th
     expect((await db.query('SELECT owner_id FROM app_owners')).rows).toEqual([{ owner_id: marker }]);
   } finally {
     await db.end();
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+    await dropScratch(admin, name);
     await admin.end();
   }
 }, 120_000);

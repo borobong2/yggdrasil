@@ -5,10 +5,15 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { Pool } from 'pg';
+import { dropScratch, SCRATCH_DROP_BUDGET_MS, tolerateScratchDrop } from './scratch-db.js';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
+
+// Every test here runs real bash/git/curl subprocesses (2–4.5 s each on a loaded machine), close to vitest's 5 s
+// default; a slow host must not turn a correct run red.
+vi.setConfig({ testTimeout: 30_000 });
 
 // Release logic of scripts/ci/deploy-cloud-run.sh against fake gcloud/git/curl (no GCP, no network),
 // and scripts/ci/smoke.sh against the real app. Async exec: the smoke target server runs in this process.
@@ -259,23 +264,27 @@ let base = '';
 // Releases whatever setup got to, each step on its own, and always drops the scratch DB — also when setup failed
 // half-way (e.g. migration error before the server existed).
 async function teardown(state: Scratch) {
-  const steps: Array<() => unknown> = [
+  // Releasing app resources may hang (a stuck socket): those steps get 5 s each, and the next one runs anyway.
+  const release: Array<() => unknown> = [
     () => state.server && new Promise<void>((done) => state.server!.close(() => done())),
     () => state.getDb?.().$client.end(),
-    () => state.pool?.end(),
-    () => state.admin.query(`DROP DATABASE IF EXISTS ${state.name} WITH (FORCE)`),
-    () => state.admin.end()
+    () => state.pool?.end()
   ];
   const errors: unknown[] = [];
   const within = (work: Promise<unknown>) => Promise.race([work, new Promise((_, fail) => setTimeout(() => fail(new Error('teardown step timed out')), 5_000).unref())]);
-  for (const step of steps) await within(Promise.resolve().then(() => step())).catch((error) => errors.push(error));
+  for (const step of release) await within(Promise.resolve().then(() => step())).catch((error) => errors.push(error));
+  // No outer timer on the drop: dropScratch bounds itself (wall-clock wait, statement_timeout) and settles only once
+  // the DROP finished or failed, so the admin connection is closed strictly after it. The test/hook timeout
+  // (sized from SCRATCH_DROP_BUDGET_MS) is the last safety net.
+  await dropScratch(state.admin, state.name).catch((error) => errors.push(error));
+  await state.admin.end().catch((error) => errors.push(error));
   if (errors.length) throw new AggregateError(errors, 'scratch DB teardown');
 }
 
 beforeAll(async () => {
   await smokeDb.admin.query(`CREATE DATABASE ${smokeDb.name}`);
   const url = Object.assign(new URL(sharedUrl), { pathname: `/${smokeDb.name}` }).toString();
-  smokeDb.pool = new Pool({ connectionString: url });
+  smokeDb.pool = tolerateScratchDrop(new Pool({ connectionString: url }));
   await smokeDb.pool.query('GRANT USAGE ON SCHEMA public TO PUBLIC');
   await migrate(drizzle(smokeDb.pool), { migrationsFolder: 'drizzle' });
   process.env.DATABASE_URL = url; // server modules call getDb() at import time, so import the app only now
@@ -295,19 +304,24 @@ afterAll(async () => {
   delete process.env.SUPABASE_ANON_KEY;
   process.env.DATABASE_URL = sharedUrl;
   await teardown(smokeDb);
-});
+}, SCRATCH_DROP_BUDGET_MS + 20_000);
 
-it('scratch DB teardown finishes and drops the database when setup stopped before the server existed', async () => {
+it('scratch DB teardown finishes and drops the database when setup stopped before the server existed, even with a session left open', async () => {
   const half: Scratch = { name: `yggdrasil_test_smoke_${crypto.randomUUID().slice(0, 8)}`, admin: new Pool({ connectionString: sharedUrl }) };
   await half.admin.query(`CREATE DATABASE ${half.name}`);
-  half.pool = new Pool({ connectionString: Object.assign(new URL(sharedUrl), { pathname: `/${half.name}` }).toString() });
+  half.pool = tolerateScratchDrop(new Pool({ connectionString: Object.assign(new URL(sharedUrl), { pathname: `/${half.name}` }).toString() }));
   await half.pool.query('SELECT 1'); // then "migration failed": open pool, no app, no server
+  // A session that never closes (here a second pool nobody ends): the drop waits SCRATCH_SESSION_WAIT_MS, then FORCE
+  // ends it — the outer step limit must not cut that short.
+  const stuck = tolerateScratchDrop(new Pool({ connectionString: Object.assign(new URL(sharedUrl), { pathname: `/${half.name}` }).toString() }));
+  await stuck.query('SELECT 1');
   await teardown(half);
+  await stuck.end().catch(() => {});
   const check = new Pool({ connectionString: sharedUrl });
   try {
     expect((await check.query('SELECT 1 FROM pg_database WHERE datname = $1', [half.name])).rowCount).toBe(0);
   } finally { await check.end(); }
-}, 15_000);
+}, SCRATCH_DROP_BUDGET_MS + 20_000);
 
 it('smoke.sh passes against the real app and fails when the documents table is really unavailable', async () => {
   const ok = await run('bash', [smoke, base], { env: hostEnv() }).catch((error) => error);
