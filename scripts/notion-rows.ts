@@ -4,6 +4,7 @@
 // hold a row's own id, so any id there is a relation to some other page. A row is tied to a page only when the page's
 // title (file name or heading) matches and its property block equals the row's cells, column by column, and no
 // other row ties to the same page. Everything else is ambiguous, and the caller writes nothing of it.
+// Kept for the database migration; scripts/import-notion.ts skips databases and does not call it.
 
 export type RowPage = {
   /** Title from the file name, without the Notion id. */

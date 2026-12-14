@@ -68,7 +68,7 @@ async function shape(ownerId: string) {
 }
 
 describe('YG-115 Notion import: dry-run', () => {
-  it('counts pages, DBs, rows, files and problems without writing or calling anything', () => {
+  it('counts pages, files and problems, and leaves databases to the database migration, without writing or calling anything', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
     const before = tree(work);
     const p = plan(input, { exclude: [OTHER] });
@@ -77,18 +77,21 @@ describe('YG-115 Notion import: dry-run', () => {
     expect(tree(work)).toEqual(before);
     fetchSpy.mockRestore();
 
-    expect(p.docs.map((d) => d.kind).sort()).toEqual(['db', 'folder', 'page', 'page', 'page', 'page', 'page', 'row', 'row']);
-    expect(text).toContain('만들 문서: 10 = 루트 "Notion 이관" 1 + 페이지 5 + DB 1 + CSV 전용 행 2 + 폴더 1');
-    expect(text).toContain('DB 행(하위 페이지): 3');
-    expect(p.fileRefs.size).toBe(3);
+    expect(p.docs.map((d) => d.kind).sort()).toEqual(['folder', 'page', 'page', 'page', 'page']);
+    expect(text).toContain('만들 문서: 6 = 루트 "Notion 이관" 1 + 페이지 4 + 폴더 1');
+    // The database, its three rows, the row page and its attachment: counted only.
+    expect(p.deferred).toEqual({ dbs: 1, rows: 3 });
+    expect(text).toContain('DB 1개·행 3개: DB 이관 단계에서 처리');
+    expect(p.docs.some((d) => /회의/.test(d.title))).toBe(false);
+    expect(p.fileRefs.size).toBe(2);
     expect([...p.rejectedFiles.values()].sort()).toEqual(['내용이 형식과 다름', '허용되지 않는 형식(.txt)']);
     expect(p.links.map((l) => l.reason).sort()).toEqual(['거부 파일: 내용이 형식과 다름', '거부 파일: 허용되지 않는 형식(.txt)', '대상 없음', '입력 폴더 밖 경로 거부', '입력 폴더 밖 경로 거부', '절대경로 거부']);
-    expect(p.excludedLinks).toBe(2);
+    expect(p.excludedLinks).toBe(3); // two to the other owner's page, one to the database
     expect(p.excluded).toEqual({ '제외 규칙': 1 });
     expect(text).not.toMatch(new RegExp(`남의|${OTHER}`));
     expect(text).not.toMatch(/[0-9a-f]{32}/);
     expect(text).toContain('가짜 홈 [1a2b…]');
-    expect(p.titleIssues.map((t) => t.reason).sort()).toEqual(['200자로 자름', '빈 제목 → 제목 없음', '빈 제목 → 제목 없음']);
+    expect(p.titleIssues.map((t) => t.reason).sort()).toEqual(['200자로 자름', '빈 제목 → 제목 없음']);
     // Symlinks: one leaving the export is refused and never read; one staying inside is followed like a file.
     expect(p.rejected).toEqual([expect.objectContaining({ where: `${P}/바깥 링크 9a2b3c4d5e6f40718293a4b5c6d7e8f9.md`, reason: '입력 폴더 밖' })]);
     expect(p.docs.some((d) => d.title === '바깥 표식')).toBe(false);
@@ -152,7 +155,7 @@ describe('YG-115 Notion import: dry-run', () => {
   it('never names an excluded page through a link to something missing under it', () => {
     appendFileSync(join(input, P, `가짜 홈 ${HOME}.md`), `\n[없는 첨부](남의%20공유%20페이지%20${OTHER}/missing.png) [폴더](남의%20공유%20페이지%20${OTHER})\n`);
     for (const p of [plan(input, { exclude: [OTHER] }), plan(input, { allowlist: [HOME] })]) {
-      expect(p.excludedLinks).toBe(4);
+      expect(p.excludedLinks).toBe(5); // and one to the database
       expect(report(p)).not.toMatch(new RegExp(`남의|${OTHER}`));
     }
   });
@@ -176,26 +179,26 @@ describe('YG-115 Notion import: apply', () => {
     const logged = lines.join('\n') + readFileSync(join(work, 'state', 'import.log'), 'utf8');
     expect(logged).toContain('created');
     expect(logged).not.toMatch(new RegExp(`남의|${OTHER}|[0-9a-f]{32}|${me.token}`));
-    expect(first).toMatchObject({ created: 10, uploaded: 3, recovered: 0 });
+    expect(first).toMatchObject({ created: 6, uploaded: 2, recovered: 0 });
 
     const docs = await documentsOf(me.id);
     const byTitle = (title: string) => docs.find((d) => d.title === title)!;
     const root = byTitle(ROOT_TITLE);
-    expect(docs).toHaveLength(10);
+    expect(docs).toHaveLength(6);
     expect(docs.every((d) => d.share_token === null)).toBe(true);
     expect(root.parent_id).toBeNull();
     expect(byTitle('Private & Shared').parent_id).toBe(root.id);
-    const home = byTitle('가짜 홈'); const sub = byTitle('하위 페이지'); const db = byTitle('회의록 DB');
-    expect([sub.parent_id, db.parent_id, docs.find((d) => d.title === '제목 없음' && d.parent_id === home.id)?.parent_id]).toEqual([home.id, home.id, home.id]);
-    expect(byTitle('첫 회의').parent_id).toBe(db.id);
-    expect(byTitle('둘째 회의')).toMatchObject({ parent_id: db.id, body: '- **이름**: 둘째 회의\n- **상태**: 진행\n- **메모**: \n' });
+    const home = byTitle('가짜 홈'); const sub = byTitle('하위 페이지');
+    expect([sub.parent_id, docs.find((d) => d.title === '제목 없음')?.parent_id]).toEqual([home.id, home.id]);
+    // No database, row, table or row attachment: those wait for the database migration.
+    expect(docs.some((d) => /회의/.test(d.title) || /\| ---|첫 회의|쉼표|diagram/.test(d.body))).toBe(false);
     expect(docs.find((d) => d.title.startsWith('긴제목'))!.title).toHaveLength(200);
     expect(docs.some((d) => d.title.includes('남의') || d.title.includes('바깥'))).toBe(false);
 
     // Internal links (URL-encoded, NFD on disk, notion.so) point at new ids; the rest stays as written.
     expect(home.body.match(/\[하위 페이지\]\(#document-([0-9a-f-]+)\)/g)).toEqual([`[하위 페이지](#document-${sub.id})`, `[하위 페이지](#document-${sub.id})`]);
     expect(home.body).toContain(`[하위 URL](#document-${sub.id})`);
-    expect(home.body).toContain(`[회의록](#document-${db.id})`);
+    expect(home.body).toContain('[회의록](가짜%20홈%201a2b3c4d5e6f40718293a4b5c6d7e8f1/회의록%20DB%202a2b3c4d5e6f40718293a4b5c6d7e8f2.csv)');
     expect(home.body).toContain('[예시](https://example.com/a_(b))');
     expect(home.body).toContain('[passwd](../../../etc/passwd) ![hosts](/etc/hosts)');
     expect(home.body).toContain(`[남의 페이지](남의%20공유%20페이지%20${OTHER}.md)`);
@@ -205,13 +208,9 @@ describe('YG-115 Notion import: apply', () => {
     expect(sub.body).toContain(`[홈으로](#document-${home.id})`);
     expect(sub.body).toMatch(/\[보고서 PDF\]\(\/files\/[0-9a-f-]{36}\)/);
     expect(sub.body).toContain('notes.txt)');
-    expect(db.body).toContain(`| [첫 회의](#document-${byTitle('첫 회의').id}) | 완료 | 쉼표, 따옴표 "인용" \\| 파이프<br>개행 |`);
-    expect(db.body).toContain(`| [둘째 회의](#document-${byTitle('둘째 회의').id}) | 진행 |  |`);
-    const blankRow = docs.find((d) => d.title === '제목 없음' && d.parent_id === db.id)!;
-    expect(db.body).toContain(`| [제목 없음](#document-${blankRow.id}) | 보류 |  |`);
 
     const files = (await pool.query('SELECT id, document_id, mime, size, path FROM document_files WHERE owner_id = $1', [me.id])).rows;
-    expect(files.map((f) => f.mime).sort()).toEqual(['application/pdf', 'image/png', 'image/png']);
+    expect(files.map((f) => f.mime).sort()).toEqual(['application/pdf', 'image/png']);
     for (const f of files) expect(docs.find((d) => d.id === f.document_id)!.body).toContain(`/files/${f.id}`);
     expect(files.every((f) => objects.has(f.path))).toBe(true);
     const served = await app.request(`/files/${files[0].id}`, { headers: { authorization: 'Bearer test-owner-token' } });
@@ -222,7 +221,7 @@ describe('YG-115 Notion import: apply', () => {
     expect(statSync(join(work, 'state', 'mapping.json')).mode & 0o077).toBe(0);
 
     const again = await run(plan(input, { exclude: ['남의 공유 페이지'] }), me.token);
-    expect(again).toMatchObject({ created: 0, recovered: 0, uploaded: 0, bodies: 0, reused: 10 });
+    expect(again).toMatchObject({ created: 0, recovered: 0, uploaded: 0, bodies: 0, reused: 6 });
     expect(await documentsOf(me.id)).toEqual(docs);
   });
 
@@ -232,7 +231,7 @@ describe('YG-115 Notion import: apply', () => {
     const expected = await shape(clean.id);
     let calls = 0;
     await run(plan(input, { exclude: [OTHER] }), (await owner()).token, join(work, 'count'), (async (url: string, init?: RequestInit) => { calls++; return viaApp(url, init); }) as typeof fetch);
-    expect(calls).toBe(24); // 1 root check, 10 creates, 1 root body, 3 uploads, 9 bodies
+    expect(calls).toBe(15); // 1 root check, 6 creates, 1 root body, 2 uploads, 5 bodies
 
     for (const replyLost of [false, true]) {
       for (let stopAt = 1; stopAt <= calls; stopAt++) {
@@ -267,7 +266,7 @@ describe('YG-115 Notion import: apply', () => {
     const docs = await documentsOf(me.id);
     expect(docs.find((d) => d.id === old.id)).toMatchObject({ body: '예전 루트', share_token: expect.any(String) });
     expect(docs.filter((d) => d.id !== old.id).every((d) => d.share_token === null)).toBe(true);
-    expect(docs).toHaveLength(11);
+    expect(docs).toHaveLength(7);
   });
 
   it('refuses a mapping folder inside the export, also through a symlinked path', async () => {
@@ -382,93 +381,6 @@ describe('YG-115 Notion import: nested zips', () => {
     broken.cleanup();
   });
 
-  it('drops an excluded CSV row everywhere: table, row page and its files, for folder and part zip alike', async () => {
-    const ROW = '3a2b3c4d5e6f40718293a4b5c6d7e8f3';
-    const fixture = 'test/fixtures/notion-export-sample';
-    const packed = join(work, 'packed'); mkdirSync(packed);
-    const names = readdirSync(fixture, { recursive: true, encoding: 'utf8' }).filter((name) => statSync(join(fixture, name)).isFile());
-    writeFileSync(join(packed, 'Part-1.zip'), zip(names.map((name) => ({ name, data: readFileSync(join(fixture, name)) })), {}));
-    const results = [];
-    for (const source of [fixture, packed]) {
-      const p = plan(source, { exclude: [OTHER, ROW] });
-      expect(p.excluded).toEqual({ '제외 규칙': 2 });
-      // The excluded row page is unread, so 첫 회의 and both CSV-only rows could be it: all ambiguous.
-      expect(p.ambiguousRows).toBe(3);
-      expect(report(p)).not.toMatch(/첫 회의|diagram/);
-      const me = await owner();
-      await expect(run(p, me.token, join(work, `refused-${results.length}`))).rejects.toThrow('--drop-ambiguous-rows');
-      await apply(p, { baseUrl: 'http://localhost', token: me.token, stateDir: join(work, `state-${results.length}`), fetch: viaApp, dropAmbiguousRows: true });
-      p.cleanup();
-      const docs = await documentsOf(me.id);
-      const db = docs.find((d) => d.title === '회의록 DB')!;
-      expect(docs.some((d) => d.title === '첫 회의')).toBe(false);
-      expect(db.body).not.toMatch(/첫 회의|쉼표|완료/);
-      expect(db.body.split('\n').filter((line) => line.startsWith('| [')).length).toBe(0);
-      expect(docs.some((d) => d.title === '둘째 회의')).toBe(false);
-      const files = (await pool.query('SELECT f.mime FROM document_files f WHERE f.owner_id = $1', [me.id])).rows;
-      expect(files.map((f) => f.mime).sort()).toEqual(['application/pdf', 'image/png']); // the row's diagram.png is not uploaded
-      results.push(await shape(me.id));
-    }
-    expect(results[1]).toEqual(results[0]);
-  });
-
-  it('ties CSV rows to pages by title and every property, never by ids in cells, from folders or a part zip alike', async () => {
-    const id = (n: number) => n.toString(16).padStart(32, 'c');
-    const url = (title: string, n: number) => `https://www.notion.so/${title}-${id(n)}`;
-    const db = `${P}/행 DB ${id(999)}`;
-    const files: { name: string; data: string }[] = [];
-    const csv = ['이름,날짜,상태,Link'];
-    const row = (title: string, file: string, n: number, date: string, state: string, link: string, body: string, page = true) => {
-      csv.push([title, date, state, link].join(','));
-      if (page) files.push({ name: `${db}/${file} ${id(n)}.md`, data: `# ${title}\n\n날짜: ${date}\n상태: ${state}\nLink: ${link}\n\n${body}\n` });
-    };
-    // Relation cells crossing an excluded and an allowed row: Alpha (excluded) points at Beta, Beta at Alpha.
-    row('Alpha', 'Alpha', 1, '2026-01-01', 'EXCL-STATE', url('Beta', 2), 'ALPHA-BODY');
-    row('Beta', 'Beta', 2, '2026-01-02', '진행', url('Alpha', 1), 'BETA-BODY');
-    // 20 unique rows, each relating to both neighbours.
-    for (let k = 0; k < 20; k++) row(`고유 ${k}`, `고유 ${k}`, 100 + k, `2026-02-${String(k + 1).padStart(2, '0')}`, '완료', `${url(`고유 ${(k + 19) % 20}`, 100 + (k + 19) % 20)} ${url(`고유 ${(k + 1) % 20}`, 100 + (k + 1) % 20)}`, `UNIQUE-BODY-${k}`);
-    // Four rows with one title, told apart by date and state; their files sort in another order than the CSV.
-    for (const [k, n] of [[0, 204], [1, 202], [2, 203], [3, 201]] as const) row('같은 이름', '같은 이름', n, `2026-03-0${k + 1}`, `S${k}`, '', `SAME-BODY-${k}`);
-    // Two rows a page cannot tell apart: both are ambiguous.
-    row('쌍둥이', '쌍둥이', 301, '2026-04-01', '같음', '', 'TWIN-BODY-1');
-    row('쌍둥이', '쌍둥이', 302, '2026-04-01', '같음', '', 'TWIN-BODY-2');
-    // A page whose properties differ from its row: ambiguous.
-    row('어긋남', '어긋남', 401, '2026-05-01', '진행', '', 'DRIFT-BODY');
-    files.at(-1)!.data = files.at(-1)!.data.replace('상태: 진행', '상태: 완료');
-    row('CSV만 있는 행', '', 0, '2026-06-01', 'CSVONLY-STATE', '', '', false);
-    files.unshift({ name: `${db}.csv`, data: csv.join('\n') + '\n' });
-    const flat = join(work, 'rows-flat'); const packed = join(work, 'rows-packed');
-    for (const f of files) { mkdirSync(join(flat, f.name, '..'), { recursive: true }); writeFileSync(join(flat, f.name), f.data); }
-    mkdirSync(packed); writeFileSync(join(packed, 'Part-1.zip'), zip(files));
-    const shapes = [];
-    for (const source of [flat, packed]) {
-      const p = plan(source, { exclude: [id(1)] });
-      expect(p.ambiguousRows).toBe(5); // Alpha, both 쌍둥이, 어긋남, and the CSV-only row (it could be the unread Alpha)
-      expect(report(p)).toContain('모호한 DB 행 5');
-      expect(report(p)).not.toMatch(/Alpha|쌍둥이|어긋남|BODY|STATE/);
-      const me = await owner();
-      await expect(run(p, me.token, join(work, `rows-refused-${shapes.length}`))).rejects.toThrow('5개');
-      expect(await documentsOf(me.id)).toEqual([]);
-      await apply(p, { baseUrl: 'http://localhost', token: me.token, stateDir: join(work, `rows-${shapes.length}`), fetch: viaApp, dropAmbiguousRows: true });
-      p.cleanup();
-      const docs = await documentsOf(me.id);
-      const text = docs.map((d) => `${d.title}\n${d.body}`).join('\n');
-      expect(text).not.toMatch(/ALPHA-BODY|EXCL-STATE|TWIN|DRIFT|CSVONLY|2026-01-01|2026-04-01|2026-05-01|2026-06-01/);
-      const table = docs.find((d) => d.title === '행 DB')!.body;
-      const line = (title: string, rest: string) => table.split('\n').find((l) => l.startsWith(`| [${title}](#document-`) && l.endsWith(rest));
-      expect(line('Beta', `| 2026-01-02 | 진행 | ${url('Alpha', 1)} |`)).toBeTruthy();
-      for (let k = 0; k < 20; k++) expect(docs.find((d) => d.title === `고유 ${k}`)!.body).toContain(`UNIQUE-BODY-${k}`);
-      // Each same-titled row links to the page holding its own date and state.
-      for (let k = 0; k < 4; k++) {
-        const target = line('같은 이름', `| 2026-03-0${k + 1} | S${k} |  |`)!.match(/#document-([^)]+)/)![1];
-        expect(docs.find((d) => d.id === target)!.body).toContain(`SAME-BODY-${k}`);
-      }
-      expect(docs.filter((d) => d.title !== 'Notion 이관' && d.title !== P && d.title !== '행 DB').length).toBe(1 + 20 + 4);
-      shapes.push(await shape(me.id));
-    }
-    expect(shapes[1]).toEqual(shapes[0]);
-  });
-
   it('never opens a page or file its path excludes, in a folder', () => {
     const other = join(input, P, `남의 공유 페이지 ${OTHER}.md`);
     const secret = readdirSync(join(input, P), { recursive: true, encoding: 'utf8' }).find((f) => f.endsWith('secret.png'))!;
@@ -481,6 +393,40 @@ describe('YG-115 Notion import: nested zips', () => {
         p.cleanup();
       }
     } finally { chmodSync(other, 0o644); chmodSync(join(input, P, secret), 0o644); }
+  });
+
+  it('writes no database, row, table or row attachment, from folders or a part zip alike', async () => {
+    const fixture = 'test/fixtures/notion-export-sample';
+    const packed = join(work, 'packed'); mkdirSync(packed);
+    const names = readdirSync(fixture, { recursive: true, encoding: 'utf8' }).filter((name) => statSync(join(fixture, name)).isFile());
+    writeFileSync(join(packed, 'Part-1.zip'), zip(names.map((name) => ({ name, data: readFileSync(join(fixture, name)) })), {}));
+    const shapes = [];
+    for (const source of [fixture, packed]) {
+      const p = plan(source, { exclude: [OTHER] });
+      expect(p.deferred).toEqual({ dbs: 1, rows: 3 });
+      const me = await owner();
+      await run(p, me.token, join(work, `db-${shapes.length}`));
+      p.cleanup();
+      const docs = await documentsOf(me.id);
+      expect(docs.map((d) => d.title).sort()).toEqual([ROOT_TITLE, P, '가짜 홈', '하위 페이지', '제목 없음', docs.find((d) => d.title.startsWith('긴제목'))!.title].sort());
+      expect(docs.some((d) => /\| ---|쉼표|diagram/.test(d.body))).toBe(false);
+      const files = (await pool.query('SELECT mime FROM document_files WHERE owner_id = $1', [me.id])).rows;
+      expect(files.map((f) => f.mime).sort()).toEqual(['application/pdf', 'image/png']); // not the row's diagram.png
+      shapes.push(await shape(me.id));
+    }
+    expect(shapes[1]).toEqual(shapes[0]);
+  });
+
+  it('removes only its own temp dirs: two plans side by side keep each other\'s files', () => {
+    const one = join(work, 'one'); const two = join(work, 'two');
+    for (const dir of [one, two]) { mkdirSync(dir); writeFileSync(join(dir, 'Part-1.zip'), zip([{ name: `${P}/페이지 ${HOME}.md`, data: '# 페이지\n' }])); }
+    const a = plan(one); const b = plan(two);
+    const kept = readdirSync(b.temp!, { recursive: true, encoding: 'utf8' });
+    a.cleanup();
+    expect(existsSync(a.temp!)).toBe(false);
+    expect(readdirSync(b.temp!, { recursive: true, encoding: 'utf8' })).toEqual(kept);
+    expect(b.render(b.docs.find((d) => d.title === '페이지')!, { doc: () => 'x', file: () => 'x' })).toEqual(['']);
+    b.cleanup();
   });
 
   it('matchRows: a page ties to a row only on its title and every property', () => {
@@ -580,7 +526,7 @@ describe('YG-115 Notion import: nested zips', () => {
     const before = tree(input); const tempsBefore = temps();
     const dry = cli('--exclude', OTHER);
     expect(dry.status).toBe(0);
-    expect(dry.stdout).toContain('만들 문서: 11');
+    expect(dry.stdout).toContain('만들 문서: 7');
     expect(dry.stdout).not.toMatch(/[0-9a-f]{32}/);
     expect(cli('--dry-run', '--exclude', OTHER).status).toBe(0);
     expect(cli('--apply', '--exclude', OTHER).status).toBe(1); // no URL/token: stops after planning
