@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { DocumentsWorkspace } from '../src/client/DocumentsWorkspace';
 import { PublicShare } from '../src/client/PublicShare';
-import { notifyDatabaseChanged } from '../src/client/database-api';
+import { notifyDatabaseChanged, retryUnsaved } from '../src/client/database-api';
 import type { Database } from '../src/contracts/databases';
 import type { Document, SharedDocument } from '../src/contracts/items';
 
@@ -19,7 +19,7 @@ const doc = (changes: Partial<Document>): Document => ({ id: host, title: 'Host'
 const patches = (fetcher: ReturnType<typeof vi.fn>) => fetcher.mock.calls.filter(([, init]) => init?.method === 'PATCH').map(([path, init]) => [String(path).split('/')[3], JSON.parse(String(init.body))]);
 
 beforeEach(() => { history.replaceState(null, '', '/'); localStorage.clear(); HTMLElement.prototype.hidePopover = () => {}; });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); retryUnsaved('11111111-1111-4111-8111-111111111111', []); }); // the cell store is module-wide: drop what a test left failed
 
 function server(options: { failSave?: () => boolean; gone?: () => boolean; withTable?: boolean; upload?: Promise<void>; holdValues?: () => Promise<void> | undefined } = {}) {
   const values: Record<string, Record<string, unknown>> = { [rowA]: { 'p-note': 'A note' }, [rowB]: {} };
@@ -151,7 +151,7 @@ it('opens a row from the table, keeps the table, marks the row and returns focus
   await waitFor(() => expect(document.activeElement?.getAttribute('data-open-row')).toBe(rowB));
 });
 
-it('saves property edits through the page queue and lets the table show them', async () => {
+it('saves property edits through the store shared with the table and lets the table show them', async () => {
   const fetcher = server({ withTable: true }); vi.stubGlobal('fetch', fetcher);
   history.replaceState(null, '', `#document-${host}/row-${rowA}`);
   render(<DocumentsWorkspace token="" />);
@@ -162,7 +162,7 @@ it('saves property edits through the page queue and lets the table show them', a
   fireEvent.change(note, { target: { value: 'New note' } }); fireEvent.blur(note);
   fireEvent.click(properties.getByLabelText('확인'));
   await within(drawer()).findByText('저장됨');
-  expect(valuePatches(fetcher)).toEqual([[rowA, { values: { 'p-note': 'New note', 'p-ok': true } }]]);
+  expect(valuePatches(fetcher)).toEqual([[rowA, { values: { 'p-note': 'New note' } }], [rowA, { values: { 'p-ok': true } }]]);
   await waitFor(() => expect((within(screen.getByRole('table', { name: '작업' })).getAllByLabelText('확인')[0] as HTMLInputElement).checked).toBe(true));
 });
 
@@ -300,7 +300,7 @@ it('closes the panel when its row is deleted while a property save is on the way
   release();
   await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
   expect(location.hash).toBe(`#document-${host}`);
-  expect(screen.getByRole('alert').textContent).toContain('일부 속성 값을 저장하지 못했습니다');
+  expect(screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('행이 삭제되어 저장하지 못한 속성 값이 있습니다.'))).toBe(true);
 });
 
 it('returns focus to the open row, not a refused target, and puts the URL back when Back cannot save', async () => {
@@ -323,4 +323,26 @@ it('returns focus to the open row, not a refused target, and puts the URL back w
   fireEvent.click(within(drawer()).getByLabelText('행 문서 닫기'));
   await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
   await waitFor(() => expect(document.activeElement?.getAttribute('data-open-row')).toBe(rowA));
+});
+
+it('keeps the panel\'s later edit when an older table save of the same cell answers last', async () => {
+  let release!: () => void;
+  let held: Promise<void> | undefined = new Promise<void>((resolve) => { release = resolve; });
+  const fetcher = server({ withTable: true, holdValues: () => { const wait = held; held = undefined; return wait; } }); vi.stubGlobal('fetch', fetcher);
+  history.replaceState(null, '', `#document-${host}/row-${rowA}`);
+  render(<DocumentsWorkspace token="" />);
+  const panelBox = () => within(screen.getByLabelText('속성')).getByLabelText('확인') as HTMLInputElement;
+  const tableBox = () => within(screen.getByRole('table', { name: '작업' })).getAllByLabelText('확인')[0] as HTMLInputElement;
+  await screen.findByLabelText('속성'); await tableOf();
+  fireEvent.click(tableBox()); // true, held on the way
+  await waitFor(() => expect(valuePatches(fetcher)).toHaveLength(1));
+  await waitFor(() => expect(panelBox().checked).toBe(true)); // the panel shows the table's unsaved edit
+  fireEvent.click(panelBox()); // then false from the panel
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(valuePatches(fetcher)).toHaveLength(1); // waits behind the table's request
+  release();
+  await waitFor(() => expect(valuePatches(fetcher)).toEqual([[rowA, { values: { 'p-ok': true } }], [rowA, { values: { 'p-ok': false } }]]));
+  await waitFor(() => { expect(panelBox().checked).toBe(false); expect(tableBox().checked).toBe(false); });
+  const saved = await (await fetcher(`/api/databases/${database}`)).json() as Database;
+  expect(saved.rows.find((row) => row.id === rowA)!.values['p-ok']).toBe(false);
 });

@@ -6,19 +6,15 @@ import { BlockEditor } from './BlockEditor.js';
 import { HtmlDocument } from './HtmlDocument.js';
 import { RowDrawer } from './RowDrawer.js';
 import { RowProperties } from './RowProperties.js';
-import { notifyDatabaseChanged } from './database-api.js';
+import { onCellStatus, retryUnsaved, unsavedCells, updateRowValue } from './database-api.js';
+import type { PropertyValue } from '../contracts/databases.js';
 import type { DatabaseContext } from './BlockEditor.js';
 import { statusLabels } from './format.js';
 import { FileToken, reportUpload, startUpload, useUploadFailure } from './files.js';
 
 type Props = { token: string };
 type Status = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
-// One queue saves everything on screen: page/row documents and (with `databaseId`) a row's property values,
-// so switching rows or closing waits for, and a failure blocks on, all of it alike.
-type SaveJob = { key: string; id: string; databaseId?: string; changes: Record<string, unknown> };
-const saveRequest = (job: SaveJob) => job.databaseId
-  ? { path: `/api/databases/${job.databaseId}/rows/${job.id}`, body: JSON.stringify({ values: job.changes }) }
-  : { path: `/api/documents/${job.id}`, body: JSON.stringify(job.changes) };
+type SaveJob = { id: string; changes: Record<string, unknown> };
 type Zone = 'before' | 'after' | 'inside';
 const visualRoute = () => location.hash === '#/documents/visuals' || location.hash.startsWith('#/documents/visuals/');
 const StudyVisuals = lazy(() => import('./StudyVisuals.js').catch(() => ({ default: () => <div role="alert" className="alert">시각화를 불러오지 못했습니다. <button type="button" className="underline" onClick={() => location.reload()}>다시 불러오기</button></div> })));
@@ -62,7 +58,9 @@ export function DocumentsWorkspace({ token }: Props) {
   const [drag, setDrag] = useState<{ id: string; over?: string | null; zone?: Zone } | null>(null);
   const pending = useRef(new Map<string, SaveJob>());
   const saving = useRef<Promise<boolean> | null>(null);
-  const sending = useRef<SaveJob | null>(null);
+  // The open row's property edits go through the database store shared with its table; leaving waits for them.
+  const valuesOf = useRef<{ databaseId: string; rowId: string } | null>(null);
+  const goneRow = useRef<string | null>(null); // deleted in its table: its unsaved values can no longer be saved
   const timer = useRef<number | undefined>(undefined);
   const titleInput = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLElement>(null);
@@ -104,7 +102,13 @@ export function DocumentsWorkspace({ token }: Props) {
       setShowVisuals(visualRoute());
       const id = hashId(); if (id || target === '#/documents') await open(id, hashRow());
     };
-    const onLeave = () => { commitDraft(); for (const job of pending.current.values()) { const { path, body } = saveRequest(job); void fetch(path, { method: 'PATCH', headers: { ...headers, ...json }, body, keepalive: true }).catch(() => {}); } };
+    const onLeave = () => {
+      commitDraft();
+      const send = (path: string, body: unknown) => void fetch(path, { method: 'PATCH', headers: { ...headers, ...json }, body: JSON.stringify(body), keepalive: true }).catch(() => {});
+      for (const job of pending.current.values()) send(`/api/documents/${job.id}`, job.changes);
+      const open = valuesOf.current;
+      if (open) for (const cell of unsavedCells(open.databaseId)) if (cell.rowId === open.rowId && cell.propertyId !== 'title') send(`/api/databases/${open.databaseId}/rows/${open.rowId}`, { values: { [cell.propertyId]: cell.value } });
+    };
     window.addEventListener('hashchange', onHash); window.addEventListener('pagehide', onLeave);
     return () => { window.removeEventListener('hashchange', onHash); window.removeEventListener('pagehide', onLeave); onLeave(); };
   }, [token]);
@@ -124,29 +128,17 @@ export function DocumentsWorkspace({ token }: Props) {
       return flush();
     }
     const job = pending.current.values().next().value;
-    if (!job) return true;
-    pending.current.delete(job.key); sending.current = job; setStatus('saving');
+    if (!job) return valuesSaved();
+    pending.current.delete(job.id); setStatus('saving');
     const save = async () => {
-      const { path, body } = saveRequest(job);
-      const response = await fetch(path, { method: 'PATCH', headers: { ...headers, ...json }, body }).catch(() => null);
-      sending.current = null;
-      if (job.databaseId && response && response.status >= 400 && response.status < 500) {
-        // The row was deleted (or the value no longer fits its property) meanwhile: a retry cannot succeed, so do not let it block leaving.
-        setError('행이 삭제되었거나 속성이 바뀌어 일부 속성 값을 저장하지 못했습니다.');
-        notifyDatabaseChanged(job.databaseId);
-        if (!pending.current.size) setStatus('idle');
-        return true;
-      }
+      const response = await fetch(`/api/documents/${job.id}`, { method: 'PATCH', headers: { ...headers, ...json }, body: JSON.stringify(job.changes) }).catch(() => null);
       if (!response?.ok) {
-        const newer = pending.current.get(job.key);
-        pending.current.set(job.key, { ...job, changes: { ...job.changes, ...newer?.changes } });
+        const newer = pending.current.get(job.id);
+        pending.current.set(job.id, { id: job.id, changes: { ...job.changes, ...newer?.changes } });
         setStatus('error'); return false;
       }
-      if (job.databaseId) notifyDatabaseChanged(job.databaseId); // the table shows what the panel saved
-      else {
-        const saved: Document = await response.json();
-        setDocuments((all) => all.map((d) => d.id === saved.id ? { ...d, updatedAt: saved.updatedAt } : d));
-      }
+      const saved: Document = await response.json();
+      setDocuments((all) => all.map((d) => d.id === saved.id ? { ...d, updatedAt: saved.updatedAt } : d));
       if (!pending.current.size) setStatus('saved');
       return true;
     };
@@ -159,20 +151,42 @@ export function DocumentsWorkspace({ token }: Props) {
     setDocuments((all) => all.map((d) => d.id === id ? { ...d, ...changes } : d));
     const saveable = changes.title !== undefined && !changes.title.trim() ? { ...changes, title: undefined } : changes; // a blank title stays local until typed
     if (Object.values(saveable).every((value) => value === undefined)) return;
-    queue({ key: id, id, changes: saveable });
-  }
-  /** A row's property values: only the keys sent change on the server (null removes one). */
-  function editValues(databaseId: string, rowId: string, values: Record<string, unknown>) {
-    queue({ key: `values:${rowId}`, id: rowId, databaseId, changes: values });
-  }
-  function queue(job: SaveJob) {
-    pending.current.set(job.key, { ...job, changes: { ...pending.current.get(job.key)?.changes, ...job.changes } });
+    pending.current.set(id, { id, changes: { ...pending.current.get(id)?.changes, ...saveable } });
     setStatus('dirty');
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => void flush(), 700);
   }
-  /** Whether a row's property still has an edit that the server has not confirmed. */
-  const valuePending = (rowId: string, propertyId: string) => [pending.current.get(`values:${rowId}`), sending.current?.key === `values:${rowId}` ? sending.current : undefined].some((job) => job && propertyId in job.changes);
+  /** One property of the open row: saved in order with the table's edits of the same cell (the last edit wins). */
+  function editValue(databaseId: string, rowId: string, propertyId: string, value: PropertyValue | null) {
+    setStatus('saving');
+    void updateRowValue(databaseId, rowId, propertyId, value, { headers }).then((saved) => {
+      if (!saved) return setStatus('error');
+      if (!pending.current.size && !unsavedCells(databaseId).some((cell) => cell.rowId === rowId)) setStatus('saved');
+    });
+  }
+  /** Resolves once the open row has no property edit in flight: true if none failed (a deleted row's never count). */
+  function valuesSaved(): Promise<boolean> {
+    const open = valuesOf.current;
+    if (!open || goneRow.current === open.rowId) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let stop = () => {};
+      const check = () => {
+        const mine = unsavedCells(open.databaseId).filter((cell) => cell.rowId === open.rowId);
+        if (mine.some((cell) => cell.status === 'pending')) return;
+        stop();
+        if (mine.length) setStatus('error');
+        resolve(!mine.length);
+      };
+      stop = onCellStatus(open.databaseId, check);
+      check();
+    });
+  }
+  /** The status line's retry: failed property edits of the open row again, then everything else. */
+  async function retry() {
+    const open = valuesOf.current;
+    if (open) retryUnsaved(open.databaseId);
+    if (await flush()) setStatus('saved');
+  }
 
   async function open(id: string | null, row: string | null = null) {
     commitDraft();
@@ -323,12 +337,13 @@ export function DocumentsWorkspace({ token }: Props) {
   }
 
   const openRowDoc = rowId ? documents.find((d) => d.id === rowId && d.parentId === selectedId && d.databaseId) ?? null : null;
+  valuesOf.current = openRowDoc?.databaseId ? { databaseId: openRowDoc.databaseId, rowId: openRowDoc.id } : null;
   // Tables on the page open rows here and take titles from (and save them through) this workspace.
   const titles = Object.fromEntries(documents.filter((d) => d.databaseId).map((d) => [d.id, d.title || untitled]));
   const pageDatabases: DatabaseContext | undefined = selected ? { documentId: selected.id, headers, onOpenRow: (id, trigger) => void openRow(id, trigger), openRowId: rowId, onEditTitle: (id, title) => edit(id, { title }), titles } : undefined;
   // A database inside the open row: its rows open with that row promoted to the page.
   const rowDatabases: DatabaseContext | undefined = openRowDoc ? { documentId: openRowDoc.id, headers, onOpenRow: (id) => void open(openRowDoc.id, id), onEditTitle: (id, title) => edit(id, { title }), titles } : undefined;
-  const saveStatus = status === 'error' ? <button type="button" className="underline text-danger" onClick={() => void flush()}>{statusText.error}</button> : statusText[status];
+  const saveStatus = status === 'error' ? <button type="button" className="underline text-danger" onClick={() => void retry()}>{statusText.error}</button> : statusText[status];
   const pages = documents.filter((d) => !d.databaseId); // database rows live in their table, not the page list
   const recent = [...pages].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 4);
   const linked = issues.filter((issue) => links.includes(issue.id));
@@ -430,7 +445,11 @@ export function DocumentsWorkspace({ token }: Props) {
       onEdit={(changes) => openRowDoc && edit(openRowDoc.id, changes)} onMention={(issueId) => openRowDoc && void mention(issueId, openRowDoc.id)} onUpload={(file) => startUpload(openRowDoc!.id, file, headers)}
       database={rowDatabases} onClose={() => void closeRow()} onToggleFull={() => setFull(!full)}
       properties={openRowDoc?.databaseId && <RowProperties key={openRowDoc.id} databaseId={openRowDoc.databaseId} rowId={openRowDoc.id} auth={{ headers }}
-        onChange={(propertyId, value) => editValues(openRowDoc.databaseId!, openRowDoc.id, { [propertyId]: value })}
-        isPending={(propertyId) => valuePending(openRowDoc.id, propertyId)} onGone={() => void closeRow()} />} />}
+        onChange={(propertyId, value) => editValue(openRowDoc.databaseId!, openRowDoc.id, propertyId, value)}
+        onGone={() => {
+          goneRow.current = openRowDoc.id;
+          if (unsavedCells(openRowDoc.databaseId!).some((cell) => cell.rowId === openRowDoc.id)) setError('행이 삭제되어 저장하지 못한 속성 값이 있습니다.');
+          void closeRow();
+        }} />} />}
   </section>;
 }
