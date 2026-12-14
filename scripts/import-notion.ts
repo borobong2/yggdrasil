@@ -2,18 +2,18 @@
 // HTTP API with a personal access token, so owner checks, validation and file storage stay the server's.
 //
 // Usage (from products/yggdrasil):
-//   tsx scripts/import-notion.ts <export-dir> [filters]                 dry-run (default): reads the folder only, no writes, no network
-//   tsx scripts/import-notion.ts <export-dir> --unzip-nested            safely extracts zips found inside the export, then dry-run again
+//   tsx scripts/import-notion.ts <export-dir> [filters]                 dry-run (default): no writes to the folder, the app or the network
 //   YGGDRASIL_URL=https://… YGGDRASIL_PAT=ygpat_… tsx scripts/import-notion.ts <export-dir> --apply [filters] [--state-dir <dir>]
 // Filters: --exclude <title|notion-id> (repeatable), --exclude-file <file> (one per line), --root-allowlist <file> (top-level
 // Notion page ids to keep). Pages shared with you by other owners are left out with these; keep those lists outside the repo.
 // Re-running --apply is safe: the mapping in the state dir (default ~/.yggdrasil/notion-import/<hash>/) reuses created pages
-// and files, and resumes a run that stopped halfway. Nothing is shared publicly.
+// and files, and resumes a run that stopped halfway. Nothing is shared publicly. Zips inside the export are extracted
+// into a temp dir outside it (never under an excluded page), and removed when the run ends.
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, posix, sep } from 'node:path';
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, posix, resolve as resolvePath, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { isAllowedFile, MAX_FILE_BYTES } from '../src/server/storage.js';
@@ -56,13 +56,15 @@ export function notionId(value: string): string | undefined {
   return /^[0-9a-f]{32}$/.test(id) ? id : undefined;
 }
 
-/** Walks the export without leaving it: a symlink is followed only when its real path stays inside the input folder. */
-function walk(input: string) {
+/** Walks the export without leaving it: a symlink is followed only when its real path stays inside the input folder.
+ *  Extracted nested zips (`overlays`, in a temp dir) are merged in at the folder that held the zip; on a clash the
+ *  export's own file wins. */
+function walk(input: string, overlays: { abs: string; rel: string }[] = []) {
   const root = realpathSync(input);
   if (!statSync(root).isDirectory()) throw new Error('입력은 Notion export zip을 푼 폴더여야 합니다. zip 파일이면 먼저 압축을 푸세요.');
   const files = new Map<string, Entry>(); const dirs = new Map<string, string[]>([['', []]]);
-  const zips: Entry[] = []; const rejected: Issue[] = []; const seen = new Set([root]);
-  const visit = (absDir: string, relDir: string) => {
+  const zips: Entry[] = []; const rejected: Issue[] = []; const seen = new Set([root]); let clashes = 0;
+  const visit = (absDir: string, relDir: string, base: string) => {
     for (const name of readdirSync(absDir).sort()) {
       // macOS unzip leftovers: AppleDouble `._x.md` files would otherwise turn into garbage pages.
       if (name === '__MACOSX' || name === '.DS_Store' || name.startsWith('._')) continue;
@@ -71,25 +73,61 @@ function walk(input: string) {
       if (lstatSync(abs).isSymbolicLink()) {
         let real: string;
         try { real = realpathSync(abs); } catch { rejected.push({ where: rel, what: 'symlink', reason: '대상 없음' }); continue; }
-        if (!inside(root, real)) { rejected.push({ where: rel, what: 'symlink', reason: '입력 폴더 밖' }); continue; }
+        if (!inside(base, real)) { rejected.push({ where: rel, what: 'symlink', reason: '입력 폴더 밖' }); continue; }
         abs = real;
       }
       const stat = statSync(abs);
       if (stat.isDirectory()) {
         if (seen.has(abs)) { rejected.push({ where: rel, what: 'symlink', reason: '순환 또는 중복 폴더' }); continue; }
-        seen.add(abs); dirs.get(relDir)!.push(rel); dirs.set(rel, []); visit(abs, rel);
+        seen.add(abs);
+        if (!dirs.has(rel)) { dirs.get(relDir)!.push(rel); dirs.set(rel, []); }
+        visit(abs, rel, base);
       } else if (stat.isFile()) {
-        if (ext(name) === '.zip') zips.push({ rel, abs, size: stat.size }); else files.set(rel, { rel, abs, size: stat.size });
+        if (ext(name) === '.zip') zips.push({ rel, abs, size: stat.size });
+        else if (files.has(rel)) clashes++;
+        else files.set(rel, { rel, abs, size: stat.size });
       }
     }
   };
-  visit(root, '');
-  return { root, files, dirs, zips, rejected };
+  visit(root, '', root);
+  for (const overlay of overlays) visit(overlay.abs, overlay.rel, overlay.abs);
+  return { root, files, dirs, zips, rejected, clashes };
 }
 
-/** Reads the export into a page tree and works out everything --apply would do, without writing anything. */
-export function plan(input: string, options: { exclude?: string[]; allowlist?: string[] } = {}) {
-  const { root, files, dirs, zips, rejected } = walk(input);
+type Filters = { exclude?: string[]; allowlist?: string[] };
+const temps = new Set<string>();
+process.once('exit', () => { for (const dir of temps) rmSync(dir, { recursive: true, force: true }); });
+
+/** Reads the export into a page tree and works out everything --apply would do. Writes nothing to the input folder:
+ *  nested zips that are not under an excluded page are extracted into a temp dir outside it, removed by cleanup()
+ *  or at exit. A zip that cannot be extracted safely is listed and blocks --apply. */
+export function plan(input: string, options: Filters = {}) {
+  let temp: string | undefined;
+  const cleanup = () => { if (temp) { rmSync(temp, { recursive: true, force: true }); temps.delete(temp); } };
+  const overlays: { abs: string; rel: string }[] = []; const tried = new Set<string>(); const failed: Issue[] = [];
+  try {
+    for (let round = 0; ; round++) {
+      const p = planOnce(input, options, overlays);
+      const todo = p.zips.filter((z) => !tried.has(z.abs));
+      if (!todo.length || round === 5) {
+        for (const z of todo) failed.push({ where: maskIds(z.rel), what: 'zip', reason: 'zip이 5단계 넘게 중첩됨' });
+        return { ...p, zips: failed, temp, cleanup };
+      }
+      if (!temp) {
+        temp = mkdtempSync(join(tmpdir(), 'notion-zip-')); temps.add(temp);
+        if (inside(p.root, realpathSync(temp))) throw new Error('임시 폴더가 입력 폴더 안에 생깁니다. TMPDIR 을 입력 밖으로 두세요.');
+      }
+      for (const z of todo) {
+        tried.add(z.abs);
+        try { overlays.push({ abs: extractZip(z.abs, temp), rel: posix.dirname(z.rel) === '.' ? '' : posix.dirname(z.rel) }); }
+        catch (error) { failed.push({ where: maskIds(z.rel), what: 'zip', reason: (error as Error).message }); }
+      }
+    }
+  } catch (error) { cleanup(); throw error; }
+}
+
+function planOnce(input: string, options: Filters, overlays: { abs: string; rel: string }[]) {
+  const { root, files, dirs, zips, rejected, clashes } = walk(input, overlays);
   const titleIssues: Issue[] = [];
   const build = (dir: string, parent?: Node): Node[] => {
     const nodes = new Map<string, Node>();
@@ -234,10 +272,10 @@ export function plan(input: string, options: { exclude?: string[]; allowlist?: s
   }
   const referenced = new Set([...fileRefs.values()].map((f) => f.rel));
   return {
-    root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist,
+    root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist, clashes,
     rejected: rejected.filter((r) => !isExcluded(r.where)),
     titleIssues: titleIssues.filter((t) => !excluded.has(t.node!)),
-    zips: zips.filter((z) => !existsSync(z.abs.slice(0, -4)) && !isExcluded(z.rel)),
+    zips: zips.filter((z) => !isExcluded(z.rel)),
     excluded: [...excluded].filter(([n, why]) => !n.parent || excluded.get(n.parent) !== why).reduce<Record<string, number>>((counts, [, why]) => ({ ...counts, [why]: (counts[why] ?? 0) + 1 }), {}),
     top: tops.filter((n) => !excluded.has(n)).map((n) => ({ title: n.title, id: n.hash ?? 'id 없음', size: count(n) })),
     unreferenced: [...files.values()].filter((f) => !['.md', '.csv'].includes(ext(f.rel)) && !referenced.has(f.rel) && !rejectedFiles.has(f.rel) && !isExcluded(f.rel)).length,
@@ -320,7 +358,8 @@ export function report(p: Plan): string {
     `- 제목 처리 ${p.titleIssues.length}:`, ...list(p.titleIssues.map((t) => `${t.where} — ${t.reason}`)),
     `- 제외(하위 포함, 이름은 표시 안 함): ${Object.entries(p.excluded).map(([why, n]) => `${why} ${n}`).join(', ') || '없음'}`,
     `- 경로 거부 ${p.rejected.length}:`, ...list(p.rejected.map((r) => `${r.where} — ${r.what} ${r.reason}`)),
-    `- 풀지 않은 중첩 zip ${p.zips.length}${p.zips.length ? ' (--apply 불가: --unzip-nested 로 먼저 푸세요)' : ''}:`, ...list(p.zips.map((z) => z.rel)),
+    `- 풀지 못한 중첩 zip ${p.zips.length}${p.zips.length ? ' (--apply 불가)' : ''}:`, ...list(p.zips.map((z) => `${z.where} — ${z.reason}`)),
+    `- 중첩 zip 안에서 이미 있는 경로와 겹친 파일 ${p.clashes} (export 쪽 파일 사용)`,
     `- 가져올 최상위 페이지 ${p.top.length} (남이 소유하고 나에게 공유된 페이지인지 확인 후 --exclude 또는 --root-allowlist 로 빼세요):`,
     ...list(p.top.map((t) => `${t.title} [${t.id}] 하위 포함 ${t.size}`))
   ].map(maskIds).join('\n');
@@ -330,7 +369,8 @@ type State = { version: 1; target: string; docs: Record<string, { id?: string; n
 
 /** Writes the plan through the HTTP API. Every step is recorded before and after it runs, so a rerun picks up where it stopped. */
 export async function apply(p: Plan, options: { baseUrl: string; token: string; stateDir: string; newRoot?: boolean; fetch?: typeof fetch; log?: (line: string) => void }) {
-  if (p.zips.length) throw new Error('풀지 않은 중첩 zip이 있습니다. --unzip-nested 로 먼저 푸세요.');
+  if (p.zips.length) throw new Error('안전하게 풀 수 없는 중첩 zip이 있습니다. dry-run 보고를 확인하세요.');
+  if (inside(p.root, resolvePath(options.stateDir))) throw new Error('매핑 폴더(--state-dir)는 입력 폴더 밖이어야 합니다.');
   if (p.allowlist?.matched === 0) throw new Error('--root-allowlist 와 일치하는 root 페이지가 없습니다. 목록을 확인하세요.');
   if (!p.docs.length) throw new Error('가져올 페이지가 없습니다.');
   const base = new URL(options.baseUrl);
@@ -421,36 +461,25 @@ export async function apply(p: Plan, options: { baseUrl: string; token: string; 
   return { ...stats, rootId };
 }
 
-/** Extracts each zip inside the export next to itself, after refusing entries that would land outside it or are symlinks. */
-/** Zips under excluded pages are left alone, and nothing printed names a zip with a full Notion id. */
-export function unzipNested(input: string, filters: Parameters<typeof plan>[1] = {}, log: (line: string) => void = console.log) {
-  for (let round = 0; round < 5; round++) {
-    const todo = plan(input, filters).zips;
-    if (!todo.length) return;
-    for (const { abs, rel: path } of todo) {
-      const zip = { abs, rel: maskIds(path) };
-      const run = (args: string[]) => {
-        const result = spawnSync('unzip', args, { encoding: 'utf8', maxBuffer: 1 << 28 });
-        if (result.status !== 0) throw new Error(`unzip 실패: ${zip.rel}${result.error ? ' (unzip 명령을 찾을 수 없음)' : ''}`);
-        return result.stdout;
-      };
-      for (const name of run(['-Z1', zip.abs]).split('\n').filter(Boolean)) {
-        const normal = posix.normalize(name);
-        if (name.startsWith('/') || name.includes('\\') || /^[a-z]:/i.test(name) || normal === '..' || normal.startsWith('../')) throw new Error(`${zip.rel}: 폴더 밖을 가리키는 항목이 있어 풀지 않습니다`);
-      }
-      if (/^l[rwxsStT-]{9}\s/m.test(run(['-Z', zip.abs]))) throw new Error(`${zip.rel}: symlink 항목이 있어 풀지 않습니다`);
-      const target = zip.abs.slice(0, -4); const temp = `${target}.partial-${randomUUID().slice(0, 8)}`;
-      mkdirSync(temp);
-      try {
-        run(['-q', '-n', zip.abs, '-d', temp]);
-        const check = (dir: string) => { for (const name of readdirSync(dir)) { const path = join(dir, name); const stat = lstatSync(path); if (stat.isSymbolicLink()) throw new Error(`${zip.rel}: 풀린 결과에 symlink가 있어 버립니다`); if (stat.isDirectory()) check(path); } };
-        check(temp);
-        renameSync(temp, target);
-      } catch (error) { rmSync(temp, { recursive: true, force: true }); throw error; }
-      log(`풀림: ${zip.rel}`);
-    }
+/** Extracts one zip into a new dir under `base`, after refusing entries that would land outside it or are symlinks. */
+function extractZip(zip: string, base: string): string {
+  const run = (args: string[]) => {
+    const result = spawnSync('unzip', args, { encoding: 'utf8', maxBuffer: 1 << 28 });
+    if (result.status !== 0) throw new Error(result.error ? 'unzip 명령을 찾을 수 없음' : 'unzip 실패');
+    return result.stdout;
+  };
+  for (const name of run(['-Z1', zip]).split('\n').filter(Boolean)) {
+    const normal = posix.normalize(name);
+    if (name.startsWith('/') || name.includes('\\') || /^[a-z]:/i.test(name) || normal === '..' || normal.startsWith('../')) throw new Error('폴더 밖을 가리키는 항목이 있어 풀지 않음');
   }
-  throw new Error('zip이 5단계 넘게 중첩되어 멈췄습니다');
+  if (/^l[rwxsStT-]{9}\s/m.test(run(['-Z', zip]))) throw new Error('symlink 항목이 있어 풀지 않음');
+  const dir = mkdtempSync(join(base, 'z-'));
+  try {
+    run(['-q', '-n', zip, '-d', dir]);
+    const check = (at: string) => { for (const name of readdirSync(at)) { const path = join(at, name); const stat = lstatSync(path); if (stat.isSymbolicLink()) throw new Error('풀린 결과에 symlink가 있어 버림'); if (stat.isDirectory()) check(path); } };
+    check(dir);
+    return dir;
+  } catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
 }
 
 export function readList(file: string, label: string): string[] {
@@ -463,19 +492,23 @@ export function readList(file: string, label: string): string[] {
 
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-    apply: { type: 'boolean', default: false }, 'dry-run': { type: 'boolean', default: false }, 'unzip-nested': { type: 'boolean', default: false },
+    apply: { type: 'boolean', default: false }, 'dry-run': { type: 'boolean', default: false },
     exclude: { type: 'string', multiple: true, default: [] }, 'exclude-file': { type: 'string' }, 'root-allowlist': { type: 'string' },
     'state-dir': { type: 'string' }, url: { type: 'string' }, 'new-root': { type: 'boolean', default: false }
   } });
   const input = positionals[0];
-  // Extracting writes into the export folder, so it is its own step: never part of a dry-run or an import.
-  if (!input || positionals.length > 1 || [values.apply, values['dry-run'], values['unzip-nested']].filter(Boolean).length > 1) throw new Error('사용법: tsx scripts/import-notion.ts <export 폴더> [--apply] [--exclude <제목|id>] [--exclude-file f] [--root-allowlist f] [--state-dir d] [--new-root] [--unzip-nested]  (--dry-run, --apply, --unzip-nested 는 함께 쓸 수 없음)');
+  if (!input || positionals.length > 1 || values.apply && values['dry-run']) throw new Error('사용법: tsx scripts/import-notion.ts <export 폴더> [--dry-run | --apply] [--exclude <제목|id>] [--exclude-file f] [--root-allowlist f] [--state-dir d] [--new-root]');
+  // Ctrl+C still runs the exit hook that removes extracted nested zips.
+  process.once('SIGINT', () => process.exit(130));
   const filters = {
     exclude: [...values.exclude!, ...(values['exclude-file'] ? readList(values['exclude-file'], 'exclude') : [])],
     allowlist: values['root-allowlist'] ? readList(values['root-allowlist'], 'allowlist') : undefined
   };
-  if (values['unzip-nested']) { unzipNested(input, filters); console.log('중첩 zip을 입력 폴더 안에 풀었습니다(문서 쓰기 없음, 제외 대상 아래 zip은 건드리지 않음). 이제 dry-run 으로 다시 확인하세요.'); return; }
   const p = plan(input, filters);
+  try { await run(p, values); } finally { p.cleanup(); }
+}
+
+async function run(p: Plan, values: { apply?: boolean; url?: string; 'state-dir'?: string; 'new-root'?: boolean }) {
   console.log(report(p));
   if (!values.apply) { console.log('\n쓰기 없이 끝났습니다. 실제로 가져오려면 YGGDRASIL_URL, YGGDRASIL_PAT 를 두고 --apply 를 붙이세요.'); return; }
   const baseUrl = values.url ?? process.env.YGGDRASIL_URL; const token = process.env.YGGDRASIL_PAT;

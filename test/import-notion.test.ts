@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { crc32 } from 'node:zlib';
 import { Pool } from 'pg';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { apply, cleanTitle, parseCsv, plan, readList, report, ROOT_TITLE, unzipNested } from '../scripts/import-notion.js';
+import { apply, cleanTitle, parseCsv, plan, readList, report, ROOT_TITLE } from '../scripts/import-notion.js';
 import { createApp } from '../src/server/app.js';
 import { issuePat } from '../src/server/pats.js';
 import type { FileStorage } from '../src/server/storage.js';
@@ -285,58 +285,72 @@ describe('YG-115 Notion import: apply', () => {
 });
 
 describe('YG-115 Notion import: nested zips', () => {
-  it('blocks --apply until nested zips are extracted, then extracts safe ones', async () => {
-    writeFileSync(join(input, 'Part-2.zip'), zip([{ name: 'Part-2/새 페이지 8a2b3c4d5e6f40718293a4b5c6d7e8f8.md', data: '# 새 페이지\n\n본문\n' }]));
-    const before = plan(input, { exclude: [OTHER] });
-    expect(report(before)).toContain('풀지 않은 중첩 zip 1 (--apply 불가');
-    await expect(run(before, 'unused')).rejects.toThrow('--unzip-nested');
-    unzipNested(input, {}, () => {});
-    expect(plan(input, { exclude: [OTHER] }).docs.map((d) => d.title)).toContain('새 페이지');
-  });
+  const temps = () => new Set(readdirSync(tmpdir()).filter((name) => name.startsWith('notion-zip-')));
+  const cli = (...args: string[]) => spawnSync(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'scripts/import-notion.ts', input, ...args], { encoding: 'utf8' });
 
-  it('extracts only as its own CLI step, never during a dry-run', () => {
-    writeFileSync(join(input, 'Part-3.zip'), zip([{ name: 'Part-3/셋째 9b2b3c4d5e6f40718293a4b5c6d7e8f9.md', data: '# 셋째\n' }]));
-    const cli = (...args: string[]) => spawnSync(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'scripts/import-notion.ts', input, ...args], { encoding: 'utf8' });
+  it('reads nested zips from a temp dir outside the export, imports them, and removes the temp dir', async () => {
+    // A multi-part export: the part's contents merge into the folder that held the zip.
+    writeFileSync(join(input, 'Part-2.zip'), zip([
+      { name: `${P}/새 페이지 8a2b3c4d5e6f40718293a4b5c6d7e8f8.md`, data: '# 새 페이지\n\n![사진](%EC%83%88%20%ED%8E%98%EC%9D%B4%EC%A7%80%208a2b3c4d5e6f40718293a4b5c6d7e8f8/photo.png)\n' },
+      { name: `${P}/새 페이지 8a2b3c4d5e6f40718293a4b5c6d7e8f8/photo.png`, data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2]) },
+      { name: 'inner.zip', data: zip([{ name: `${P}/더 안쪽 8d2b3c4d5e6f40718293a4b5c6d7e8f8.md`, data: '# 더 안쪽\n' }]) }
+    ]));
     const before = tree(input);
-    const mixed = cli('--dry-run', '--unzip-nested');
-    expect(mixed.status).toBe(1);
-    const dry = cli();
-    expect(dry.status).toBe(0);
-    expect(dry.stdout).toContain('풀지 않은 중첩 zip 1');
+    const p = plan(input, { exclude: [OTHER] });
+    expect(p.temp && existsSync(p.temp)).toBe(true);
+    expect(p.zips).toEqual([]);
+    expect(p.docs.filter((d) => d.parent?.title === 'Private & Shared').map((d) => d.title).sort()).toEqual(['가짜 홈', '더 안쪽', '새 페이지']);
+    const me = await owner();
+    await run(p, me.token);
+    const docs = await documentsOf(me.id);
+    expect(docs.find((d) => d.title === '새 페이지')!.body).toMatch(/!\[사진\]\(\/files\/[0-9a-f-]{36}\)/);
+    p.cleanup();
+    expect(existsSync(p.temp!)).toBe(false);
     expect(tree(input)).toEqual(before);
-    const unzip = cli('--unzip-nested');
-    expect(unzip.status).toBe(0);
-    expect(unzip.stdout).toContain('문서 쓰기 없음');
-    expect(unzip.stdout).not.toContain('쓰기 없이 끝났습니다');
-    expect(existsSync(join(input, 'Part-3', 'Part-3', '셋째 9b2b3c4d5e6f40718293a4b5c6d7e8f9.md'))).toBe(true);
   });
 
-  it('leaves zips under excluded pages alone and never prints their names or ids', () => {
-    const excludedZip = join(input, P, `남의 공유 페이지 ${OTHER}`, `첨부 ${OTHER}.zip`);
-    writeFileSync(excludedZip, zip([{ name: '비밀.md', data: '# 비밀\n' }]));
-    writeFileSync(join(input, `Part-4 ${HOME}.zip`), zip([{ name: 'p4/넷째 9c2b3c4d5e6f40718293a4b5c6d7e8f9.md', data: '# 넷째\n' }]));
-    for (const args of [['--root-allowlist', join(work, 'allow.txt')], ['--exclude', OTHER]]) {
-      writeFileSync(join(work, 'allow.txt'), `${HOME}\n`);
-      const before = tree(join(input, P, `남의 공유 페이지 ${OTHER}`));
-      const result = spawnSync(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'scripts/import-notion.ts', input, '--unzip-nested', ...args], { encoding: 'utf8' });
-      expect(result.status).toBe(0);
-      expect(tree(join(input, P, `남의 공유 페이지 ${OTHER}`))).toEqual(before);
-      expect(result.stdout + result.stderr).not.toMatch(new RegExp(`남의|비밀|[0-9a-f]{32}`));
+  it('never opens or names a zip under an excluded page', () => {
+    writeFileSync(join(input, P, `남의 공유 페이지 ${OTHER}`, `첨부 ${OTHER}.zip`), zip([{ name: 'evil/../../x.md', data: '# 비밀\n' }]));
+    for (const filters of [{ exclude: [OTHER] }, { allowlist: [HOME] }]) {
+      const p = plan(input, filters);
+      expect(p.temp).toBeUndefined();
+      expect(p.zips).toEqual([]);
+      expect(report(p)).not.toMatch(new RegExp(`남의|비밀|${OTHER}|[0-9a-f]{32}`));
     }
-    expect(existsSync(excludedZip.slice(0, -4))).toBe(false);
-    expect(existsSync(join(input, `Part-4 ${HOME}`, 'p4'))).toBe(true);
+    // Not excluded: now it is opened, refused as unsafe, and named only with a masked id.
+    const p = plan(input);
+    expect(p.zips).toEqual([expect.objectContaining({ where: expect.stringMatching(/^Private & Shared\/남의 공유 페이지 7a2b…\/첨부 7a2b….zip$/), reason: '폴더 밖을 가리키는 항목이 있어 풀지 않음' })]);
+    p.cleanup();
   });
 
   it.each([
     ['a path leaving the folder', [{ name: 'ok.md', data: 'x' }, { name: 'a/../../escape.md', data: 'x' }], '폴더 밖'],
     ['an absolute path', [{ name: '/tmp/escape.md', data: 'x' }], '폴더 밖'],
     ['a symlink', [{ name: 'link', symlink: '/etc' }, { name: 'link/hosts', data: 'x' }], 'symlink']
-  ])('refuses a zip with %s and writes nothing', (_, entries, message) => {
+  ])('lists a zip with %s, blocks --apply, and writes nothing', async (_, entries, message) => {
     writeFileSync(join(input, 'Evil.zip'), zip(entries));
     const before = tree(work);
-    expect(() => unzipNested(input, {}, () => {})).toThrow(message);
+    const p = plan(input, { exclude: [OTHER] });
+    expect(p.zips).toEqual([expect.objectContaining({ where: 'Evil.zip', reason: expect.stringContaining(message) })]);
+    expect(report(p)).toContain('풀지 못한 중첩 zip 1 (--apply 불가)');
+    await expect(run(p, 'unused')).rejects.toThrow('안전하게 풀 수 없는 중첩 zip');
+    p.cleanup();
     expect(tree(work)).toEqual(before);
     expect(existsSync(join(work, 'escape.md'))).toBe(false);
+  });
+
+  it('leaves the export and the temp area as they were in every CLI mode', () => {
+    writeFileSync(join(input, 'Part-3.zip'), zip([{ name: `${P}/셋째 9b2b3c4d5e6f40718293a4b5c6d7e8f9.md`, data: '# 셋째\n' }]));
+    const before = tree(input); const tempsBefore = temps();
+    const dry = cli('--exclude', OTHER);
+    expect(dry.status).toBe(0);
+    expect(dry.stdout).toContain('만들 문서: 11');
+    expect(dry.stdout).not.toMatch(/[0-9a-f]{32}/);
+    expect(cli('--dry-run', '--exclude', OTHER).status).toBe(0);
+    expect(cli('--apply', '--exclude', OTHER).status).toBe(1); // no URL/token: stops after planning
+    expect(cli('--unzip-nested').status).toBe(1);
+    expect(tree(input)).toEqual(before);
+    expect(temps()).toEqual(tempsBefore);
   });
 });
 
@@ -350,7 +364,7 @@ function tree(dir: string): string[] {
 }
 
 /** A stored (uncompressed) zip, so the tests can build hostile archives without extra tools. */
-function zip(entries: { name: string; data?: string; symlink?: string }[]): Buffer {
+function zip(entries: { name: string; data?: string | Buffer; symlink?: string }[]): Buffer {
   const locals: Buffer[] = []; const centrals: Buffer[] = []; let offset = 0;
   const date = ((2024 - 1980) << 9) | (1 << 5) | 1;
   for (const entry of entries) {
