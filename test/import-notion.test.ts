@@ -262,6 +262,18 @@ describe('YG-115 Notion import: apply', () => {
     expect(docs).toHaveLength(11);
   });
 
+  it('refuses a mapping folder inside the export, also through a symlinked path', async () => {
+    const me = await owner();
+    const p = plan(input, { exclude: [OTHER] });
+    symlinkSync(input, join(work, 'alias'));
+    const before = tree(input);
+    for (const stateDir of [join(input, 'state'), join(work, 'alias', 'new', 'state')]) {
+      await expect(apply(p, { baseUrl: 'http://localhost', token: me.token, stateDir, fetch: viaApp })).rejects.toThrow('입력 폴더 밖');
+    }
+    expect(tree(input)).toEqual(before);
+    expect(await documentsOf(me.id)).toEqual([]);
+  });
+
   it('refuses a mapping made for another target and never echoes the token in errors', async () => {
     const me = await owner();
     const p = plan(input, { exclude: [OTHER] });
@@ -323,12 +335,33 @@ describe('YG-115 Notion import: nested zips', () => {
     p.cleanup();
   });
 
+  it('judges a split export by the final tree: an excluded page whose .md sits in a part zip keeps its folder zips shut', () => {
+    // The excluded page's .md moves into a part zip; its attachment folder is already on disk with a zip inside.
+    const md = join(input, P, `남의 공유 페이지 ${OTHER}.md`);
+    const part = zip([{ name: `${P}/남의 공유 페이지 ${OTHER}.md`, data: readFileSync(md) }]);
+    rmSync(md);
+    writeFileSync(join(input, 'Part-1.zip'), part);
+    writeFileSync(join(input, P, `남의 공유 페이지 ${OTHER}`, 'att.zip'), zip([{ name: '비밀.md', data: '# 비밀\n' }]));
+    writeFileSync(join(input, P, `남의 공유 페이지 ${OTHER}`, 'broken.zip'), 'not a zip');
+    for (const filters of [{ allowlist: [HOME] }, { exclude: [OTHER] }, { exclude: ['남의 공유 페이지'] }]) {
+      const p = plan(input, filters);
+      // Part-1 is opened, but the excluded page inside it is never written out; the folder's own zips stay shut.
+      expect(readdirSync(p.temp!, { recursive: true })).toHaveLength(1);
+      expect(p.zips).toEqual([]);
+      expect(p.docs.some((d) => d.title === '남의 공유 페이지' || d.title === '비밀')).toBe(false);
+      expect(report(p)).not.toMatch(new RegExp(`남의|비밀|att\\.zip|broken|${OTHER}|[0-9a-f]{32}`));
+      p.cleanup();
+    }
+  });
+
   it.each([
     ['a path leaving the folder', [{ name: 'ok.md', data: 'x' }, { name: 'a/../../escape.md', data: 'x' }], '폴더 밖'],
     ['an absolute path', [{ name: '/tmp/escape.md', data: 'x' }], '폴더 밖'],
-    ['a symlink', [{ name: 'link', symlink: '/etc' }, { name: 'link/hosts', data: 'x' }], 'symlink']
+    ['a symlink', [{ name: 'link', symlink: '/etc' }, { name: 'link/hosts', data: 'x' }], 'symlink'],
+    ['garbage bytes', Buffer.from('not a zip at all'), 'zip 형식이 아님'],
+    ['a damaged entry', (() => { const bytes = zip([{ name: 'a.md', data: '# a\n' }]); bytes[30 + 4] ^= 0xff; return bytes; })(), 'CRC']
   ])('lists a zip with %s, blocks --apply, and writes nothing', async (_, entries, message) => {
-    writeFileSync(join(input, 'Evil.zip'), zip(entries));
+    writeFileSync(join(input, 'Evil.zip'), Buffer.isBuffer(entries) ? entries : zip(entries));
     const before = tree(work);
     const p = plan(input, { exclude: [OTHER] });
     expect(p.zips).toEqual([expect.objectContaining({ where: 'Evil.zip', reason: expect.stringContaining(message) })]);
