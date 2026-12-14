@@ -418,3 +418,21 @@ it('keeps the open row in a filtered table while a panel edit takes it out of th
   expect(within(screen.getByRole('toolbar', { name: '보기 설정' })).getByRole('button', { name: /^필터/ }).textContent).toBe('필터1');
   expect(fetcher.mock.calls.filter(([path, init]) => path === `/api/databases/${database}` && init?.method === 'PATCH')).toEqual([]); // opening rows never touches the view
 });
+
+it('applies a title filter to the title edited in the panel: the row stays while open and leaves when it closes', async () => {
+  vi.stubGlobal('fetch', server({ withTable: true, view: { ...emptyView(), filters: [{ property: 'title', operator: 'is', value: 'Same' }] } }));
+  history.replaceState(null, '', `#document-${host}`);
+  render(<DocumentsWorkspace token="" />);
+  const table = await tableOf();
+  const rowIds = () => [...document.querySelectorAll('table[data-database] tbody tr[data-row-id]')].map((tr) => tr.getAttribute('data-row-id'));
+  await waitFor(() => expect(rowIds()).toEqual([rowA, rowB]));
+  fireEvent.click((await table.findAllByLabelText('Same 열기'))[0]!);
+  await waitFor(() => expect(rowTitle().value).toBe('Same'));
+  fireEvent.change(rowTitle(), { target: { value: 'drawer-outside' } });
+  await within(drawer()).findByText('저장됨');
+  expect(rowIds()).toEqual([rowA, rowB]);
+  expect(document.querySelector(`tr[data-row-id="${rowA}"]`)!.hasAttribute('data-outside-view')).toBe(true);
+  fireEvent.click(within(drawer()).getByLabelText('행 문서 닫기'));
+  await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
+  await waitFor(() => expect(rowIds()).toEqual([rowB]));
+});

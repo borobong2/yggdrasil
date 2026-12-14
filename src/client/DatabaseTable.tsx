@@ -84,7 +84,8 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
     void saveView(databaseId, cleanView(next, db!.properties), owner).then((saved) => { if (!saved) setError('보기 설정을 저장하지 못했습니다.'); });
   }
   const keep = new Set([...touched.current, ...unsavedCells(databaseId).map((cell) => cell.rowId), ...(openRowId ? [openRowId] : []), ...(editing ? [editing.row] : [])]);
-  const groups = applyView(shown.rows, db.properties, view, keep);
+  // Filter and sort on the title the user sees: the page's documents state (drawer edits) wins over the table's copy.
+  const groups = applyView(shown.rows.map((row) => titles?.[row.id] === undefined ? row : { ...row, title: titles[row.id]! }), db.properties, view, keep);
   const outside = (row: DatabaseRow) => !view.filters.every((filter) => matchesFilter(row, filter));
   const columns = db.properties.filter((p) => !view.hidden.includes(p.id));
   const span = columns.length + (owner ? 3 : 1);
@@ -93,6 +94,7 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
     const value = next.trim();
     if (!owner || !value || value === title(row)) return;
     if (!onEditTitle) return save(row.id, 'title', value);
+    touched.current.add(row.id);
     patchRow(row.id, (current) => ({ ...current, title: value }));
     onEditTitle(row.id, value); // the page's save queue owns retries
   }

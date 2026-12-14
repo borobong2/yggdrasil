@@ -464,3 +464,25 @@ it('sends view changes one at a time, the latest last', async () => {
   await waitFor(() => expect(viewWrites(writes).map((v) => v.groupBy)).toEqual(['p-ok', 'p-status']));
   expect(db.view.groupBy).toBe('p-status');
 });
+
+it('keeps a row whose title edit (through the page save queue) takes it out of a title filter, and filters on the page title', async () => {
+  const { db } = server();
+  db.rows[1]!.title = '다른 행';
+  db.view = { ...emptyView(), filters: [{ property: 'title', operator: 'is', value: '같은 제목' }], sorts: [{ property: 'title', direction: 'asc' }] };
+  const onEditTitle = vi.fn();
+  const view = render(<DatabaseTable databaseId={dbId} headers={headers} onOpenRow={vi.fn()} onEditTitle={onEditTitle} />);
+  await screen.findByRole('table', { name: '작업' });
+  expect(shownRows(view.container)).toEqual([rowA]);
+  fireEvent.click(screen.getByRole('button', { name: '같은 제목' }));
+  const input = screen.getByRole('textbox', { name: '제목' });
+  fireEvent.change(input, { target: { value: 'changed-outside' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  expect(onEditTitle).toHaveBeenCalledWith(rowA, 'changed-outside');
+  expect(shownRows(view.container)).toEqual([rowA]);
+  expect(view.container.querySelector(`tr[data-row-id="${rowA}"]`)!.hasAttribute('data-outside-view')).toBe(true);
+  view.unmount();
+  // A title changed elsewhere (the row panel) arrives through `titles`: the filter and sort use it.
+  const page = render(<DatabaseTable databaseId={dbId} headers={headers} titles={{ [rowA]: 'zz', [rowB]: '같은 제목' }} />);
+  await screen.findByRole('table', { name: '작업' });
+  expect(shownRows(page.container)).toEqual([rowB]);
+});
