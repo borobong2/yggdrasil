@@ -177,9 +177,10 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
     if (ruled >= 0) return { why: '제외 규칙', unit: parts.slice(0, ruled + 1).join('/') };
     const top = folders.findIndex((f) => f.id);
     if (!allowed) return null;
-    // A page with no id anywhere on its path is an id-less top-level page (or under one): never on an allowlist.
-    // Only pages: an id-less zip or file (a split export's Part-1.zip) is judged by what it holds or who links to it.
-    if (top < 0) return /\.(md|csv)$/i.test(leaf) ? { why: 'allowlist 밖', unit: parts.join('/') } : null;
+    // Nothing with no id anywhere on its path is under an allowlisted page: an id-less top-level page, what lies under
+    // it, or a loose file. Only a zip at the very top (a split export's Part-1.zip) is opened, to judge each entry.
+    // An id-less folder itself (a wrapper such as "Private & Shared/") is not judged: what it holds is.
+    if (top < 0) return !leaf || !parts.length && /\.zip$/i.test(leaf) ? null : { why: 'allowlist 밖', unit: /\.(md|csv)$/i.test(leaf) ? parts.join('/') : rel };
     return !allowed.has(folders[top]!.id!) ? { why: 'allowlist 밖', unit: parts.slice(0, top + 1).join('/') } : null;
   };
   const titleIssues: Issue[] = [];

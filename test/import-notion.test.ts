@@ -424,15 +424,17 @@ describe('YG-115 Notion import: nested zips', () => {
     expect(shapes[1]).toEqual(shapes[0]);
   });
 
-  it('never opens an id-less top-level page outside the allowlist inside a zip, and masks paths in CLI errors', () => {
+  it('never extracts an id-less top-level page, its files or its zips outside the allowlist, and masks paths in CLI errors', () => {
     const packed = join(work, 'packed'); mkdirSync(packed);
     writeFileSync(join(packed, 'Part-1.zip'), zip([
       { name: `${P}/가짜 홈 ${HOME}.md`, data: '# 가짜 홈\n' },
-      { name: `${P}/unlisted.md`, data: '# UNLISTED-MARK\n' }
+      { name: `${P}/unlisted.md`, data: '# UNLISTED-MARK\n' },
+      { name: `${P}/unlisted/hidden.pdf`, data: '%PDF-1.4 HIDDEN-MARK' },
+      { name: `${P}/unlisted/inner.zip`, data: zip([{ name: 'note.md', data: '# NOTE\n' }]) }
     ]));
     const p = plan(packed, { allowlist: [HOME] });
     // Not extracted: never written to the temp dir, so never read.
-    expect(readdirSync(p.temp!, { recursive: true, encoding: 'utf8' }).some((f) => f.includes('unlisted'))).toBe(false);
+    expect(readdirSync(p.temp!, { recursive: true, encoding: 'utf8' }).filter((f) => /unlisted|hidden|inner|note/.test(f))).toEqual([]);
     expect(p.excluded).toEqual({ 'allowlist 밖': 1 });
     expect(report(p)).not.toMatch(/unlisted|UNLISTED/);
     p.cleanup();
