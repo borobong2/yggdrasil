@@ -9,16 +9,16 @@ type Props = {
   auth: Parameters<typeof loadDatabase>[1];
   /** Without it the values are read only (public links). */
   onChange?: (propertyId: string, value: PropertyValue | null) => void;
-  /** The row left the table (deleted there); the panel should close. */
-  onGone?: () => void;
+  /** After every read: whether the row is still live in its table (false = deleted there, true again once restored). */
+  onPresence?: (live: boolean) => void;
 };
 
 /** A row's properties, read from its database; unsaved edits (from here or its table) show on top, as in the table. */
-export function RowProperties({ databaseId, rowId, auth, onChange, onGone }: Props) {
+export function RowProperties({ databaseId, rowId, auth, onChange, onPresence }: Props) {
   const [database, setDatabase] = useState<Database | null>(null);
   const [, redraw] = useReducer((n: number) => n + 1, 0);
-  const latest = useRef({ auth, onGone });
-  latest.current = { auth, onGone };
+  const latest = useRef({ auth, onPresence });
+  latest.current = { auth, onPresence };
 
   useEffect(() => {
     let live = true;
@@ -28,7 +28,7 @@ export function RowProperties({ databaseId, rowId, auth, onChange, onGone }: Pro
       const next = await loadDatabase(databaseId, latest.current.auth).catch(() => null);
       if (!live || mine !== seq || !next) return;
       setDatabase(next);
-      if (!next.rows.some((row) => row.id === rowId)) latest.current.onGone?.();
+      latest.current.onPresence?.(next.rows.some((row) => row.id === rowId));
     };
     void read();
     const stopData = onDatabaseChanged(databaseId, () => void read());

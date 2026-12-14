@@ -60,7 +60,9 @@ export function DocumentsWorkspace({ token }: Props) {
   const saving = useRef<Promise<boolean> | null>(null);
   // The open row's property edits go through the database store shared with its table; leaving waits for them.
   const valuesOf = useRef<{ databaseId: string; rowId: string } | null>(null);
-  const goneRow = useRef<string | null>(null); // deleted in its table: its unsaved values can no longer be saved
+  // The open row as its table last read it: deleted there, its failed values cannot save and must not keep the panel
+  // open (they stay in the store, shown again if it is restored). Any other failure keeps the panel open.
+  const goneRow = useRef<string | null>(null);
   const timer = useRef<number | undefined>(undefined);
   const titleInput = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLElement>(null);
@@ -191,6 +193,7 @@ export function DocumentsWorkspace({ token }: Props) {
   async function open(id: string | null, row: string | null = null) {
     commitDraft();
     if (!await flush()) return;
+    goneRow.current = null; // a newly shown row is guarded until its table says otherwise
     setSelectedId(id); setRowId(id ? row : null); setStatus('idle');
     if (!row) setFull(false);
     history.replaceState(null, '', hashFor(id, row));
@@ -446,9 +449,10 @@ export function DocumentsWorkspace({ token }: Props) {
       database={rowDatabases} onClose={() => void closeRow()} onToggleFull={() => setFull(!full)}
       properties={openRowDoc?.databaseId && <RowProperties key={openRowDoc.id} databaseId={openRowDoc.databaseId} rowId={openRowDoc.id} auth={{ headers }}
         onChange={(propertyId, value) => editValue(openRowDoc.databaseId!, openRowDoc.id, propertyId, value)}
-        onGone={() => {
+        onPresence={(live) => {
+          if (live) { if (goneRow.current === openRowDoc.id) goneRow.current = null; return; }
           goneRow.current = openRowDoc.id;
-          if (unsavedCells(openRowDoc.databaseId!).some((cell) => cell.rowId === openRowDoc.id)) setError('행이 삭제되어 저장하지 못한 속성 값이 있습니다.');
+          if (unsavedCells(openRowDoc.databaseId!).some((cell) => cell.rowId === openRowDoc.id)) setError('행이 삭제되어 저장하지 못한 속성 값이 있습니다. 행을 복구하면 다시 보입니다.');
           void closeRow();
         }} />} />}
   </section>;

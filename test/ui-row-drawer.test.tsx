@@ -281,14 +281,14 @@ it.each([['Back to the page', `#document-${host}`], ['another app tab', '#/board
   await waitFor(() => expect(valuePatches(fetcher)).toEqual([[rowA, { values: { 'p-note': 'Typed, never blurred' } }]]), { timeout: 2000 });
 });
 
-it('closes the panel when its row is deleted while a property save is on the way', async () => {
+it.each([400, 404, 503])('closes the panel when its row is deleted while a property save is on the way (answer %i)', async (status) => {
   let release!: () => void;
   let gone = false;
   let held: Promise<void> | undefined = new Promise<void>((resolve) => { release = resolve; });
   const base = server({ withTable: true, gone: () => gone, holdValues: () => { const wait = held; held = undefined; return wait; } });
   const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
     const response = await base(path, init);
-    return gone && init?.method === 'PATCH' && path.startsWith('/api/databases/') ? json({ error: 'Archived row' }, 400) : response;
+    return gone && init?.method === 'PATCH' && path.startsWith('/api/databases/') ? json({ error: 'Not found' }, status) : response;
   });
   vi.stubGlobal('fetch', fetcher);
   history.replaceState(null, '', `#document-${host}/row-${rowA}`);
@@ -301,6 +301,10 @@ it('closes the panel when its row is deleted while a property save is on the way
   await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
   expect(location.hash).toBe(`#document-${host}`);
   expect(screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('행이 삭제되어 저장하지 못한 속성 값이 있습니다.'))).toBe(true);
+  gone = false; // restoring the row brings the unsaved value back, ready to retry
+  act(() => notifyDatabaseChanged(database));
+  fireEvent.click((await (await tableOf()).findAllByLabelText('Same 열기'))[0]!);
+  await waitFor(() => expect((within(screen.getByLabelText('속성')).getByLabelText('확인') as HTMLInputElement).checked).toBe(true));
 });
 
 it('returns focus to the open row, not a refused target, and puts the URL back when Back cannot save', async () => {
@@ -345,4 +349,46 @@ it('keeps the panel\'s later edit when an older table save of the same cell answ
   await waitFor(() => { expect(panelBox().checked).toBe(false); expect(tableBox().checked).toBe(false); });
   const saved = await (await fetcher(`/api/databases/${database}`)).json() as Database;
   expect(saved.rows.find((row) => row.id === rowA)!.values['p-ok']).toBe(false);
+});
+
+it('guards a deleted row again once it is restored: a 503 keeps the panel and the draft until a retry saves', async () => {
+  let gone = false;
+  let fail = false;
+  const base = server({ withTable: true, gone: () => gone });
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
+    if (init?.method === 'PATCH' && path.startsWith('/api/databases/') && (fail || gone)) return json({}, fail ? 503 : 404);
+    return base(path, init);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  history.replaceState(null, '', `#document-${host}/row-${rowA}`);
+  render(<DocumentsWorkspace token="" />);
+  await screen.findByLabelText('속성');
+  gone = true;
+  fireEvent.click((await (await tableOf()).findAllByLabelText('Same 행 삭제'))[0]!);
+  await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
+
+  gone = false; // restored, then reopened in the same workspace
+  act(() => notifyDatabaseChanged(database));
+  fireEvent.click((await (await tableOf()).findAllByLabelText('Same 열기'))[0]!);
+  await waitFor(() => expect(location.hash).toBe(`#document-${host}/row-${rowA}`));
+  fail = true;
+  const note = () => within(screen.getByLabelText('속성')).getByLabelText('메모') as HTMLInputElement;
+  await screen.findByLabelText('속성');
+  fireEvent.change(note(), { target: { value: 'After restore' } }); fireEvent.blur(note());
+  await within(drawer()).findByText('저장 실패 · 다시 시도');
+  fireEvent.click(within(drawer()).getByLabelText('행 문서 닫기'));
+  go(`#document-${host}`); // and Back
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  expect(drawer()).toBeTruthy();
+  expect(location.hash).toBe(`#document-${host}/row-${rowA}`);
+  act(() => notifyDatabaseChanged(database)); // the table reloads: the draft stays on top of the server value
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(note().value).toBe('After restore');
+
+  fail = false;
+  fireEvent.click(within(drawer()).getByText('저장 실패 · 다시 시도'));
+  await within(drawer()).findByText('저장됨');
+  expect(valuePatches(fetcher).at(-1)).toEqual([rowA, { values: { 'p-note': 'After restore' } }]);
+  fireEvent.click(within(drawer()).getByLabelText('행 문서 닫기'));
+  await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
 });
