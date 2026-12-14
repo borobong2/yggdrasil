@@ -6,7 +6,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createApp } from '../src/server/app.js';
 import { installTestOwner } from '../src/server/auth.js';
-import { findKeys } from '../src/server/github.js';
+import { findKeys, ticketLines } from '../src/server/github.js';
 import { issuePat } from '../src/server/pats.js';
 import { createTodo, updateTodo } from '../src/server/todos.js';
 import { getDb } from '../src/server/db.js';
@@ -106,6 +106,43 @@ it('create_todo over MCP accepts a prefix and resources show the key', async () 
 
 it('matches keys case-insensitively on word boundaries', () => {
   expect(findKeys('YG', ['feat/yg-24-github', 'YG-24: x', 'see Yg-7 and YG-240', 'xyg-5', 'YG-0', 'YG-024'])).toEqual(['YG-24', 'YG-7', 'YG-240']);
+});
+
+it('reads only explicit Ticket lines from PR bodies', () => {
+  const body = 'Ticket: YG-24\n- tickets: yg-30, YG-31\nRelated to YG-12, see YG-13\nNot a Ticket: line? no — Ticket: is only read at line start';
+  expect(findKeys('YG', [ticketLines(body)])).toEqual(['YG-24', 'YG-30', 'YG-31']);
+  expect(ticketLines(undefined)).toBe('');
+});
+
+it('a merged PR completes only keyed issues, not issues mentioned in its body prose', async () => {
+  const { me, repo, todo } = await setup();
+  const other = await createTodo(me.id, { area: '개발', title: 'mentioned only', prefix: 'YG' });
+  expect(other.key).toBe('YG-25');
+  const delivery = crypto.randomUUID();
+  const merged = { action: 'closed', pull_request: pr(repo, { body: 'Follow-up of YG-25 (see also yg-25).', state: 'closed', merged: true, merge_commit_sha: 'e'.repeat(40) }), repository: { full_name: repo } };
+  await hook('pull_request', merged, delivery);
+  expect(await (await hook('pull_request', merged, delivery)).json()).toEqual({ result: 'duplicate', repos: 0 });
+  expect((await issueRow(todo.id)).status).toBe('done');
+  expect((await issueRow(other.id)).status).toBe('todo');
+  expect(await evidence(other.id)).toEqual([]);
+  expect((await pool.query("SELECT count(*)::int AS n FROM activities WHERE subject_id = $1 AND kind = 'issue.completed'", [other.id])).rows[0].n).toBe(0);
+});
+
+it('a develop → main release PR links its Ticket lines to the deployment of the merge commit', async () => {
+  const { me, repo, todo } = await setup();
+  const mentioned = await createTodo(me.id, { area: '개발', title: 'mentioned in release notes', prefix: 'YG' });
+  const release = pr(repo, { number: 9, html_url: `https://github.com/${repo}/pull/9`, title: 'Release 2026-12-14', body: `Ticket: ${todo.key}\n\nNotes: ${mentioned.key} follows later.`, head: { ref: 'develop', sha: 'f'.repeat(40) } });
+  await hook('pull_request', { action: 'opened', pull_request: release, repository: { full_name: repo } });
+  await hook('pull_request', { action: 'closed', pull_request: { ...release, state: 'closed', merged: true, merge_commit_sha: 'd'.repeat(40) }, repository: { full_name: repo } });
+  for (const state of ['in_progress', 'failure']) {
+    await hook('deployment_status', { action: 'created', deployment: { sha: 'd'.repeat(40), ref: 'main', environment: 'production' }, deployment_status: { state, target_url: `https://github.com/${repo}/actions/runs/1` }, repository: { full_name: repo } });
+  }
+  expect(await evidence(todo.id)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'github_commit', url: `https://github.com/${repo}/commit/${'d'.repeat(40)}` }),
+    expect.objectContaining({ kind: 'deployment', state: 'failure', url: `https://github.com/${repo}/actions/runs/1`, metadata: expect.objectContaining({ head_sha: 'd'.repeat(40), environment: 'production' }) })
+  ]));
+  expect((await issueRow(mentioned.id)).status).toBe('todo');
+  expect(await evidence(mentioned.id)).toEqual([]);
 });
 
 it('verifies the webhook signature and returns 503 without a secret', async () => {

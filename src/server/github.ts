@@ -62,6 +62,14 @@ export function findKeys(prefix: string, texts: unknown[]): string[] {
   return [...keys];
 }
 
+/**
+ * PR bodies only count explicit ticket lines (`Ticket: YG-24`, `Tickets: YG-1, YG-2`), so an issue merely
+ * mentioned in prose ("related to YG-12") is not moved or completed when the PR merges.
+ */
+export function ticketLines(body: unknown): string {
+  return typeof body === 'string' ? [...body.matchAll(/^[ \t]*(?:[-*][ \t]*)?tickets?[ \t]*:(.*)$/gim)].map((match) => match[1]).join('\n') : '';
+}
+
 type Payload = Record<string, any>;
 export type WebhookResult = { result: 'duplicate' | 'ignored' | 'processed'; repos: number };
 
@@ -159,7 +167,7 @@ async function applyEvent(ctx: Context, payload: Payload): Promise<string> {
   if (ctx.event === 'pull_request') {
     const pr = payload.pull_request ?? {};
     if (!Number.isInteger(pr.number) || typeof pr.html_url !== 'string' || !pr.html_url.startsWith('https://github.com/')) return `${label}: ignored`;
-    const matched = await ctx.issuesByKey([pr.head?.ref, pr.title, pr.body]);
+    const matched = await ctx.issuesByKey([pr.head?.ref, pr.title, ticketLines(pr.body)]);
     const state = pr.merged ? 'merged' : pr.state === 'closed' ? 'closed' : 'open';
     for (const issue of matched) {
       await ctx.upsertEvidence(issue, { kind: 'github_pr', url: pr.html_url, state, prNumber: pr.number, metadata: { branch: pr.head?.ref, head_sha: pr.head?.sha, merge_sha: pr.merge_commit_sha ?? undefined, title: pr.title } });
