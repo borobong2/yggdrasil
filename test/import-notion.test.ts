@@ -447,6 +447,27 @@ describe('YG-115 Notion import: nested zips', () => {
     expect(bad.stderr).not.toMatch(/[0-9a-f]{32}/);
   });
 
+  it('opens only split-export parts at the top, and nothing under an id-less page, under an allowlist', () => {
+    const CHILD = 'c4a2b3c4d5e6f40718293a4b5c6d7e8f';
+    const packed = join(work, 'packed'); mkdirSync(packed);
+    writeFileSync(join(packed, 'Part-1.zip'), zip([
+      { name: `${P}/가짜 홈 ${HOME}.md`, data: '# 가짜 홈\n' },
+      // An allowlisted id below an id-less page is still outside the allowlist.
+      { name: `${P}/Unlisted.md`, data: '# Unlisted\n' },
+      { name: `${P}/Unlisted/Child ${CHILD}.md`, data: '# CHILD-MARK\n' },
+      { name: `${P}/Unlisted/Child ${CHILD}/doc.pdf`, data: '%PDF-1.4 CHILD-PDF' }
+    ]));
+    // Not a split-export part: neither a good zip nor a broken one is opened.
+    writeFileSync(join(packed, 'Private notes.zip'), zip([{ name: `노트 ${CHILD}.md`, data: '# NOTES-MARK\n' }]));
+    writeFileSync(join(packed, 'broken.zip'), 'not a zip');
+    const p = plan(packed, { allowlist: [HOME, CHILD] });
+    expect(readdirSync(p.temp!, { recursive: true, encoding: 'utf8' }).filter((f) => /Unlisted|Child|doc|노트/.test(f))).toEqual([]);
+    expect(p.zips).toEqual([]);
+    expect(p.docs.map((d) => d.title)).toEqual([P, '가짜 홈']);
+    expect(report(p)).not.toMatch(/Unlisted|Child|CHILD|notes|broken|노트/);
+    p.cleanup();
+  });
+
   it('counts a database inside another database\'s row as one more database', () => {
     const row = join(input, SUB_DIR, `회의록 DB 2a2b3c4d5e6f40718293a4b5c6d7e8f2`, `첫 회의 3a2b3c4d5e6f40718293a4b5c6d7e8f3`);
     writeFileSync(join(row, `할 일 db2b3c4d5e6f40718293a4b5c6d7e8f9.csv`), '이름\n하나\n둘\n');

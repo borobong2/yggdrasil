@@ -138,9 +138,9 @@ export function plan(input: string, options: Filters = {}) {
         tried.add(z.abs);
         const at = posix.dirname(z.rel) === '.' ? '' : posix.dirname(z.rel);
         // Only entries outside excluded pages are written; the rest are read from the zip's index and skipped.
-        const keep = (name: string) => {
+        const keep = (name: string, names: Set<string>) => {
           const rel = posix.join(at, name);
-          if (!p.isRuledOut(rel)) return true;
+          if (!p.isRuledOut(rel, (path) => p.has(path) || names.has(at ? posix.relative(at, path) : path))) return true;
           if (/\.(md|csv)$/i.test(name)) skipped.add(rel);
           return false;
         };
@@ -169,7 +169,8 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   // part zip: a folder whose id or title is excluded, or, with an allowlist, whose first id is not allowlisted.
   const allowed = options.allowlist && new Set(options.allowlist);
   // Returns the excluded page's own path (its key) and why, for a path inside it.
-  const nameRule = (rel: string): { why: string; unit: string } | null => {
+  // `has` says whether a path exists: on disk so far, or (while a zip is judged) in that zip's index too.
+  const nameRule = (rel: string, has = (path: string) => files.has(path)): { why: string; unit: string } | null => {
     const parts = rel.split('/'); const leaf = parts.pop()!;
     if (/\.(md|csv)$/i.test(leaf)) parts.push(leaf.replace(/(_all)?\.(md|csv)$/i, ''));
     const folders = parts.map((name) => ({ id: name.match(HASH)?.[1]?.toLowerCase(), title: name.replace(HASH, '').normalize('NFC').trim() }));
@@ -177,10 +178,15 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
     if (ruled >= 0) return { why: '제외 규칙', unit: parts.slice(0, ruled + 1).join('/') };
     const top = folders.findIndex((f) => f.id);
     if (!allowed) return null;
+    // An id-less folder before the first id is a page when a page of that name sits beside it: everything under an
+    // id-less page is outside the allowlist, whatever ids lie deeper.
+    const pageLike = (path: string) => has(`${path}.md`) || has(`${path}.csv`) || has(`${path}_all.csv`);
+    const before = top < 0 ? (/\.(md|csv)$/i.test(leaf) ? parts.length - 1 : parts.length) : top;
+    for (let i = 0; i < before; i++) if (pageLike(parts.slice(0, i + 1).join('/'))) return { why: 'allowlist 밖', unit: parts.slice(0, i + 1).join('/') };
     // Nothing with no id anywhere on its path is under an allowlisted page: an id-less top-level page, what lies under
-    // it, or a loose file. Only a zip at the very top (a split export's Part-1.zip) is opened, to judge each entry.
+    // it, or a loose file. Only a split export's part at the very top ("…Part-1.zip") is opened, to judge each entry.
     // An id-less folder itself (a wrapper such as "Private & Shared/") is not judged: what it holds is.
-    if (top < 0) return !leaf || !parts.length && /\.zip$/i.test(leaf) ? null : { why: 'allowlist 밖', unit: /\.(md|csv)$/i.test(leaf) ? parts.join('/') : rel };
+    if (top < 0) return !leaf || !parts.length && /(^|[-_ ])Part-\d+\.zip$/i.test(leaf) ? null : { why: 'allowlist 밖', unit: /\.(md|csv)$/i.test(leaf) ? parts.join('/') : rel };
     return !allowed.has(folders[top]!.id!) ? { why: 'allowlist 밖', unit: parts.slice(0, top + 1).join('/') } : null;
   };
   const titleIssues: Issue[] = [];
@@ -260,7 +266,7 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   const isExcluded = (rel: string) => excludedEntries.has(rel) || excludedDirs.some((dir) => rel.startsWith(dir)) || !!nameRule(rel);
   // Excluded by a rule, not merely an empty folder (which a later zip may fill): decides what stays inside a zip.
   const ruledOut = [...excluded].filter(([, why]) => why !== '빈 폴더').map(([n]) => n.key);
-  const isRuledOut = (rel: string) => !!nameRule(rel) || ruledOut.some((key) => rel === key || rel.startsWith(key + '/') || rel === `${key}.md` || rel === `${key}.csv` || rel === `${key}_all.csv`);
+  const isRuledOut = (rel: string, has?: (path: string) => boolean) => !!nameRule(rel, has) || ruledOut.some((key) => rel === key || rel.startsWith(key + '/') || rel === `${key}.md` || rel === `${key}.csv` || rel === `${key}_all.csv`);
 
   const nodeByRel = new Map<string, Node>(); const byHash = new Map<string, Node | null>();
   for (const n of all) {
@@ -338,7 +344,7 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   }
   const referenced = new Set([...fileRefs.values()].map((f) => f.rel));
   return {
-    root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist, clashes, isExcluded, isRuledOut,
+    root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist, clashes, isExcluded, isRuledOut, has: (path: string) => files.has(path),
     rejected: rejected.filter((r) => !isExcluded(r.where)),
     titleIssues: titleIssues.filter((t) => !excluded.has(t.node!)),
     zips: zips.filter((z) => !isExcluded(z.rel)),
@@ -507,7 +513,7 @@ const MAX_INNER_ZIP_BYTES = 1024 * 1024 * 1024;
 
 /** A small zip reader (stored and deflate, zip64): reads the index, refuses the whole zip on an entry that would land
  *  outside it, a symlink or encryption, then writes only the entries `keep` accepts into a new dir under `base`. */
-function extractZip(zip: string, base: string, keep: (name: string) => boolean, oversized: (name: string, size: number) => void): string {
+function extractZip(zip: string, base: string, keep: (name: string, names: Set<string>) => boolean, oversized: (name: string, size: number) => void): string {
   const fd = openSync(zip, 'r');
   try {
     const size = fstatSync(fd).size;
@@ -551,12 +557,13 @@ function extractZip(zip: string, base: string, keep: (name: string) => boolean, 
       if ((entry.mode & 0o170000) === 0o120000) throw new Error('symlink 항목이 있어 풀지 않음');
       if (entry.flags & 1) throw new Error('암호화된 항목이 있어 풀지 않음');
     }
+    const names = new Set(entries.map((entry) => posix.normalize(entry.name)));
     const dir = mkdtempSync(join(base, 'z-'));
     try {
       for (const entry of entries) {
         const name = posix.normalize(entry.name);
         const leaf = posix.basename(name);
-        if (entry.name.endsWith('/') || name.split('/').includes('__MACOSX') || leaf.startsWith('._') || leaf === '.DS_Store' || !keep(name)) continue;
+        if (entry.name.endsWith('/') || name.split('/').includes('__MACOSX') || leaf.startsWith('._') || leaf === '.DS_Store' || !keep(name, names)) continue;
         const target = join(dir, ...name.split('/'));
         if (!inside(dir, target)) throw new Error('폴더 밖을 가리키는 항목이 있어 풀지 않음');
         if (existsSync(target)) continue;
