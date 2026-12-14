@@ -73,6 +73,6 @@ function uuid(value: unknown): string | null { return typeof value === 'string' 
 /** undefined when absent, false when present but not a uuid. */
 function optionalId(value: unknown): string | undefined | false { return value === undefined ? undefined : uuid(value) ?? false; }
 /** 'YYYY-MM-DD' or null; undefined when invalid. */
-function day(value: unknown): string | null | undefined { return value === null ? null : typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value)) ? value : undefined; }
+function day(value: unknown): string | null | undefined { return value === null ? null : typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value)) && new Date(`${value}T00:00:00Z`).toISOString().startsWith(value) ? value : undefined; }
 function choice<T extends string>(input: unknown, allowed: T[]): T | null { return typeof input === 'string' && allowed.includes(input as T) ? input as T : null; }
 function date(value: unknown): Date | null | undefined { if (value === undefined || value === null) return value; return typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? new Date(value) : undefined; }

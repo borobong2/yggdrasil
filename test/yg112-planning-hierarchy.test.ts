@@ -117,7 +117,7 @@ it('never links a todo to a same-name epic in another project: ambiguous names n
 
   // Without project the name is ambiguous: refused, nothing written.
   const before = (await pool.query('SELECT count(*)::int AS n FROM issues WHERE owner_id = $1', [me])).rows[0].n;
-  await expect(createTodo(me, { area: '게임 개발', epic: '렌더링', title: 'x' })).rejects.toThrow(/several places.*pass project/);
+  await expect(createTodo(me, { area: '게임 개발', epic: '렌더링', title: 'x' })).rejects.toThrow(/matches 2 epics.*pass project to pick one/);
   expect((await pool.query('SELECT count(*)::int AS n FROM issues WHERE owner_id = $1', [me])).rows[0].n).toBe(before);
 
   const a = await createTodo(me, { area: '게임 개발', project: 'MAYDAY', epic: '렌더링', title: '지형 표시' });
@@ -142,20 +142,23 @@ it('never links a todo to a same-name epic in another project: ambiguous names n
   expect(loose).toMatchObject({ project: null, milestone: null });
 
   // Updates: an ambiguous epic name fails, project picks it, project alone moves to the same-name epic there.
-  await expect(updateTodo(me, loose.id, { epic: '렌더링' })).rejects.toThrow(/several places/);
+  await expect(updateTodo(me, loose.id, { epic: '렌더링' })).rejects.toThrow(/matches 2 epics/);
   expect(await updateTodo(me, loose.id, { epic: '렌더링', project: 'Other' })).toMatchObject({ epicId: inOther.id });
-  expect(await updateTodo(me, loose.id, { project: 'MAYDAY' })).toMatchObject({ epicId: inMayday.id, milestone: '프로토타입' });
+  // project alone never re-resolves to another epic: no-op when already there, else an error; with epic it moves.
+  expect(await updateTodo(me, loose.id, { project: 'Other' })).toMatchObject({ epicId: inOther.id });
+  await expect(updateTodo(me, loose.id, { project: 'MAYDAY' })).rejects.toThrow(/pass epic too/);
+  expect(await updateTodo(me, loose.id, { project: 'MAYDAY', epic: '렌더링' })).toMatchObject({ epicId: inMayday.id, milestone: '프로토타입' });
   const history = (await pool.query("SELECT payload FROM activities WHERE subject_id = $1 AND kind = 'issue.updated' ORDER BY created_at DESC LIMIT 1", [loose.id])).rows[0].payload;
   expect(history.diff).toMatchObject({ project: ['Other', 'MAYDAY'], milestone: [null, '프로토타입'] });
   expect((await listTodos(me, { project: 'MAYDAY' })).todos.map((todo) => todo.id)).toContain(loose.id);
 
-  // Same-name epics both 미배정 keep the old rule (oldest wins) instead of failing.
-  const dup1 = await createEpic(me, goal.id, '중복');
+  // Same-name epics in one place are never picked arbitrarily either.
   await createEpic(me, goal.id, '중복');
-  expect(await createTodo(me, { area: '게임 개발', epic: '중복', title: 'old rule' })).toMatchObject({ epicId: dup1.id });
+  await createEpic(me, goal.id, '중복');
+  await expect(createTodo(me, { area: '게임 개발', epic: '중복', title: 'x' })).rejects.toThrow(/matches 2 epics.*\(미배정, 미배정\): pass project/);
   // One unassigned and one in a project: ambiguous.
   await updateEpic(me, inOther.id, { projectId: null });
-  await expect(createTodo(me, { area: '게임 개발', epic: '렌더링', title: 'x' })).rejects.toThrow(/미배정/);
+  await expect(createTodo(me, { area: '게임 개발', epic: '렌더링', title: 'x' })).rejects.toThrow(/\(Other, MAYDAY\/프로토타입, 미배정\)|미배정/);
 });
 
 it('MCP: create/update_todo take project and milestone, ambiguity is an error, read_planning_tree has all five levels', async () => {
@@ -173,11 +176,12 @@ it('MCP: create/update_todo take project and milestone, ambiguity is an error, r
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
     const call = async (name: string, args: Record<string, unknown> = {}) => { const result = await client.callTool({ name, arguments: args }); const text = (result.content as { text: string }[])[0]!.text; return result.isError ? { error: text } : JSON.parse(text); };
-    expect(await call('create_todo', { area: '게임 개발', epic: '공통', title: 'x' })).toEqual({ error: expect.stringMatching(/several places of '게임 개발' \(A\/M1, B\): pass project/) });
+    expect(await call('create_todo', { area: '게임 개발', epic: '공통', title: 'x' })).toEqual({ error: expect.stringMatching(/matches 2 epics in '게임 개발' \(A\/M1, B\): pass project/) });
     const todo = await call('create_todo', { area: '게임 개발', project: 'A', epic: '공통', title: 'via mcp', notes: 'n'.repeat(150), dueAt: '2027-02-01' });
     expect(todo).toMatchObject({ project: 'A', milestone: 'M1', epic: '공통' });
-    expect(await call('update_todo', { id: todo.id, project: 'B' })).toMatchObject({ project: 'B', milestone: null });
-    expect(await call('update_todo', { id: todo.id, project: 'A', milestone: 'M1' })).toMatchObject({ project: 'A', milestone: 'M1' });
+    expect(await call('update_todo', { id: todo.id, project: 'B' })).toEqual({ error: expect.stringMatching(/pass epic too/) });
+    expect(await call('update_todo', { id: todo.id, project: 'B', epic: '공통' })).toMatchObject({ project: 'B', milestone: null });
+    expect(await call('update_todo', { id: todo.id, project: 'A', milestone: 'M1', epic: '공통' })).toMatchObject({ project: 'A', milestone: 'M1' });
     expect((await call('list_todos', { project: 'A' })).todos).toMatchObject([{ id: todo.id, project: 'A', milestone: 'M1' }]);
     const [tree] = await call('read_planning_tree');
     expect(tree.projects.map((project: { title: string }) => project.title)).toEqual(['A', 'B']);
@@ -202,4 +206,44 @@ it('board, today and calendar still see todos in projects and milestones', async
   const calendar = await calendarView(me, '2027-01-01', '2027-01-31');
   expect(calendar.todos).toMatchObject([{ id: todo.id, project: 'P' }]);
   expect(epicIds((await planningTree(me))[0]!)).toHaveLength(1);
+});
+
+it('review fixes: milestone-only update keeps the current project by id, same-title goals are searched together, impossible dates are 400', async () => {
+  const me = owner();
+  // (1) Two projects named A in one goal; only the second has milestone 출시.
+  const goal = await createGoal(me.id, '게임');
+  const a1 = await createProject(me.id, goal.id, 'A');
+  const a2 = await createProject(me.id, goal.id, 'A');
+  await createMilestone(me.id, a2.id, '출시');
+  const e1 = await createEpic(me.id, null, '공통', { projectId: a1.id });
+  await createEpic(me.id, null, '공통', { projectId: a2.id });
+  const mine = await createTodo(me.id, { area: '게임', epic: '공통', project: 'A', title: 'x' }).catch((error: Error) => error);
+  expect(String(mine)).toMatch(/matches 2 epics/);
+  const issue = (await me.request('/api/issues', 'POST', { epicId: e1.id, title: 'in A1' })).body;
+  await expect(updateTodo(me.id, issue.id, { milestone: '출시' })).rejects.toThrow(/pass epic too/);
+  expect((await getTodo(me.id, issue.id)).epicId).toBe(e1.id);
+
+  // (2) Two goals titled 게임2, each with its own project and a same-name epic.
+  const g1 = await createGoal(me.id, '게임2');
+  const g2 = await createGoal(me.id, '게임2');
+  const first = await createProject(me.id, g1.id, '첫째');
+  const third = await createProject(me.id, g2.id, '셋째');
+  await createEpic(me.id, null, '경로', { projectId: first.id });
+  const e3 = await createEpic(me.id, null, '경로', { projectId: third.id });
+  await expect(createTodo(me.id, { area: '게임2', epic: '경로', title: 'x' })).rejects.toThrow(/matches 2 epics in '게임2' \(첫째, 셋째\)/);
+  await expect(createTodo(me.id, { area: '게임2', epic: '없는 에픽', title: 'x' })).rejects.toThrow(/Area '게임2' matches 2 goals/);
+  // An epic-only update stays in the todo's own goal (by id), so the same-title goal's same-name epic is no candidate.
+  const firstEpic = (await pool.query("SELECT id FROM epics WHERE project_id = $1", [first.id])).rows[0].id;
+  const inFirst = (await me.request('/api/issues', 'POST', { epicId: firstEpic, title: 'in 첫째' })).body;
+  const elsewhere = await createEpic(me.id, g1.id, '다른 곳');
+  expect(await updateTodo(me.id, inFirst.id, { epic: '다른 곳' })).toMatchObject({ epicId: elsewhere.id });
+  expect(await updateTodo(me.id, inFirst.id, { epic: '경로' })).toMatchObject({ project: '첫째' });
+  expect(await createTodo(me.id, { area: '게임2', project: '셋째', epic: '경로', title: 'y' })).toMatchObject({ epicId: e3.id, project: '셋째' });
+  const created = await createTodo(me.id, { area: '게임2', project: '셋째', epic: '새 에픽', title: 'z' });
+  expect((await pool.query('SELECT goal_id, project_id FROM epics WHERE id = $1', [created.epicId])).rows[0]).toEqual({ goal_id: g2.id, project_id: third.id });
+
+  // (3)
+  expect((await me.request('/api/milestones', 'POST', { projectId: first.id, title: 'm', targetDate: '2027-02-30' })).status).toBe(400);
+  const m = (await me.request('/api/milestones', 'POST', { projectId: first.id, title: 'm', targetDate: '2028-02-29' })).body;
+  expect((await me.request(`/api/milestones/${m.id}`, 'PATCH', { targetDate: '2027-13-01' })).status).toBe(400);
 });
