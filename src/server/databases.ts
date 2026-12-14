@@ -22,12 +22,15 @@ const valueSchemas: Record<PropertyType, (property: DatabaseProperty) => z.ZodTy
   status: (property) => z.string().refine((id) => property.options.some((item) => item.id === id), 'Unknown option')
 };
 
-export async function createDatabase(ownerId: string, documentId: string, title = ''): Promise<Database> {
-  if (!z.uuid().safeParse(documentId).success) throw new DocumentValidationError('Invalid ID');
+/** `id`, optional, is the caller's: sending the same one again for the same page returns that database instead of
+ *  making a second (a script whose reply was lost retries safely). Taken by anything else, it is refused. */
+export async function createDatabase(ownerId: string, documentId: string, title = '', id: unknown = crypto.randomUUID()): Promise<Database> {
+  if (!z.uuid().safeParse(documentId).success || !z.uuid().safeParse(id).success) throw new DocumentValidationError('Invalid ID');
   if ((await getDocument(ownerId, documentId)).archivedAt) throw new DocumentValidationError('Archived document');
-  const id = crypto.randomUUID();
-  await db.insert(databases).values({ id, ownerId, documentId, title });
-  return getDatabase(ownerId, id);
+  await db.insert(databases).values({ id: id as string, ownerId, documentId, title }).onConflictDoNothing();
+  const row = (await db.select().from(databases).where(eq(databases.id, id as string)).limit(1))[0]!;
+  if (row.ownerId !== ownerId || row.documentId !== documentId) throw new DocumentValidationError('Duplicate database id');
+  return getDatabase(ownerId, row.id);
 }
 
 /** Live rows in order; `archived` lists the deleted rows instead (restore them through the document). */

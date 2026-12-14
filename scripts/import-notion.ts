@@ -9,7 +9,7 @@
 // Re-running --apply is safe: the mapping in the state dir (default ~/.yggdrasil/notion-import/<hash>/) reuses created pages
 // and files, and resumes a run that stopped halfway. Nothing is shared publicly. Zips inside the export are extracted
 // into a temp dir outside it (never under an excluded page), and removed when the run ends. Databases (CSV) are counted
-// and skipped, with their rows and row pages: they are left for the database migration.
+// and skipped, with their rows and row pages: scripts/notion-db-import.ts migrates them.
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { join, posix, resolve as resolvePath, sep } from 'node:path';
@@ -31,8 +31,9 @@ const HASH = /\s+([0-9a-f]{32})$/i;
 // Code spans and fenced blocks are matched first and left alone; otherwise a markdown link or image.
 const LINK = /(`+)[\s\S]*?\1|(!?)\[((?:[^\]\\\n]|\\.)*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)(\s+"[^"\n]*")?\)/g;
 
-/** `target`: for a symlink, the path inside the export it points to; it is judged along with `rel` on every read. */
-type Entry = { rel: string; abs: string; size: number; target?: string };
+/** `target`: for a symlink, the path inside the export it points to; it is judged along with `rel` on every read.
+ *  `linked`: a database attachment opened alone through a row's link (see `linked` in planOnce), judged by that rule. */
+type Entry = { rel: string; abs: string; size: number; target?: string; linked?: true };
 export type Node = {
   key: string; kind: 'page' | 'db' | 'folder' | 'more'; title: string; rawTitle: string; hash?: string;
   md?: Entry; csv?: Entry; dir: string; children: Node[]; parent?: Node; of?: Node; part?: number;
@@ -92,8 +93,12 @@ export class NameIndex {
  *   wrapper (an id-less folder right under the root with no page of its name beside it). A top-level "…Part-N.zip" is
  *   only a container. The top-level page is kept when its id is allowlisted, and all under it with it; ids deeper down
  *   never count. An id-less folder takes the id of the one page of its name beside it ("Title <id>.md"); with no such
- *   page or with several it cannot be judged ('판정 불가': left out, counted, --apply refused). An id-less page, and
- *   any other file or zip in the top-level page's place, is left out.
+ *   page or with several it cannot be judged ('판정 불가': left out, counted, --apply refused); a database's CSV and
+ *   _all.csv with one id are one page. An id-less page, and any other file or zip in the top-level page's place, is
+ *   left out.
+ * - Any folder right inside a database's folder (rows' attachments) is never listed, with or without an allowlist: it
+ *   is '판정 불가' there, and the database migration opens only the files its rows link to, one by one (planOnce's
+ *   `linked`). Its name never decides anything.
  */
 export function judgePath(rel: string, names: NameIndex, rules: Set<string>, allowed?: Set<string>): Verdict {
   const isDir = rel.endsWith('/');
@@ -104,8 +109,15 @@ export function judgePath(rel: string, names: NameIndex, rules: Set<string>, all
   const unit = (k: number) => parts.slice(0, k + 1).join('/');
   const dirOf = (k: number) => parts.slice(0, k).join('/');
   // The pages beside folder k that carry its name: "Title <id>.md", "Title.md", "Title <id>.csv", …
-  const pagesFor = (k: number) => [...names.in(dirOf(k))].filter((n) => PAGE_FILE.test(n) && titleOf(n.replace(PAGE_FILE, '')) === titleOf(parts[k]!));
+  // A database's "Title <id>.csv" and "Title <id>_all.csv" are one page: counted once, by the name they share.
+  const pagesFor = (k: number) => [...new Set([...names.in(dirOf(k))].filter((n) => PAGE_FILE.test(n) && titleOf(n.replace(PAGE_FILE, '')) === titleOf(parts[k]!)).map((n) => n.replace(PAGE_FILE, '')))];
   const pageId = (name: string) => name.replace(PAGE_FILE, '').match(HASH)?.[1]?.toLowerCase();
+  // A database's folder has its CSV beside it: "Title <id>/" by "Title <id>.csv", or an id-less "Title/" by
+  // "Title <id>.csv". A folder right inside one (a row's attachments) is never listed, whatever its name: the
+  // database import opens only the files its rows link to (see isDbUnit/linked in planOnce).
+  const isDbFolder = (k: number) => [...names.in(dirOf(k))].some((n) => /\.csv$/i.test(n)
+    && (n.replace(PAGE_FILE, '') === parts[k] || !HASH.test(parts[k]!) && titleOf(n.replace(PAGE_FILE, '')) === titleOf(parts[k]!)));
+  const attachments = parts.findIndex((_, k) => k >= 1 && !isLeaf(k) && isDbFolder(k - 1));
   for (let k = 0; k <= last; k++) {
     if (isLeaf(k) && !PAGE_FILE.test(parts[k]!)) break; // a file's own name is not a page
     const own = base(k).match(HASH)?.[1]?.toLowerCase();
@@ -113,7 +125,7 @@ export function judgePath(rel: string, names: NameIndex, rules: Set<string>, all
     const ids = own ? [own] : isLeaf(k) ? [] : pagesFor(k).map(pageId).filter((id): id is string => !!id);
     if (ids.some((id) => rules.has(id)) || rules.has(titleOf(base(k)))) return { why: '제외 규칙', unit: unit(k) };
   }
-  if (!allowed) return null;
+  if (!allowed) return attachments > 0 ? { why: '판정 불가', unit: unit(attachments) } : null;
   // A folder's own id, or the one it takes from its page: an id, null for an id-less page, or 'unsure'.
   const folderId = (k: number): string | null | 'unsure' => {
     const own = parts[k]!.match(HASH)?.[1]?.toLowerCase();
@@ -131,6 +143,7 @@ export function judgePath(rel: string, names: NameIndex, rules: Set<string>, all
   // Below the top-level page: every id-less folder must still belong to exactly one page, and not to an id-less one.
   for (let k = top + 1; k <= last; k++) {
     if (isLeaf(k)) break;
+    if (k === attachments) return { why: '판정 불가', unit: unit(k) };
     const id = folderId(k);
     if (id === 'unsure') return { why: '판정 불가', unit: unit(k) };
     if (id === null) return { why: 'allowlist 밖', unit: unit(k) };
@@ -147,10 +160,13 @@ function walk(inputDir: string, overlays: { abs: string; rel: string }[], judge:
   const root = fromExport.realpath('', inputDir, null);
   if (!fromExport.stat('', root, null).isDirectory()) throw new Error('입력은 Notion export zip을 푼 폴더여야 합니다. zip 파일이면 먼저 압축을 푸세요.');
   const files = new Map<string, Entry>(); const dirs = new Map<string, string[]>([['', []]]);
+  // Where each listed folder is: the export, and any extracted zips merged in at the same place.
+  const dirAbs = new Map<string, string[]>();
   const zips: Entry[] = []; const rejected: Issue[] = []; const seen = new Set([root]); let clashes = 0;
   const links: { rel: string; abs: string; base: string; baseRel: string }[] = [];
   // `base`: the folder links must stay in (the export, or an extracted zip), and `baseRel` its path in the export.
   const visit = (absDir: string, relDir: string, base: string, baseRel: string) => {
+    dirAbs.set(relDir, [...dirAbs.get(relDir) ?? [], absDir]);
     // macOS unzip leftovers: AppleDouble `._x.md` files would otherwise turn into garbage pages.
     const entries = fromExport.list(relDir, absDir, relDir ? judge(relDir + '/') : null)
       .filter((e) => !(e.name === '__MACOSX' || e.name === '.DS_Store' || e.name.startsWith('._')))
@@ -205,7 +221,7 @@ function walk(inputDir: string, overlays: { abs: string; rel: string }[], judge:
     if (files.get(link.rel)?.abs) clashes++;
     else files.set(link.rel, { rel: link.rel, abs: found.abs, size: found.size, target: found.rel });
   }
-  return { root, files, dirs, zips, rejected, clashes };
+  return { root, files, dirs, dirAbs, zips, rejected, clashes };
 }
 
 // An entry rule R keeps, written out of a zip: through the gate, so tests see it.
@@ -224,6 +240,9 @@ export function plan(input: string, options: Filters = {}) {
   const cleanup = () => { if (temp) { own.remove(temp); temps.delete(temp); } };
   const overlays: { abs: string; rel: string }[] = []; const tried = new Set<string>(); const failed: Issue[] = []; const skipped = new Set<string>();
   const oversized = new Map<string, number>(); const unsure = new Set<string>();
+  // Zip entries left in their zip because rule R cannot judge their folder: one may still be opened alone, when a
+  // database row links to it (see `linked` in planOnce).
+  const parked = new Map<string, { zip: Entry; name: string }>();
   try {
     // The indexes of the top-level parts first: whether a top-level folder is a wrapper or a page's folder depends on
     // pages that may sit in any part, so nothing is judged (or read) before all of them are known.
@@ -240,14 +259,15 @@ export function plan(input: string, options: Filters = {}) {
       } catch { /* reported when the part is extracted */ }
     }
     for (let round = 0; ; round++) {
-      const p = planOnce(input, options, overlays, oversized, skipped, zipNames);
+      const p = planOnce(input, options, overlays, oversized, skipped, zipNames, parked, () => temp!);
       let todo = p.zips.filter((z) => !tried.has(z.abs));
       if (!todo.length || round === 10) {
         for (const z of todo) failed.push({ where: z.rel, what: 'zip', reason: 'zip 중첩이 너무 깊음' });
         // A page left unread inside a zip must have stayed excluded; importing it would mean an empty page.
         if (p.docs.some((d) => d.md?.abs === '' || d.csv?.abs === '')) throw new Error('zip 안에서 건너뛴 페이지가 가져올 대상에 남았습니다. 제외 규칙을 확인하세요.');
         // Judged against the final tree: a page found in a later zip may have excluded an earlier one.
-        return { ...p, undecidable: new Set([...p.unsure, ...unsure]).size, zips: failed.filter((f) => !p.isExcluded(f.where)).map((f) => ({ ...f, where: maskIds(f.where) })), temp, cleanup };
+        // A database's attachment folders are not counted here: their files are opened only through row links.
+        return { ...p, undecidable: [...new Set([...p.unsure, ...unsure])].filter((u) => !p.isDbUnit(u)).length, dbUnits: [...new Set([...p.unsure, ...unsure])].filter(p.isDbUnit).length, zips: failed.filter((f) => !p.isExcluded(f.where)).map((f) => ({ ...f, where: maskIds(f.where) })), temp, cleanup };
       }
       // Shallowest first: multi-part zips at the top may hold the pages that decide whether a deeper zip is excluded.
       const depth = (rel: string) => rel.split('/').length;
@@ -273,7 +293,7 @@ export function plan(input: string, options: Filters = {}) {
         const keep = (name: string) => {
           const rel = posix.join(at, name);
           if (!p.isRuledOut(rel, names)) { ioTraceExtract(rel, p.nameRule(rel, names)); return true; }
-          const verdict = p.nameRule(rel, names); if (verdict?.why === '판정 불가') unsure.add(verdict.unit);
+          const verdict = p.nameRule(rel, names); if (verdict?.why === '판정 불가') { unsure.add(verdict.unit); parked.set(rel, { zip: z, name }); }
           // An unread placeholder, as a folder walk would leave it: only where its own folder would have been listed.
           const dir = posix.dirname(rel) === '.' ? '' : posix.dirname(rel);
           if (/\.(md|csv)$/i.test(name) && (!dir || !p.nameRule(dir + '/', names))) skipped.add(rel);
@@ -286,14 +306,15 @@ export function plan(input: string, options: Filters = {}) {
   } catch (error) { cleanup(); throw error; }
 }
 
-function planOnce(input: string, options: Filters, overlays: { abs: string; rel: string }[], oversized = new Map<string, number>(), skipped = new Set<string>(), zipNames: string[] = []) {
+function planOnce(input: string, options: Filters, overlays: { abs: string; rel: string }[], oversized = new Map<string, number>(), skipped = new Set<string>(), zipNames: string[] = [],
+  parked = new Map<string, { zip: Entry; name: string }>(), tempDir: () => string = () => { throw new Error('zip 없음'); }) {
   const rules = filterRules(options);
   const allowed = options.allowlist && new Set(options.allowlist);
   const known = new NameIndex();
   for (const name of zipNames) known.add(name);
   // Rule R (judgePath). `names` adds what a zip being judged holds, for pages that sit beside their folders in it.
   const nameRule = (rel: string, names?: NameIndex): Verdict => judgePath(rel, names ?? known, rules, allowed);
-  const { root, files, dirs, zips, rejected, clashes } = walk(input, overlays, (rel) => nameRule(rel), known);
+  const { root, files, dirs, dirAbs, zips, rejected, clashes } = walk(input, overlays, (rel) => nameRule(rel), known);
   // Pages left inside a zip because they are excluded still take their place in the tree, unread, so a folder and a
   // part zip give the same tree: the same exclusions, counts, and CSV row matches.
   const addDir = (rel: string) => {
@@ -311,7 +332,19 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
     const verdict = nameRule(rel); if (verdict?.why === '판정 불가') unsure.add(verdict.unit);
   }
   // A file is opened only when its path, and for a symlink the path it points to, are both kept.
-  const verdictOf = (file: Entry) => nameRule(file.rel) ?? (file.target ? nameRule(file.target) : null);
+  const verdictOf = (file: Entry): Verdict => file.linked ? linkRule(file.rel) : nameRule(file.rel) ?? (file.target ? nameRule(file.target) : null);
+  // The folders holding the row pages of the databases the database migration imports (kept, not inside another
+  // database), filled in once the tree is known.
+  const dbFolders = new Set<string>();
+  /** A folder rule R cannot judge, right inside such a database folder: it is never listed, and counts as undecidable
+   *  for nothing; only files a row links to are opened in it, one by one (`linked`). */
+  const isDbUnit = (unit: string) => dbFolders.has(posix.dirname(unit)) && !nameRule(posix.dirname(unit) + '/');
+  /** Rule R for a file opened through a row's link: kept only when its own folder is such a unit, and only for the
+   *  path rule R itself finds undecidable there (an excluded or out-of-scope path stays left out). */
+  const linkRule = (rel: string): Verdict => {
+    const verdict = nameRule(rel);
+    return verdict?.why === '판정 불가' && posix.dirname(rel) === verdict.unit && isDbUnit(verdict.unit) ? null : verdict ?? { why: '판정 불가', unit: rel };
+  };
   const read = (file: Entry) => fromExport.text(file.rel, file.abs, verdictOf(file));
   const titleIssues: Issue[] = [];
   const checkTitle = (node: Node) => {
@@ -378,6 +411,10 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
     if (db.csv?.abs) dbRows += parseCsv(read(db.csv)).slice(1).filter((r) => r.some(Boolean)).length;
     exclude(db, DEFERRED);
   }
+  for (const [db, why] of excluded) {
+    let up = db.parent; while (up && up.kind !== 'db') up = up.parent;
+    if (why === DEFERRED && db.kind === 'db' && !up) for (const row of db.children) if (row.kind === 'page' && row.md) dbFolders.add(row.dir);
+  }
   // A folder left with nothing to import is not created either.
   const prune = (n: Node): boolean => {
     if (excluded.has(n)) return false;
@@ -415,6 +452,33 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
       verdicts.set(file.rel, reason);
     }
     return verdicts.get(file.rel)!;
+  };
+
+  /** A file a database row links to, inside a folder rule R cannot judge (see isDbUnit): opened alone, never by
+   *  listing its folder. On disk (the export, or a zip extracted earlier) the path is resolved and must be itself, no
+   *  symlink on the way; inside a zip only that one entry is extracted. A reason instead when it cannot be. */
+  const admitted = new Map<string, Entry | string>();
+  const linked = (rel: string): Entry | string => {
+    if (linkRule(rel)) return '제외·범위 밖 경로';
+    if (!admitted.has(rel)) admitted.set(rel, (() => {
+      const unit = posix.dirname(rel); const folder = posix.dirname(unit); const tail = [posix.basename(unit), posix.basename(rel)];
+      for (const base of dirAbs.get(folder) ?? []) {
+        const probe: Entry = { rel, abs: join(base, ...tail), size: 0, linked: true };
+        let real: string;
+        try { real = fromExport.realpath(rel, probe.abs, verdictOf(probe)); } catch (error) { if ((error as { code?: string }).code === 'ENOENT') continue; throw error; }
+        const expected = join(fromExport.realpath(folder, base, nameRule(`${folder}/`)), ...tail);
+        if (real.normalize('NFC') !== expected.normalize('NFC')) return 'symlink 거부';
+        const stat = fromExport.stat(rel, probe.abs, verdictOf(probe));
+        return stat.isFile() ? { ...probe, size: stat.size } : '파일 아님';
+      }
+      const park = parked.get(rel);
+      if (!park) return '대상 없음';
+      let size = -1;
+      const zip = fromExport.zip(park.zip.rel, park.zip.abs, verdictOf(park.zip));
+      const dir = extractZip(zip, tempDir(), (name) => name === park.name && ioTraceExtract(rel, linkRule(rel)), (_, bytes) => { size = bytes; }, MAX_FILE_BYTES);
+      return size >= 0 ? { rel, abs: '', size, linked: true } : { rel, abs: join(dir, ...park.name.split('/')), size: fromExport.stat(rel, join(dir, ...park.name.split('/')), linkRule(rel)).size, linked: true };
+    })());
+    return admitted.get(rel)!;
   };
 
   const included = all.filter((n) => !excluded.has(n));
@@ -471,6 +535,10 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   return {
     root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist, clashes, isExcluded, isRuledOut, known, nameRule, unsure,
     bytes: (file: Entry) => fromExport.bytes(file.rel, file.abs, verdictOf(file)),
+    // The database migration (scripts/notion-db-import.ts) takes over the deferred databases from here: their nodes, and
+    // the export's files under them, read only through the same gate and file checks as pages.
+    databases: { nodes: [...excluded].filter(([n, why]) => why === DEFERRED && n.kind === 'db').map(([n]) => n), file: (rel: string) => files.get(rel), read, fileVerdict, linked, linkable: (rel: string) => !linkRule(rel), filesUnder: (dir: string) => [...files.values()].filter((f) => f.rel.startsWith(`${dir}/`)) },
+    isDbUnit,
     rejected: rejected.filter((r) => !isExcluded(r.where)),
     titleIssues: titleIssues.filter((t) => !excluded.has(t.node!)),
     zips: zips.filter((z) => !isExcluded(z.rel)),
@@ -529,7 +597,7 @@ export function report(p: Plan): string {
     `- 깨진·거부 링크 ${p.links.length} (원문 그대로 둠):`, ...list(p.links.map((l) => `${l.where}: ${l.what} — ${l.reason}`)),
     `- 제외·DB 이관 대기 페이지로 가는 링크 ${p.excludedLinks} (원문 그대로 둠)`,
     `- 제목 처리 ${p.titleIssues.length}:`, ...list(p.titleIssues.map((t) => `${t.where} — ${t.reason}`)),
-    `- 판정 불가 폴더 ${p.undecidable}${p.undecidable ? ' (이름 없는 폴더에 같은 이름 페이지가 없거나 여럿: --apply 불가)' : ''}`,
+    `- 판정 불가 폴더 ${p.undecidable}${p.undecidable ? ' (이름 없는 폴더에 같은 이름 페이지가 없거나 여럿: --apply 불가)' : ''}${p.dbUnits ? `, DB 첨부 폴더 ${p.dbUnits} (목록화 안 함: DB 이관이 행 링크가 가리키는 파일만 엶)` : ''}`,
     `- 제외(하위 포함, 이름은 표시 안 함): ${Object.entries(p.excluded).map(([why, n]) => `${why} ${n}`).join(', ') || '없음'}`,
     `- 경로 거부 ${p.rejected.length}:`, ...list(p.rejected.map((r) => `${r.where} — ${r.what} ${r.reason}`)),
     `- 풀지 못한 중첩 zip ${p.zips.length}${p.zips.length ? ' (--apply 불가)' : ''}:`, ...list(p.zips.map((z) => `${z.where} — ${z.reason}`)),

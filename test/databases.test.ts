@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { app } from '../src/server/app.js';
+import { issuePat, revokePat } from '../src/server/pats.js';
 import type { Database, DatabaseProperty, DatabaseRow } from '../src/contracts/databases.js';
 import type { Document, SharedDocument } from '../src/contracts/items.js';
 
@@ -182,5 +183,57 @@ describe('document databases', () => {
     expect((await send('POST', `/api/documents/${crypto.randomUUID()}/databases`, {})).status).toBe(404);
     expect((await send('POST', '/api/documents/not-a-uuid/databases', {})).status).toBe(400);
     expect((await send('GET', '/api/databases/not-a-uuid')).status).toBe(404);
+  });
+  it('takes a PAT as its owner (as the document routes do), and nothing else changes', async () => {
+    const { db } = await newDatabase();
+    const pat = await issuePat('00000000-0000-4000-8000-000000000001', 'db pat test');
+    const otherPat = await issuePat('00000000-0000-4000-8000-000000000002', 'db pat test');
+    const as = (token: string) => ({ authorization: `Bearer ${token}`, 'content-type': 'application/json' });
+    // Same owner: reads and writes; another owner's PAT: 404, as for a session.
+    expect((await send('GET', `/api/databases/${db.id}`, undefined, as(pat.token))).status).toBe(200);
+    const made = await ok<DatabaseProperty>(send('POST', `/api/databases/${db.id}/properties`, { name: 'PAT', type: 'text' }, as(pat.token)), 201);
+    const r = await ok<DatabaseRow>(send('POST', `/api/databases/${db.id}/rows`, { title: 'PAT row', values: { [made.id]: 'v' } }, as(pat.token)), 201);
+    expect((await values(db.id, r.id, { [made.id]: 'w' }, as(pat.token))).status).toBe(200);
+    for (const [method, path] of [['GET', `/api/databases/${db.id}`], ['POST', `/api/databases/${db.id}/rows`], ['PATCH', `/api/databases/${db.id}/rows/${r.id}`]] as const) {
+      expect((await send(method, path, method === 'GET' ? undefined : { values: {} }, as(otherPat.token))).status, `${method} ${path}`).toBe(404);
+    }
+    // A revoked PAT, an unknown one, and none at all: 401.
+    await revokePat('00000000-0000-4000-8000-000000000001', pat.id);
+    expect((await send('GET', `/api/databases/${db.id}`, undefined, as(pat.token))).status).toBe(401);
+    expect((await send('GET', `/api/databases/${db.id}`, undefined, as('ygpat_unknown'))).status).toBe(401);
+    expect((await app.request(`/api/databases/${db.id}`)).status).toBe(401);
+    // The session still works, and the public share route still needs no auth and gives nothing out of scope.
+    expect((await read(db.id)).rows.map((x) => x.title)).toEqual(['PAT row']);
+    expect((await app.request(`/api/share/not-a-token/databases/${db.id}`)).status).toBe(404);
+  });
+  it('makes a database once for a caller-chosen id: a replay returns it, any other use of the id is refused alike', async () => {
+    const host = await page('Replay host'); const id = crypto.randomUUID();
+    const first = await ok<Database>(send('POST', `/api/documents/${host.id}/databases`, { id, title: 'Once' }), 201);
+    expect(first.id).toBe(id);
+    const p = await prop(id, { name: '메모', type: 'text' }); const r = await row(id, { title: 'kept' });
+    // A replay (same owner, same page) returns that database untouched, with 201 as on creation.
+    const again = await ok<Database>(send('POST', `/api/documents/${host.id}/databases`, { id, title: 'Other title' }), 201);
+    expect(again).toMatchObject({ id, title: 'Once', properties: [{ id: p.id }], rows: [{ id: r.id }] });
+    // Two at once: one database.
+    const both = crypto.randomUUID();
+    const [a, b] = await Promise.all([1, 2].map(() => send('POST', `/api/documents/${host.id}/databases`, { id: both })));
+    expect([a!.status, b!.status]).toEqual([201, 201]);
+    // Another page of this owner, or another owner's page: the same 400, nothing told apart.
+    const elsewhere = await page('Elsewhere');
+    const theirs = await ok<Document>(send('POST', '/api/documents', { title: 'Theirs' }, other), 201);
+    const refusals = [await send('POST', `/api/documents/${elsewhere.id}/databases`, { id }), await send('POST', `/api/documents/${theirs.id}/databases`, { id }, other)];
+    for (const response of refusals) { expect(response.status).toBe(400); expect(await response.json()).toEqual({ error: 'Duplicate database id' }); }
+    // Not a uuid: 400. Without an id: a new one each time, as before.
+    for (const bad of ['nope', null, '', 7, {}, []]) {
+      const response = await send('POST', `/api/documents/${host.id}/databases`, { id: bad });
+      expect(response.status, JSON.stringify(bad)).toBe(400); expect(await response.json()).toEqual({ error: 'Invalid ID' });
+    }
+    const [x, y] = [await newDatabase(), await newDatabase()];
+    expect(x.db.id).not.toBe(y.db.id);
+    const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+    try {
+      const counts = (await pool.query('SELECT id, document_id FROM databases WHERE id = ANY($1)', [[id, both]])).rows;
+      expect(counts.map((c) => [c.id, c.document_id]).sort()).toEqual([[id, host.id], [both, host.id]].sort());
+    } finally { await pool.end(); }
   });
 });
