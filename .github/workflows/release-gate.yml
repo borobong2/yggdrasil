@@ -1,0 +1,35 @@
+# main only accepts release PRs from this repository's develop branch. Required check on main.
+# Runs on `edited` too, so retargeting an existing PR to main re-evaluates the gate.
+#
+# pull_request_target: GitHub runs this file as it is on the default branch (develop; GitHub changelog 2025-11-07),
+# not the PR's copy, so a PR cannot weaken the gate for itself. Changing the gate means landing that change on
+# develop first, through its own reviewed, CI-checked PR. Safe here because the job never checks out or runs
+# PR code and has no token permissions.
+# deploy.yml re-checks the merge lineage after the merge (scripts/ci/deploy-cloud-run.sh is_release).
+name: release-gate
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+jobs:
+  release-gate:
+    name: release-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Head must be develop of this repository
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          if [[ "$HEAD_REPO" == "$BASE_REPO" && "$HEAD_REF" == develop ]]; then
+            echo "release PR: $HEAD_REPO:$HEAD_REF → main"
+          else
+            echo "::error::main accepts only release PRs from $BASE_REPO:develop (got ${HEAD_REPO:-<deleted fork>}:$HEAD_REF). Target develop instead."
+            exit 1
+          fi

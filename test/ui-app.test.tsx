@@ -1,6 +1,15 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from 'vitest';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import type { Root } from 'react-dom/client';
+
+// main.tsx creates its own root; keep a handle so the test can unmount it before jsdom is torn down.
+// Otherwise React's scheduler may still run a pending render after teardown ("window is not defined").
+let appRoot: Root | undefined;
+vi.mock('react-dom/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react-dom/client')>();
+  return { ...actual, createRoot: (...args: Parameters<typeof actual.createRoot>) => (appRoot = actual.createRoot(...args)) };
+});
 
 it('mounts the real app and routes desktop/mobile navigation and record anchors', async () => {
   window.scrollTo = () => {};
@@ -26,4 +35,5 @@ it('mounts the real app and routes desktop/mobile navigation and record anchors'
   fireEvent.click(within(screen.getByLabelText('더보기 메뉴')).getByRole('link', { name: '활동' }));
   await act(async () => { for (const listener of resized) listener(); });
   expect(screen.getByLabelText(/더보기, 현재/)).toBeTruthy();
+  act(() => appRoot!.unmount());
 });

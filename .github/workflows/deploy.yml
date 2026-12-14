@@ -1,0 +1,99 @@
+# Production deploy on push to main (= a merged release PR). Runbook: docs/deploy/cicd.md
+#
+# Inert until activated: without DEPLOY_ENABLED=true and the GCP repository variables, `preflight` reports
+# "skipped" and no job requests GCP credentials. Nothing here can run for PRs, develop, tags or by hand.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+# Whole runs are serialized (verify → preflight → deploy), so the HEAD check in preflight is not followed by a wait
+# in which another run could deploy. Never cancelled mid-way; a newer pending run replaces an older pending one.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  preflight:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      deploy: ${{ steps.guard.outputs.deploy }}
+    steps:
+      - name: Deploy configured?
+        id: config
+        env:
+          DEPLOY_ENABLED: ${{ vars.DEPLOY_ENABLED }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          GCP_DEPLOY_SA: ${{ vars.GCP_DEPLOY_SA }}
+        run: |
+          missing=()
+          for name in GCP_PROJECT_ID GCP_WIF_PROVIDER GCP_DEPLOY_SA; do [[ -n "${!name}" ]] || missing+=("$name"); done
+          if [[ "$DEPLOY_ENABLED" != true || ${#missing[@]} -gt 0 ]]; then
+            msg="deploy skipped: DEPLOY_ENABLED=${DEPLOY_ENABLED:-<unset>}, missing vars: ${missing[*]:-none}. Production unchanged. See docs/deploy/cicd.md"
+            echo "::warning::$msg"; echo "$msg" >>"$GITHUB_STEP_SUMMARY"; echo ready=false >>"$GITHUB_OUTPUT"
+          else
+            echo ready=true >>"$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.config.outputs.ready == 'true'
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # merge parents for the release-lineage check
+      - name: Still main HEAD, and a develop release merge?
+        id: guard
+        if: steps.config.outputs.ready == 'true'
+        env:
+          SHA: ${{ github.sha }}
+          REMOTE: https://github.com/${{ github.repository }}.git
+        run: scripts/ci/deploy-cloud-run.sh guard
+
+  deploy:
+    needs: preflight
+    if: needs.preflight.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # deploy-cloud-run.sh checks HEAD again before touching Cloud Run: if main moved during the build this run
+    # fails as "superseded, NOT deployed" (never a green deployment) and the newer queued run deploys instead.
+    environment:
+      name: production
+      url: ${{ steps.release.outputs.url }} # → deployment_status.environment_url → issue evidence
+    permissions:
+      contents: read
+      id-token: write # only here: short-lived GCP token via Workload Identity Federation
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      SHA: ${{ github.sha }}
+      IMAGE: asia-northeast3-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/yggdrasil/yggdrasil:${{ github.sha }}
+      BACKUP_JOB: ${{ vars.GCP_BACKUP_JOB || 'yggdrasil-backup' }}
+      REMOTE: https://github.com/${{ github.repository }}.git
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+          create_credentials_file: true
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Build and push image (tag = commit SHA)
+        run: |
+          gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin https://asia-northeast3-docker.pkg.dev
+          docker build --platform linux/amd64 -t "$IMAGE" .
+          docker push "$IMAGE"
+      - name: Backup → candidate → smoke → promote (auto-rollback)
+        id: release
+        run: scripts/ci/deploy-cloud-run.sh release

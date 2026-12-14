@@ -4,7 +4,8 @@
 #   CLOUDSDK_ACTIVE_CONFIG_NAME=personal scripts/deploy.sh <PROJECT_ID>
 #   CLOUDSDK_ACTIVE_CONFIG_NAME=personal scripts/deploy.sh <PROJECT_ID> secret <NAME>   # value from stdin
 #
-# Runbook: docs/deploy/README.md
+# Runbook: docs/deploy/README.md. Since CI/CD, releases go through deploy.yml; this script is the bootstrap and
+# fallback path (docs/deploy/cicd.md "수동 배포 대체 절차") — it does not back up the DB or roll back by itself.
 set -euo pipefail
 
 REGION=asia-northeast3
@@ -90,6 +91,10 @@ g run deploy "$SERVICE" \
   --set-env-vars NODE_ENV=production \
   --set-secrets "$(IFS=,; echo "${secret_flags[*]}")"
 
+# CI deploys pin traffic to a named revision (deploy-cloud-run.sh), and a pinned service keeps serving it after
+# a plain `run deploy`. Send traffic to the revision just deployed.
+g run services update-traffic "$SERVICE" --region "$REGION" --to-latest
+
 url="$(g run services describe "$SERVICE" --region "$REGION" --format 'value(status.url)')"
 echo "deploy: $url"
 
@@ -104,4 +109,4 @@ Budget alert (5,000 KRW, run once; amount currency must match the billing accoun
     --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0
 EOF
 
-curl -fsS "$url/api/health" && echo
+scripts/ci/smoke.sh "$url"

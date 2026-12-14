@@ -4,6 +4,7 @@
 
 - 리전: `asia-northeast3`(서울), 서비스·Artifact Registry 저장소 이름: `yggdrasil`
 - 스크립트: [`scripts/deploy.sh`](../../scripts/deploy.sh), [`scripts/backup/`](../../scripts/backup/)
+- 정기 릴리스: `develop → main` 릴리스 PR 머지 시 GitHub Actions가 배포한다. 백업·스모크·자동 롤백 포함. [cicd.md](cicd.md). 이 문서의 `deploy.sh`는 최초 구축·비밀 반영·수동 대체 절차용이다.
 - 데이터 이전·owner remap·SSL: [data-migration.md](data-migration.md) (YG-19)
 - 로그인 허용 이메일·`GET /api/config`: YG-18
 
@@ -96,7 +97,7 @@ scripts/deploy.sh $P
 4. 런타임 서비스 계정 `yggdrasil-run` 생성, 각 비밀에 `secretAccessor`만 부여.
 5. `linux/amd64` 이미지 빌드·푸시(태그 = git short SHA, 커밋 안 된 변경이 있으면 `-dirty-<시각>`).
 6. `gcloud run deploy`: 서울, `--min-instances 0 --max-instances 1`, `--allow-unauthenticated`(앱이 자체 인증), `NODE_ENV=production`, 비밀은 Secret Manager `:latest`.
-7. 서비스 URL과 예산 알림 명령 출력, `/api/health` 확인.
+7. 트래픽을 방금 배포한 리비전으로 옮기고(`--to-latest`), 서비스 URL과 예산 알림 명령 출력, `scripts/ci/smoke.sh`로 확인.
 
 비밀 값을 바꾼 뒤에는 `scripts/deploy.sh $P`를 다시 실행해야 새 버전이 반영된다. 콜드 스타트(마이그레이션 확인 포함)는 몇 초 걸린다.
 
@@ -173,7 +174,7 @@ scripts/connect-repo.sh borobong2/yggdrasil YG 24                          # 다
 
 ## 검증 체크리스트
 
-- [ ] `curl -fsS <URL>/api/health` → `{"ok":true}`
+- [ ] `scripts/ci/smoke.sh <URL>` → 5개 검사 모두 ok
 - [ ] Google 로그인 성공, 허용 목록 밖 계정은 거부
 - [ ] Supabase 새 가입 비활성화
 - [ ] `claude mcp get yggdrasil` Connected, `todo://today` 응답
