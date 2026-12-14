@@ -6,10 +6,15 @@ import { block, mentionToken, parseMarkdown, serializeMarkdown, tableCells } fro
 import type { Block, BlockType } from './blocks.js';
 import { statusLabels } from './format.js';
 import { FileImage, FileLink, type Upload } from './files.js';
+import { DatabaseTable, type DatabaseTableProps } from './DatabaseTable.js';
+import type { Database } from '../contracts/databases.js';
+import { send } from './database-api.js';
 
 // One auto-growing <textarea> per block: native IME (Korean) and plain-text paste for free, and the block list
 // maps 1:1 to markdown. Unfocused blocks render inline markdown (bold, code, links, @mention chips).
 type Command = { type: BlockType | 'mention' | 'file'; label: string; hint: string; keys: string[] };
+/** What a database block needs from the page: the host page id, owner credentials and the row-panel hooks. */
+export type DatabaseContext = { documentId: string; headers: HeadersInit } & Pick<DatabaseTableProps, 'onOpenRow' | 'openRowId' | 'onEditTitle' | 'titles'>;
 const commands: Command[] = [
   { type: 'p', label: '텍스트', hint: '일반 문단', keys: ['text', 'paragraph', '텍스트', '문단'] },
   { type: 'h1', label: '제목 1', hint: '# 큰 제목', keys: ['h1', 'heading', '제목'] },
@@ -23,6 +28,7 @@ const commands: Command[] = [
   { type: 'divider', label: '구분선', hint: '--- 가로선', keys: ['divider', 'hr', '구분'] },
   { type: 'callout', label: '콜아웃', hint: '강조 상자', keys: ['callout', 'note', '콜아웃', '강조'] },
   { type: 'table', label: '표', hint: '3×3 마크다운 표', keys: ['table', '표', '테이블'] },
+  { type: 'database', label: '데이터베이스', hint: '행마다 문서가 있는 표', keys: ['database', 'db', '데이터베이스', '표', '테이블'] },
   { type: 'toggle', label: '토글', hint: '접고 펼치는 목록', keys: ['toggle', 'details', '토글', '접기'] },
   { type: 'file', label: '파일·이미지', hint: '이미지·PDF 올리기', keys: ['file', 'image', 'pdf', '파일', '이미지', '첨부'] },
   { type: 'mention', label: '할 일 언급', hint: '@ 할 일 연결', keys: ['mention', 'issue', 'todo', '할 일', '언급', '이슈'] },
@@ -38,14 +44,14 @@ const placeholders: Partial<Record<BlockType, string>> = { h1: '제목 1', h2: '
 export const typography: Record<BlockType, string> = {
   p: 'text-[15px] leading-7', h1: 'text-[26px] leading-9 font-bold tracking-tight', h2: 'text-[21px] leading-8 font-semibold tracking-tight', h3: 'text-[17px] leading-7 font-semibold',
   bullet: 'text-[15px] leading-7', numbered: 'text-[15px] leading-7', todo: 'text-[15px] leading-7', quote: 'text-[15px] leading-7', callout: 'text-[15px] leading-7',
-  code: 'font-mono text-[13px] leading-6', table: 'font-mono text-[13px] leading-6', toggle: 'text-[15px] leading-7', divider: '',
+  code: 'font-mono text-[13px] leading-6', table: 'font-mono text-[13px] leading-6', toggle: 'text-[15px] leading-7', divider: '', database: 'text-[14px] leading-6',
 };
-export const spacing: Partial<Record<BlockType, string>> = { h1: 'mt-6', h2: 'mt-5', h3: 'mt-3', code: 'my-1', table: 'my-1', callout: 'my-1', quote: 'my-0.5' };
+export const spacing: Partial<Record<BlockType, string>> = { h1: 'mt-6', h2: 'mt-5', h3: 'mt-3', code: 'my-1', table: 'my-1', database: 'my-2', callout: 'my-1', quote: 'my-0.5' };
 
 type Menu = { kind: 'slash' | 'mention'; blockId: string; start: number; query: string; index: number };
-type Props = { initial: string; issues: Issue[]; onChange: (markdown: string) => void; onMention: (issueId: string) => void; onUpload: (file: File) => Upload };
+type Props = { initial: string; issues: Issue[]; onChange: (markdown: string) => void; onMention: (issueId: string) => void; onUpload: (file: File) => Upload; database?: DatabaseContext };
 
-export function BlockEditor({ initial, issues, onChange, onMention, onUpload }: Props) {
+export function BlockEditor({ initial, issues, onChange, onMention, onUpload, database }: Props) {
   const [blocks, setBlocks] = useState<Block[]>(() => { const parsed = parseMarkdown(initial); return parsed.length ? parsed : [block()]; });
   const [active, setActive] = useState<string | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
@@ -58,6 +64,7 @@ export function BlockEditor({ initial, issues, onChange, onMention, onUpload }: 
   const [uploading, setUploading] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const fileTarget = useRef('');
+  const [notice, setNotice] = useState('');
 
   useEffect(() => { if (mounted.current) onChange(serializeMarkdown(blocks)); mounted.current = true; }, [blocks]);
   useLayoutEffect(() => {
@@ -79,7 +86,7 @@ export function BlockEditor({ initial, issues, onChange, onMention, onUpload }: 
     const i = rest.findIndex((b) => b.id === targetId) + (after ? 1 : 0);
     return [...rest.slice(0, i), moving, ...rest.slice(i)];
   });
-  const neighbor = (id: string, step: 1 | -1) => { const i = blocks.findIndex((b) => b.id === id); for (let j = i + step; j >= 0 && j < blocks.length; j += step) if (blocks[j]!.type !== 'divider') return blocks[j]; return undefined; };
+  const neighbor = (id: string, step: 1 | -1) => { const i = blocks.findIndex((b) => b.id === id); for (let j = i + step; j >= 0 && j < blocks.length; j += step) if (blocks[j]!.type !== 'divider' && blocks[j]!.type !== 'database') return blocks[j]; return undefined; };
 
   // The reference goes in at once, so it is saved with the document however long the upload takes and wherever
   // the user goes meanwhile; nothing writes to the body later except removing it when the upload fails.
@@ -109,7 +116,7 @@ export function BlockEditor({ initial, issues, onChange, onMention, onUpload }: 
   const menuItems = (current: Menu) => {
     const q = current.query.toLowerCase();
     const bare = (value: string) => value.toLowerCase().replace(/\s/g, '');
-    if (current.kind === 'slash') return commands.filter((c) => !q || bare(c.label).includes(bare(q)) || c.keys.some((key) => key.startsWith(q)));
+    if (current.kind === 'slash') return commands.filter((c) => (c.type !== 'database' || database) && (!q || bare(c.label).includes(bare(q)) || c.keys.some((key) => key.startsWith(q))));
     return issues.filter((issue) => !q || issue.title.toLowerCase().includes(q)).slice(0, 8);
   };
 
@@ -157,6 +164,11 @@ export function BlockEditor({ initial, issues, onChange, onMention, onUpload }: 
       splice(b.id, head.trim() ? [{ ...b, text: head }, block('divider'), next] : [block('divider'), next]);
       return focus(next.id, 0);
     }
+    if (item.type === 'database') {
+      patch(b.id, { text: head + tail });
+      if (database) void createDatabase(b.id, database);
+      return focus(b.id, head.length);
+    }
     if (item.type === 'table') {
       const table = block('table', tableTemplate);
       splice(b.id, (head + tail).trim() ? [{ ...b, text: head + tail }, table] : [table]);
@@ -164,6 +176,21 @@ export function BlockEditor({ initial, issues, onChange, onMention, onUpload }: 
     }
     patch(b.id, { type: item.type, text: head + tail, checked: item.type === 'todo' ? false : undefined });
     focus(b.id, head.length);
+  }
+
+  // The database exists before its block goes in, so the saved body never points at nothing.
+  async function createDatabase(afterId: string, context: DatabaseContext) {
+    const created = await send<Database>('POST', `/api/documents/${context.documentId}/databases`, context);
+    if (!created) return setNotice('데이터베이스를 만들지 못했습니다.');
+    setNotice('');
+    const added = block('database', created.id);
+    setBlocks((all) => {
+      const i = all.findIndex((x) => x.id === afterId);
+      const empty = all[i]?.type === 'p' && !all[i]!.text.trim();
+      const j = i < 0 ? all.length : empty ? i : i + 1;
+      const rest = all.slice(j + (empty ? 1 : 0));
+      return [...all.slice(0, j), added, ...(rest.length ? rest : [block()])]; // keep a line to type after the table
+    });
   }
 
   function keyDown(b: Block, event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -198,6 +225,7 @@ export function BlockEditor({ initial, issues, onChange, onMention, onUpload }: 
       if (!previous) return;
       event.preventDefault();
       if (previous.type === 'divider') return setBlocks((all) => all.filter((x) => x.id !== previous.id));
+      if (previous.type === 'database') return; // removed only through the block menu, never by a stray Backspace
       setBlocks((all) => all.filter((x) => x.id !== b.id).map((x) => x.id === previous.id ? { ...x, text: x.text + text } : x));
       return focus(previous.id, previous.text.length);
     }
@@ -270,7 +298,8 @@ export function BlockEditor({ initial, issues, onChange, onMention, onUpload }: 
             ['삭제', () => setBlocks((all) => all.length > 1 ? all.filter((x) => x.id !== b.id) : [block()])]].map(([label, run]) =>
             <button key={label as string} role="menuitem" type="button" className="block w-full rounded px-2 py-1 text-left text-sm hover:bg-sunken" onClick={() => { (run as () => void)(); setActions(null); }}>{label as string}</button>)}
         </div>}
-        {b.type === 'divider' ? <div role="separator" className="w-full py-3"><hr className="border-line-strong" /></div> : <>
+        {b.type === 'database' ? <div className="min-w-0 flex-1"><DatabaseTable databaseId={b.text} {...database} /></div>
+          : b.type === 'divider' ? <div role="separator" className="w-full py-3"><hr className="border-line-strong" /></div> : <>
           {b.type === 'bullet' && <span aria-hidden className="w-6 shrink-0 select-none text-center leading-7">•</span>}
           {b.type === 'numbered' && <span aria-hidden className="w-6 shrink-0 select-none pr-1 text-right leading-7 tabular-nums">{number}.</span>}
           {b.type === 'todo' && <span className="flex h-7 w-6 shrink-0 items-center"><input type="checkbox" aria-label="완료" checked={!!b.checked} onChange={() => patch(b.id, { checked: !b.checked })} className="size-4 accent-[var(--color-accent)]" /></span>}
@@ -296,6 +325,7 @@ export function BlockEditor({ initial, issues, onChange, onMention, onUpload }: 
     <input ref={fileInput} type="file" multiple hidden aria-label="파일 선택" accept="image/png,image/jpeg,image/gif,image/webp,application/pdf"
       onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; attach(fileTarget.current, files); }} />
     {uploading > 0 && <p role="status" className="pt-2 text-xs text-faint">파일 올리는 중…</p>}
+    {notice && <p role="alert" className="alert mt-2">{notice}</p>}
   </div>;
 }
 

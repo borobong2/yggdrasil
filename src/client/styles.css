@@ -172,3 +172,38 @@ dialog::backdrop { background: oklch(0.2 0.01 150 / 0.28); }
 @media (max-width: 383px) {
   .todo-date-pair { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Database block: a typed table of row documents, visually apart from the GFM table (data-table). */
+[data-database] .db-table th, [data-database] .db-table td { border-bottom: 1px solid var(--color-line); }
+[data-database] .db-table th + th, [data-database] .db-table td + td, [data-database] .db-table th + td { border-left: 1px solid var(--color-line); }
+[data-database] .db-table tbody tr:last-child > * { border-bottom: 0; }
+[data-database] .db-head { padding: 0; background: var(--color-sunken); text-align: left; font-weight: 500; font-size: var(--text-sm); color: var(--color-muted); white-space: nowrap; }
+[data-database] .db-head-button { display: flex; width: 100%; align-items: center; gap: 6px; padding: 6px 10px; min-height: 34px; }
+[data-database] .db-head-button svg { width: 14px; height: 14px; flex-shrink: 0; color: var(--color-faint); }
+[data-database] button.db-head-button:hover { background: var(--color-line); color: var(--color-ink); }
+[data-database] .db-cell { padding: 2px 4px; vertical-align: middle; height: 38px; }
+[data-database] .db-cell-button { display: block; min-height: 32px; padding: 4px 6px; border-radius: var(--radius-sm); text-align: left; }
+[data-database] .db-cell-button:not(:disabled):hover { background: var(--color-sunken); }
+[data-database] .db-cell-button:disabled { cursor: default; opacity: 1; }
+[data-database] .db-sticky { position: sticky; left: 0; z-index: 1; background: var(--color-surface); box-shadow: 1px 0 0 var(--color-line); }
+[data-database] thead .db-sticky { background: var(--color-sunken); }
+[data-database] tr[aria-current="true"] > * { background: var(--color-accent-soft); }
+[data-database] .db-open { display: inline-flex; flex-shrink: 0; align-items: center; gap: 2px; height: 26px; padding: 0 6px; border: 1px solid var(--color-line); border-radius: var(--radius-sm);
+  background: var(--color-surface); font-size: var(--text-xs); color: var(--color-muted); opacity: 0; }
+[data-database] tr:hover .db-open, [data-database] .db-open:focus-visible, [data-database] tr[aria-current="true"] .db-open { opacity: 1; }
+@media (hover: none) { [data-database] .db-open { opacity: 1; } }
+[data-database] .db-open svg, [data-database] .db-row-delete svg { width: 13px; height: 13px; }
+[data-database] .db-row-delete { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: var(--radius-sm); color: var(--color-faint); }
+[data-database] .db-row-delete:hover { background: var(--color-danger-soft); color: var(--color-danger); }
+[data-database] .db-popover { position: absolute; top: 100%; left: 0; z-index: 40; width: 280px; margin-top: 4px; padding: 10px; border: 1px solid var(--color-line);
+  border-radius: var(--radius-md); background: var(--color-surface); box-shadow: var(--shadow-pop); font-weight: 400; color: var(--color-ink); white-space: normal; text-align: left; }
+[data-database] .db-chip { display: inline-block; max-width: 100%; padding: 0 8px; border-radius: 999px; font-size: var(--text-sm); line-height: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+[data-database] .db-chip[data-color="gray"] { background: oklch(0.93 0.004 150); color: oklch(0.4 0.01 150); }
+[data-database] .db-chip[data-color="brown"] { background: oklch(0.93 0.025 60); color: oklch(0.42 0.06 50); }
+[data-database] .db-chip[data-color="orange"] { background: oklch(0.94 0.05 65); color: oklch(0.47 0.12 50); }
+[data-database] .db-chip[data-color="yellow"] { background: oklch(0.95 0.07 95); color: oklch(0.45 0.09 85); }
+[data-database] .db-chip[data-color="green"] { background: oklch(0.94 0.045 155); color: oklch(0.42 0.09 155); }
+[data-database] .db-chip[data-color="blue"] { background: oklch(0.94 0.035 250); color: oklch(0.44 0.12 255); }
+[data-database] .db-chip[data-color="purple"] { background: oklch(0.94 0.04 300); color: oklch(0.45 0.13 300); }
+[data-database] .db-chip[data-color="pink"] { background: oklch(0.94 0.04 350); color: oklch(0.47 0.14 355); }
+[data-database] .db-chip[data-color="red"] { background: oklch(0.94 0.04 25); color: oklch(0.5 0.16 27); }
