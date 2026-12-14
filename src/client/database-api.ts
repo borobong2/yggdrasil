@@ -40,3 +40,76 @@ export function onDatabaseChanged(dbId: string, listener: () => void): () => voi
   listeners.set(dbId, set.add(listener));
   return () => { set.delete(listener); };
 }
+
+/**
+ * One cell edit (`propertyId` = a property id, or 'title' for the row's document title) not yet confirmed.
+ * `error` = the last attempt failed; the value stays until a retry or a newer edit of the cell saves.
+ */
+export type CellSave = { databaseId: string; rowId: string; propertyId: string; value: PropertyValue | null; status: 'pending' | 'error' };
+// Module-level on purpose: edits outlive the table that made them (page switches, table and row panel both open).
+const cells = new Map<string, CellSave>();
+const cellChains = new Map<string, Promise<unknown>>();
+const cellAuth = new Map<string, { headers: HeadersInit }>();
+const cellListeners = new Map<string, Set<() => void>>();
+const cellsChanged = (dbId: string) => { for (const listener of cellListeners.get(dbId) ?? []) listener(); };
+
+/**
+ * Save one cell. Per (row, property) one request at a time and only the latest value is sent, so the last edit
+ * is what the server keeps whichever component made it. Resolves true when this value (or a newer one) saved.
+ */
+export function updateRowValue(dbId: string, rowId: string, propertyId: string, value: PropertyValue | null, auth: { headers: HeadersInit }): Promise<boolean> {
+  const key = `${dbId}:${rowId}:${propertyId}`;
+  const cell: CellSave = { databaseId: dbId, rowId, propertyId, value, status: 'pending' };
+  cells.set(key, cell);
+  cellAuth.set(dbId, auth);
+  cellsChanged(dbId);
+  const run = (cellChains.get(key) ?? Promise.resolve()).catch(() => {}).then(async () => {
+    if (cells.get(key) !== cell) return true; // superseded before it went out: the newer value goes instead
+    const saved = propertyId === 'title'
+      ? await send('PATCH', `/api/documents/${rowId}`, auth, { title: value })
+      : await updateRowValues(dbId, rowId, { [propertyId]: value }, auth);
+    return saved !== null;
+  }).catch(() => false);
+  cellChains.set(key, run);
+  return run.then((saved) => {
+    if (cellChains.get(key) === run) cellChains.delete(key);
+    if (cells.get(key) !== cell) return saved; // a newer edit of this cell decides
+    if (saved) cells.delete(key); else cell.status = 'error';
+    cellsChanged(dbId);
+    if (saved && propertyId === 'title') notifyDatabaseChanged(dbId);
+    return saved;
+  });
+}
+
+/** Edits of this database not yet saved (pending and failed). */
+export const unsavedCells = (dbId: string): CellSave[] => [...cells.values()].filter((cell) => cell.databaseId === dbId);
+
+/** Sends every failed edit of this database again; `liveRowIds` drops edits of rows that are gone. */
+export function retryUnsaved(dbId: string, liveRowIds?: string[]): void {
+  const auth = cellAuth.get(dbId);
+  for (const [key, cell] of cells) {
+    if (cell.databaseId !== dbId || cell.status !== 'error') continue;
+    if (!auth || liveRowIds && !liveRowIds.includes(cell.rowId)) { cells.delete(key); continue; }
+    void updateRowValue(dbId, cell.rowId, cell.propertyId, cell.value, auth);
+  }
+  cellsChanged(dbId);
+}
+
+/** Pending/failed status changes of this database's cells. */
+export function onCellStatus(dbId: string, listener: () => void): () => void {
+  const set = cellListeners.get(dbId) ?? new Set();
+  cellListeners.set(dbId, set.add(listener));
+  return () => { set.delete(listener); };
+}
+
+/** The database as the user last typed it: unsaved edits on top of what the server returned. */
+export function withUnsaved(db: Database): Database {
+  const mine = unsavedCells(db.id);
+  if (!mine.length) return db;
+  return { ...db, rows: db.rows.map((row) => mine.filter((cell) => cell.rowId === row.id).reduce((next, cell) => {
+    if (cell.propertyId === 'title') return { ...next, title: String(cell.value) };
+    const values = { ...next.values };
+    if (cell.value === null) delete values[cell.propertyId]; else values[cell.propertyId] = cell.value;
+    return { ...next, values };
+  }, row)) };
+}

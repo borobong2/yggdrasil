@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { ArrowUpRight, Calendar, CheckSquare, CircleDot, Hash, List, Plus, RotateCcw, Table2, Trash2, Type, X } from 'lucide-react';
 import { type Database, type DatabaseProperty, type DatabaseRow, optionColors, type PropertyOption, type PropertyType, propertyTypes, type PropertyValue } from '../contracts/databases.js';
-import { type Auth, loadDatabase, notifyDatabaseChanged, onDatabaseChanged, send, updateRowValues } from './database-api.js';
+import { type Auth, loadDatabase, notifyDatabaseChanged, onCellStatus, onDatabaseChanged, retryUnsaved, send, unsavedCells, updateRowValue, withUnsaved } from './database-api.js';
 
 // A real database table, unlike the GFM `table` block: each row is a document (title = that document's title),
 // cells are typed. Clicking or Enter on a cell edits it; opening the row is the separate 열기 button or Ctrl/Cmd+Enter.
@@ -35,19 +35,15 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
   const root = useRef<HTMLDivElement>(null);
   const loads = useRef(0);
   const showTrash = useRef(false);
-  // Cell edits not yet confirmed by the server, by `rowId:col` (col = property id or 'title'). A failed one stays
-  // (shown on top of every reload) until a retry or a newer edit of that cell succeeds, so nothing typed is lost.
-  const drafts = useRef(new Map<string, Draft>());
-  // One request in flight per cell: a slow older save can never land after a newer one (only the latest is sent).
-  const chains = useRef(new Map<string, Promise<unknown>>());
-  const [, setDraftVersion] = useState(0);
-  const redraw = () => setDraftVersion((n) => n + 1);
+  // Unsaved cell edits live in database-api (they outlive this component); redraw when their status changes.
+  const [, setCellTick] = useState(0);
+  useEffect(() => onCellStatus(databaseId, () => setCellTick((n) => n + 1)), [databaseId]);
 
   async function reload() {
     const seq = ++loads.current;
     const [live, deleted] = await Promise.all([loadDatabase(databaseId, auth), showTrash.current ? loadDatabase(databaseId, auth, true) : null]);
     if (seq !== loads.current) return; // an older answer must not overwrite a newer one
-    setDb(live && withDrafts(live, drafts.current));
+    setDb(live);
     if (showTrash.current) setTrash(deleted?.rows ?? []);
   }
   useEffect(() => { void reload(); return onDatabaseChanged(databaseId, () => void reload()); }, [databaseId, shareToken]);
@@ -70,34 +66,11 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
   const closeMenu = () => setMenuState(null);
   const menuProperty = menu && db.properties.find((p) => p.id === menu.id);
 
-  function save(rowId: string, col: string, value: PropertyValue | null) {
-    if (!owner) return;
-    const key = `${rowId}:${col}`;
-    const draft: Draft = { rowId, col, value, failed: false };
-    drafts.current.set(key, draft);
-    setDb((current) => current && withDrafts(current, new Map([[key, draft]])));
-    const request = () => col === 'title' ? send('PATCH', `/api/documents/${rowId}`, owner, { title: value }) : updateRowValues(databaseId, rowId, { [col]: value }, owner);
-    const run = (chains.current.get(key) ?? Promise.resolve()).catch(() => {}).then(() => drafts.current.get(key) === draft ? request() : undefined).catch(() => null);
-    chains.current.set(key, run);
-    void run.then((saved) => {
-      if (chains.current.get(key) === run) chains.current.delete(key);
-      if (drafts.current.get(key) !== draft) return; // a newer edit of this cell decides
-      if (saved === null) { draft.failed = true; return redraw(); }
-      drafts.current.delete(key);
-      redraw();
-      if (col === 'title') notifyDatabaseChanged(databaseId);
-    });
-  }
-  function retry() {
-    for (const [key, draft] of drafts.current) {
-      if (!draft.failed) continue;
-      if (db!.rows.some((row) => row.id === draft.rowId)) save(draft.rowId, draft.col, draft.value);
-      else drafts.current.delete(key); // the row is gone (deleted elsewhere)
-    }
-    redraw();
-  }
-  const unsaved = [...drafts.current.values()].filter((draft) => draft.failed);
-  const isUnsaved = (rowId: string, col: string) => !!drafts.current.get(`${rowId}:${col}`)?.failed;
+  const save = (rowId: string, col: string, value: PropertyValue | null) => { if (owner) void updateRowValue(databaseId, rowId, col, value, owner); };
+  const retry = () => retryUnsaved(databaseId, db.rows.map((row) => row.id));
+  const unsaved = unsavedCells(databaseId).filter((cell) => cell.status === 'error');
+  const isUnsaved = (rowId: string, col: string) => unsaved.some((cell) => cell.rowId === rowId && cell.propertyId === col);
+  const shown = withUnsaved(db); // what the user last typed, saved or not
   const setValue = (row: DatabaseRow, property: DatabaseProperty, value: PropertyValue | null) => save(row.id, property.id, value);
   function setTitle(row: DatabaseRow, next: string) {
     const value = next.trim();
@@ -178,7 +151,7 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
           </tr>
         </thead>
         <tbody>
-          {db.rows.map((row) => <tr key={row.id} data-row-id={row.id} aria-current={openRowId === row.id ? 'true' : undefined} onKeyDown={(event) => cellKeys(event, row)}>
+          {shown.rows.map((row) => <tr key={row.id} data-row-id={row.id} aria-current={openRowId === row.id ? 'true' : undefined} onKeyDown={(event) => cellKeys(event, row)}>
             <th scope="row" className="db-sticky db-cell text-left font-medium" data-unsaved={isUnsaved(row.id, 'title') || undefined}>
               {editing?.row === row.id && editing.col === 'title' && owner
                 ? <TextInput label="제목" initial={title(row)} selectAll onCommit={(value) => setTitle(row, value)} onDone={() => stopEditing(row.id, 'title')} />
@@ -213,22 +186,6 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
       </li>)}</ul> : <p className="text-sm text-faint">삭제된 행이 없습니다</p>}
     </section>}
   </div>;
-}
-
-type Draft = { rowId: string; col: string; value: PropertyValue | null; failed: boolean };
-function withDrafts(db: Database, drafts: Map<string, Draft>): Database {
-  if (!drafts.size) return db;
-  return { ...db, rows: db.rows.map((row) => {
-    let next = row;
-    for (const draft of drafts.values()) {
-      if (draft.rowId !== row.id) continue;
-      if (draft.col === 'title') { next = { ...next, title: String(draft.value) }; continue; }
-      const values = { ...next.values };
-      if (draft.value === null) delete values[draft.col]; else values[draft.col] = draft.value;
-      next = { ...next, values };
-    }
-    return next;
-  }) };
 }
 
 /** Display of one value; empty renders nothing. */

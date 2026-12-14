@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { DatabaseTable } from '../src/client/DatabaseTable';
-import { notifyDatabaseChanged, updateRowValues } from '../src/client/database-api';
+import { notifyDatabaseChanged, unsavedCells, updateRowValue, updateRowValues } from '../src/client/database-api';
 import { BlockEditor } from '../src/client/BlockEditor';
 import { parseMarkdown, serializeMarkdown } from '../src/client/blocks';
 import type { Database } from '../src/contracts/databases';
@@ -290,4 +290,52 @@ it('sends value updates for one row in call order, whichever component calls', a
   expect(await fromPanel).toEqual({ id: rowA });
   await fromTable;
   expect(sent).toEqual(['start table', 'start other', 'end other', 'end table', 'start panel', 'end panel']);
+});
+
+const editMemo = (value: string, index = 1) => {
+  fireEvent.click(screen.getAllByRole('button', { name: /· 메모$/ })[index]!);
+  const input = screen.getByRole('textbox', { name: '메모' });
+  fireEvent.change(input, { target: { value } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+};
+
+it('keeps a failed edit and its retry when the page switches away and back', async () => {
+  const { db } = server(1);
+  const first = await table();
+  editMemo('전환 전 입력');
+  expect(await screen.findByText(/저장하지 못한 값 1개/)).toBeTruthy();
+  first.unmount(); // page A -> page B
+  await table(); // back to page A: a new table instance
+  expect(screen.getByText(/저장하지 못한 값 1개/)).toBeTruthy();
+  expect(screen.getAllByRole('button', { name: /· 메모$/ })[1]!.textContent).toBe('전환 전 입력');
+  fireEvent.click(screen.getByRole('button', { name: '다시 시도' }));
+  await waitFor(() => expect(screen.queryByText(/저장하지 못한 값/)).toBeNull());
+  expect(db.rows[1]!.values['p-note']).toBe('전환 전 입력');
+  expect(unsavedCells(dbId)).toEqual([]);
+});
+
+it('lets the last edit win across a page switch and the row panel, even when an older request is slow', async () => {
+  const { db, writes } = server();
+  const real = globalThis.fetch as ReturnType<typeof vi.fn>;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let first = true;
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    if (init?.method === 'PATCH' && first) { first = false; await held; }
+    return real(path, init);
+  }));
+  const before = await table();
+  editMemo('old-delayed');
+  await new Promise((resolve) => setTimeout(resolve, 10)); // on the wire, held
+  before.unmount();
+  await table();
+  editMemo('table-newer');
+  void updateRowValue(dbId, rowB, 'p-note', 'panel-last', { headers }); // the row panel edits the same property
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(writes.map((w) => w.body.values['p-note'])).toEqual([]); // nothing overtakes the held request
+  release();
+  await waitFor(() => expect(unsavedCells(dbId)).toEqual([]));
+  expect(writes.map((w) => w.body.values['p-note'])).toEqual(['old-delayed', 'panel-last']);
+  expect(db.rows[1]!.values['p-note']).toBe('panel-last');
+  await waitFor(() => expect(screen.getAllByRole('button', { name: /· 메모$/ })[1]!.textContent).toBe('panel-last'));
 });
