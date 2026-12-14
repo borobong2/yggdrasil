@@ -63,8 +63,8 @@ export function findKeys(prefix: string, texts: unknown[]): string[] {
 }
 
 /**
- * PR bodies only count explicit ticket lines (`Ticket: YG-24`, `Tickets: YG-1, YG-2`), so an issue merely
- * mentioned in prose ("related to YG-12") is not moved or completed when the PR merges.
+ * PR bodies only count explicit ticket lines (`Ticket: KEY`, `Tickets: KEY, KEY`), so an issue merely
+ * mentioned in prose ("related to KEY") is not moved or completed when the PR merges.
  */
 export function ticketLines(body: unknown): string {
   return typeof body === 'string' ? [...body.matchAll(/^[ \t]*(?:[-*][ \t]*)?tickets?[ \t]*:(.*)$/gim)].map((match) => match[1]).join('\n') : '';
