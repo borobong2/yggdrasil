@@ -176,7 +176,11 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
     const ruled = folders.findIndex((f) => f.id && rules.has(f.id) || rules.has(f.title));
     if (ruled >= 0) return { why: '제외 규칙', unit: parts.slice(0, ruled + 1).join('/') };
     const top = folders.findIndex((f) => f.id);
-    return allowed && top >= 0 && !allowed.has(folders[top]!.id!) ? { why: 'allowlist 밖', unit: parts.slice(0, top + 1).join('/') } : null;
+    if (!allowed) return null;
+    // A page with no id anywhere on its path is an id-less top-level page (or under one): never on an allowlist.
+    // Only pages: an id-less zip or file (a split export's Part-1.zip) is judged by what it holds or who links to it.
+    if (top < 0) return /\.(md|csv)$/i.test(leaf) ? { why: 'allowlist 밖', unit: parts.join('/') } : null;
+    return !allowed.has(folders[top]!.id!) ? { why: 'allowlist 밖', unit: parts.slice(0, top + 1).join('/') } : null;
   };
   const titleIssues: Issue[] = [];
   const checkTitle = (node: Node) => {
@@ -337,7 +341,8 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
     rejected: rejected.filter((r) => !isExcluded(r.where)),
     titleIssues: titleIssues.filter((t) => !excluded.has(t.node!)),
     zips: zips.filter((z) => !isExcluded(z.rel)),
-    deferred: { dbs: [...excluded].filter(([n, why]) => why === DEFERRED && excluded.get(n.parent!) !== DEFERRED).length, rows: dbRows },
+    // Every database counts, also one inside another's row: each is migrated on its own.
+    deferred: { dbs: [...excluded].filter(([n, why]) => why === DEFERRED && n.kind === 'db').length, rows: dbRows },
     excluded: [...excluded].filter(([, why]) => why !== DEFERRED).filter(([n, why]) => !n.parent || excluded.get(n.parent) !== why).reduce<Record<string, number>>((counts, [, why]) => ({ ...counts, [why]: (counts[why] ?? 0) + 1 }), {}),
     top: tops.filter((n) => !excluded.has(n)).map((n) => ({ title: n.title, id: n.hash ?? 'id 없음', size: count(n) })),
     unreferenced: [...files.values()].filter((f) => !['.md', '.csv'].includes(ext(f.rel)) && !referenced.has(f.rel) && !rejectedFiles.has(f.rel) && !isExcluded(f.rel)).length,

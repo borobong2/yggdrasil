@@ -385,14 +385,21 @@ describe('YG-115 Notion import: nested zips', () => {
     const other = join(input, P, `남의 공유 페이지 ${OTHER}.md`);
     const secret = readdirSync(join(input, P), { recursive: true, encoding: 'utf8' }).find((f) => f.endsWith('secret.png'))!;
     // Unreadable: any read of the excluded page or its attachment throws.
+    // An id-less top-level page under an allowlist, too.
+    const unlisted = join(input, P, 'unlisted.md');
     chmodSync(other, 0o000); chmodSync(join(input, P, secret), 0o000);
     try {
       for (const options of [{ exclude: [OTHER] }, { allowlist: [HOME] }]) {
+        if (options.allowlist) { writeFileSync(unlisted, '# UNLISTED\n'); chmodSync(unlisted, 0o000); }
         const p = plan(input, options);
-        expect(report(p)).not.toMatch(/남의|secret\.png/);
+        expect(report(p)).not.toMatch(/남의|secret\.png|unlisted|UNLISTED/);
         p.cleanup();
       }
-    } finally { chmodSync(other, 0o644); chmodSync(join(input, P, secret), 0o644); }
+      writeFileSync(join(work, 'allow.txt'), `${HOME}\n`);
+      const out = cli('--root-allowlist', join(work, 'allow.txt'));
+      expect(out.status).toBe(0);
+      expect(out.stdout + out.stderr).not.toMatch(/남의|secret\.png|unlisted|UNLISTED|EACCES/);
+    } finally { chmodSync(other, 0o644); chmodSync(join(input, P, secret), 0o644); if (existsSync(unlisted)) chmodSync(unlisted, 0o644); }
   });
 
   it('writes no database, row, table or row attachment, from folders or a part zip alike', async () => {
@@ -415,6 +422,14 @@ describe('YG-115 Notion import: nested zips', () => {
       shapes.push(await shape(me.id));
     }
     expect(shapes[1]).toEqual(shapes[0]);
+  });
+
+  it('counts a database inside another database\'s row as one more database', () => {
+    const row = join(input, SUB_DIR, `회의록 DB 2a2b3c4d5e6f40718293a4b5c6d7e8f2`, `첫 회의 3a2b3c4d5e6f40718293a4b5c6d7e8f3`);
+    writeFileSync(join(row, `할 일 db2b3c4d5e6f40718293a4b5c6d7e8f9.csv`), '이름\n하나\n둘\n');
+    const p = plan(input, { exclude: [OTHER] });
+    expect(p.deferred).toEqual({ dbs: 2, rows: 5 });
+    expect(report(p)).toContain('DB 2개·행 5개');
   });
 
   it('removes only its own temp dirs: two plans side by side keep each other\'s files', () => {
