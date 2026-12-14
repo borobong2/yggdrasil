@@ -195,7 +195,7 @@ dialog::backdrop { background: oklch(0.2 0.01 150 / 0.28); }
 [data-database] .db-open svg, [data-database] .db-row-delete svg { width: 13px; height: 13px; }
 [data-database] .db-row-delete { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: var(--radius-sm); color: var(--color-faint); }
 [data-database] .db-row-delete:hover { background: var(--color-danger-soft); color: var(--color-danger); }
-[data-database] .db-popover { position: absolute; top: 100%; left: 0; z-index: 40; width: 280px; margin-top: 4px; padding: 10px; border: 1px solid var(--color-line);
+[data-database] .db-popover { width: min(280px, calc(100vw - 32px)); padding: 10px; border: 1px solid var(--color-line);
   border-radius: var(--radius-md); background: var(--color-surface); box-shadow: var(--shadow-pop); font-weight: 400; color: var(--color-ink); white-space: normal; text-align: left; }
 [data-database] .db-chip { display: inline-block; max-width: 100%; padding: 0 8px; border-radius: 999px; font-size: var(--text-sm); line-height: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 [data-database] .db-chip[data-color="gray"] { background: oklch(0.93 0.004 150); color: oklch(0.4 0.01 150); }

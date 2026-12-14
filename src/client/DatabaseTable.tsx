@@ -30,7 +30,7 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
   const [db, setDb] = useState<Database | null | undefined>(undefined);
   const [trash, setTrash] = useState<DatabaseRow[] | null>(null);
   const [editing, setEditing] = useState<{ row: string; col: string } | null>(null);
-  const [menu, setMenu] = useState<string | null>(null);
+  const [menu, setMenuState] = useState<{ id: string; left: number; top: number } | null>(null);
   const [error, setError] = useState('');
   const root = useRef<HTMLDivElement>(null);
   const loads = useRef(0);
@@ -54,6 +54,14 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
   const patchRow = (id: string, change: (row: DatabaseRow) => DatabaseRow) => setDb((current) => current && { ...current, rows: current.rows.map((row) => row.id === id ? change(row) : row) });
   const focusCell = (row: string, col: string) => requestAnimationFrame(() => root.current?.querySelector<HTMLElement>(`[data-cell="${row}:${col}"]`)?.focus());
   const stopEditing = (row: string, col: string) => { setEditing(null); focusCell(row, col); };
+  // Menus render outside the scrolling table (it would clip them), placed under their header button.
+  const toggleMenu = (id: string, anchor: HTMLElement) => {
+    if (menu?.id === id) return setMenuState(null);
+    const box = root.current!.getBoundingClientRect(), at = anchor.getBoundingClientRect();
+    setMenuState({ id, left: Math.max(0, Math.min(at.left - box.left, box.width - 280)), top: at.bottom - box.top + 4 });
+  };
+  const closeMenu = () => setMenuState(null);
+  const menuProperty = menu && db.properties.find((p) => p.id === menu.id);
 
   function setValue(row: DatabaseRow, property: DatabaseProperty, value: PropertyValue | null) {
     if (!owner) return;
@@ -102,7 +110,7 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
     }
   }
 
-  return <div ref={root} data-database className="w-full min-w-0 py-1" onKeyDown={(event) => { if (event.key === 'Escape' && menu) { event.preventDefault(); setMenu(null); } }}>
+  return <div ref={root} data-database className="relative w-full min-w-0 py-1" onKeyDown={(event) => { if (event.key === 'Escape' && menu) { event.preventDefault(); closeMenu(); } }}>
     <div className="mb-1 flex items-center gap-2">
       <Table2 aria-hidden className="size-4 shrink-0 text-faint" />
       {owner
@@ -113,21 +121,23 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
       {owner && <button type="button" className="btn btn-ghost h-7 px-2 text-xs" aria-pressed={trash !== null} onClick={() => void toggleTrash()}><Trash2 />삭제된 행</button>}
     </div>
     {error && <p role="alert" className="alert mb-2">{error}</p>}
-    <div className="db-scroll overflow-x-auto rounded-md border border-line bg-surface">
+    {menu && owner && <div className="absolute z-40" style={{ left: menu.left, top: menu.top }}>
+      {menu.id === 'new' && <NewProperty onClose={() => closeMenu()} create={(body) => { closeMenu(); void property('POST', '', body); }} />}
+      {menuProperty && <PropertyMenu key={menuProperty.id} property={menuProperty} onClose={() => closeMenu()} save={(body) => void property('PATCH', `/${menuProperty.id}`, body)}
+        remove={() => { closeMenu(); void property('DELETE', `/${menuProperty.id}`, undefined, '속성을 삭제하지 못했습니다.'); }} />}
+    </div>}
+    <div className="db-scroll relative overflow-x-auto rounded-md border border-line bg-surface">
       <table className="db-table w-full border-collapse text-[14px] leading-6" aria-label={db.title || '데이터베이스'}>
         <thead>
           <tr>
-            <th scope="col" className="db-sticky db-head min-w-44">제목</th>
-            {db.properties.map((p) => <th key={p.id} scope="col" className="db-head relative min-w-36">
+            <th scope="col" className="db-sticky db-head min-w-44"><span className="db-head-button">제목</span></th>
+            {db.properties.map((p) => <th key={p.id} scope="col" className="db-head min-w-36">
               {owner
-                ? <button type="button" aria-haspopup="dialog" aria-expanded={menu === p.id} className="db-head-button" onClick={() => setMenu(menu === p.id ? null : p.id)}>{typeIcons[p.type]}<span className="truncate">{p.name}</span></button>
+                ? <button type="button" aria-haspopup="dialog" aria-expanded={menu?.id === p.id} className="db-head-button" onClick={(event) => toggleMenu(p.id, event.currentTarget)}>{typeIcons[p.type]}<span className="truncate">{p.name}</span></button>
                 : <span className="db-head-button">{typeIcons[p.type]}<span className="truncate">{p.name}</span></span>}
-              {menu === p.id && owner && <PropertyMenu property={p} onClose={() => setMenu(null)} save={(body) => void property('PATCH', `/${p.id}`, body)}
-                remove={() => { setMenu(null); void property('DELETE', `/${p.id}`, undefined, '속성을 삭제하지 못했습니다.'); }} />}
             </th>)}
-            {owner && <th scope="col" className="db-head relative w-10">
-              <button type="button" aria-label="속성 추가" aria-haspopup="dialog" aria-expanded={menu === 'new'} className="db-head-button" onClick={() => setMenu(menu === 'new' ? null : 'new')}><Plus /></button>
-              {menu === 'new' && <NewProperty onClose={() => setMenu(null)} create={(body) => { setMenu(null); void property('POST', '', body); }} />}
+            {owner && <th scope="col" className="db-head w-10">
+              <button type="button" aria-label="속성 추가" aria-haspopup="dialog" aria-expanded={menu?.id === 'new'} className="db-head-button" onClick={(event) => toggleMenu('new', event.currentTarget)}><Plus /></button>
             </th>}
             {owner && <th scope="col" className="db-head w-10"><span className="sr-only">행 작업</span></th>}
           </tr>
@@ -136,7 +146,7 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
           {db.rows.map((row) => <tr key={row.id} data-row-id={row.id} aria-current={openRowId === row.id ? 'true' : undefined}>
             <th scope="row" className="db-sticky db-cell text-left font-medium">
               {editing?.row === row.id && editing.col === 'title' && owner
-                ? <TextInput label="제목" initial={title(row)} onCommit={(value) => setTitle(row, value)} onDone={() => stopEditing(row.id, 'title')} />
+                ? <TextInput label="제목" initial={title(row)} selectAll onCommit={(value) => setTitle(row, value)} onDone={() => stopEditing(row.id, 'title')} />
                 : <div className="flex items-center gap-1">
                   <button type="button" data-cell={`${row.id}:title`} className="db-cell-button min-w-0 flex-1 truncate" disabled={!owner && !onOpenRow}
                     onClick={() => owner ? setEditing({ row: row.id, col: 'title' }) : undefined} onKeyDown={(event) => cellKeys(event, row)}>
@@ -178,7 +188,7 @@ export function PropertyValueView({ property, value }: { property: DatabasePrope
       const option = property.options.find((o) => o.id === value);
       return option ? <Chip option={option} /> : null;
     }
-    case 'date': { const date = value as { start: string; end: string | null }; return <span className="tabular-nums">{date.start}{date.end ? ` → ${date.end}` : ''}</span>; }
+    case 'date': { const date = value as { start: string; end: string | null }; return <span className="whitespace-nowrap tabular-nums">{date.start}{date.end ? ` → ${date.end}` : ''}</span>; }
     case 'number': return <span className="tabular-nums">{(value as number).toLocaleString('ko-KR')}</span>;
     case 'checkbox': return <span>{value ? '✓' : ''}</span>;
     default: return <span className="whitespace-pre-wrap break-words">{String(value)}</span>;
@@ -213,12 +223,12 @@ export function PropertyValueEditor({ property, value, onChange, readOnly, autoF
 }
 
 /** Commits on Enter or leaving; Escape drops the draft. */
-function TextInput({ label, initial, type = 'text', autoFocus = true, onCommit, onDone }: { label: string; initial: string; type?: string; autoFocus?: boolean; onCommit: (value: string) => void; onDone?: () => void }) {
+function TextInput({ label, initial, type = 'text', autoFocus = true, selectAll, onCommit, onDone }: { label: string; initial: string; type?: string; autoFocus?: boolean; selectAll?: boolean; onCommit: (value: string) => void; onDone?: () => void }) {
   const [draft, setDraft] = useState(initial);
   const cancelled = useRef(false);
   useEffect(() => setDraft(initial), [initial]);
   return <input aria-label={label} type={type} value={draft} autoFocus={autoFocus} className="field h-8 w-full" step={type === 'number' ? 'any' : undefined}
-    onChange={(event) => setDraft(event.target.value)}
+    onChange={(event) => setDraft(event.target.value)} onFocus={(event) => { if (selectAll) event.currentTarget.select(); }}
     onBlur={() => { if (!cancelled.current) onCommit(draft); cancelled.current = false; onDone?.(); }}
     onKeyDown={(event) => {
       if (event.nativeEvent.isComposing || event.keyCode === 229) return;
