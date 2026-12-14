@@ -6,7 +6,7 @@ import { join, posix } from 'node:path';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { Pool } from 'pg';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { apply, cleanTitle, parseCsv, plan, readList, report, ROOT_TITLE } from '../scripts/import-notion.js';
+import { apply, cleanTitle, ioTrace, parseCsv, plan, readList, report, ROOT_TITLE } from '../scripts/import-notion.js';
 import { matchRows } from '../scripts/notion-rows.js';
 import { createApp } from '../src/server/app.js';
 import { issuePat } from '../src/server/pats.js';
@@ -606,6 +606,132 @@ function tree(dir: string): string[] {
 
 /** A zip built by hand, so tests can make hostile or unusual archives: stored or deflate entries, data descriptors
  *  (sizes after the data, as streaming writers do), and zip64 records. */
+describe('YG-115 Notion import: rule R and the I/O gate', () => {
+  const MODERN = 'test/fixtures/notion-export-modern';
+  const id = (prefix: string, n: number) => `${prefix}${'0'.repeat(30 - String(n).length)}${n}`.padEnd(32, '0').slice(0, 32);
+  const A = 'a1000000000000000000000000000001';
+  const ALLOW = [A, 'a1000000000000000000000000000003', 'a1000000000000000000000000000004', 'd1000000000000000000000000000001'];
+  const traced = <T>(fn: () => T) => {
+    const seen: [string, string][] = []; ioTrace.log = (kind, rel) => seen.push([kind, rel]);
+    try { return { result: fn(), seen }; } finally { ioTrace.log = null; }
+  };
+  const copyModern = (target: string, drop: string[] = []) => {
+    cpSync(MODERN, target, { recursive: true });
+    for (const d of drop) rmSync(join(target, 'Workspace', d), { recursive: true, force: true });
+  };
+  const packModern = (target: string, drop: string[] = []) => {
+    const names = readdirSync(MODERN, { recursive: true, encoding: 'utf8' }).filter((n) => statSync(join(MODERN, n)).isFile() && !drop.some((d) => n.startsWith(`Workspace/${d}/`)));
+    mkdirSync(target);
+    // Alternate files between two parts: a page and its folder often land in different parts.
+    for (const part of [0, 1]) writeFileSync(join(target, `Export-x-Part-${part + 1}.zip`), zip(names.filter((_, i) => i % 2 === part).map((name) => ({ name, data: readFileSync(join(MODERN, name)) }))));
+  };
+
+  it('judges by the top-level page only: an id-less folder takes the id of its one same-named page', () => {
+    for (const make of [copyModern, packModern]) {
+      const source = join(work, `modern-${make.name}`); make(source);
+      const { result: p, seen } = traced(() => plan(source, { allowlist: ALLOW }));
+      // 루트 A and its child are kept; the first 동명 page is kept by its own id; nothing deeper is promoted.
+      expect(p.docs.map((d) => d.title).sort()).toEqual(['Workspace', '동명', '루트 A', '자식'].sort());
+      // "동명/" has two pages of its name and "고아 폴더/" none: neither can be judged.
+      expect(p.undecidable).toBe(2);
+      expect(report(p)).toContain('판정 불가 폴더 2');
+      const read = seen.filter(([kind]) => kind !== 'list').map(([, rel]) => rel);
+      expect(read.filter((rel) => /루트 B|무ID|동명\/|고아|DEEP|secret|loose/.test(rel))).toEqual([]);
+      expect(report(p)).not.toMatch(/루트 B|무ID|누구|안쪽|깊은|고아|secret|loose/);
+      p.cleanup();
+    }
+  });
+
+  it('refuses --apply while a folder cannot be judged, and imports the modern layout once it can', async () => {
+    const blocked = join(work, 'blocked'); copyModern(blocked);
+    await expect(run(plan(blocked, { allowlist: ALLOW }), 'unused')).rejects.toThrow('판정할 수 없는 폴더가 2개');
+    const shapes = [];
+    for (const make of [copyModern, packModern]) {
+      const source = join(work, `ok-${make.name}`); make(source, ['동명', '고아 폴더']);
+      const p = plan(source, { allowlist: ALLOW });
+      expect(p.undecidable).toBe(0);
+      const me = await owner();
+      await run(p, me.token, join(work, `state-${make.name}`)); p.cleanup();
+      const docs = await documentsOf(me.id);
+      const child = docs.find((d) => d.title === '자식')!; const root = docs.find((d) => d.title === '루트 A')!;
+      expect(child.parent_id).toBe(root.id);
+      expect(root.body).toContain(`[자식](#document-${child.id})`);
+      expect(root.body).toMatch(/!\[그림\]\(\/files\/[0-9a-f-]{36}\)/);
+      expect(child.body).toMatch(/\[보고서\]\(\/files\/[0-9a-f-]{36}\)/);
+      expect(docs.map((d) => `${d.title}\n${d.body}`).join('\n')).not.toMatch(/DEEP|INSIDE|WHO|루트 B|무ID/);
+      shapes.push(await shape(me.id));
+    }
+    expect(shapes[1]).toEqual(shapes[0]);
+  });
+
+  it('fuzz: reads only what rule R keeps, across random folders, parts, inner zips, id-less and nested ids', () => {
+    let seed = 0x5eed;
+    const rand = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    const pick = <T>(items: T[]) => items[Math.floor(rand() * items.length)]!;
+    const png = readFileSync(join(MODERN, 'Workspace/루트 A/그림.png'));
+    const coverage = { reads: 0, unsure: 0, brokenKept: 0, dropped: 0 };
+    for (let round = 0; round < 60; round++) {
+      let serial = 0; const hex = () => (++serial).toString(16).padStart(8, '0') + (round + 1).toString(16).padStart(24, 'f');
+      const files: { name: string; data: string | Buffer; keep: boolean }[] = [];
+      const allow = new Set<string>(); let unsure = 0;
+      const wrap = rand() < 0.6 ? 'W/' : '';
+      // A page's folder content: attachments, a child page, an inner zip, sometimes a broken zip.
+      // `wrapper`: the folder is a wrapper right under the root, so its child page is itself a top-level page.
+      const fill = (dir: string, keep: boolean, wrapper = false) => {
+        const childId = hex(); if (rand() < 0.4) allow.add(childId); // a deep allowlisted id must not promote anything
+        const childKeep = wrapper ? allow.has(childId) : keep;
+        files.push({ name: `${dir}/자식 ${childId}.md`, data: `# 자식\n`, keep: childKeep });
+        files.push({ name: `${dir}/${pick(['그림.png', '첨부.png'])}`, data: png, keep });
+        if (rand() < 0.5) files.push({ name: `${dir}/자식/깊은.png`, data: png, keep: childKeep });
+        if (rand() < 0.4) files.push({ name: `${dir}/inner.zip`, data: zip([{ name: `속 ${hex()}.md`, data: '# 속\n' }, { name: 'img.png', data: png }]), keep });
+        if (rand() < 0.2) files.push({ name: `${dir}/bad.zip`, data: 'not a zip', keep });
+      };
+      for (let r = 0, n = 1 + Math.floor(rand() * 4); r < n; r++) {
+        const title = `p${round}x${r}`; const rid = hex(); const allowed = rand() < 0.5; if (allowed) allow.add(rid);
+        switch (pick(['new', 'old', 'idless', 'orphan', 'twins', 'loose', 'stray-zip'])) {
+          case 'new': files.push({ name: `${wrap}${title} ${rid}.md`, data: `# ${title}\n`, keep: allowed }); fill(`${wrap}${title}`, allowed); break;
+          case 'old': files.push({ name: `${wrap}${title} ${rid}.md`, data: `# ${title}\n`, keep: allowed }); fill(`${wrap}${title} ${rid}`, allowed); break;
+          case 'idless': files.push({ name: `${wrap}${title}.md`, data: `# ${title}\n`, keep: false }); fill(`${wrap}${title}`, false); break;
+          // Under a wrapper it cannot be judged; right under the root it is a wrapper itself.
+          case 'orphan': if (wrap) { unsure++; fill(`${wrap}${title}`, false); } else fill(title, false, true); break;
+          case 'twins': {
+            const other = hex(); if (rand() < 0.5) allow.add(other); unsure++;
+            files.push({ name: `${wrap}${title} ${rid}.md`, data: `# ${title}\n`, keep: allowed });
+            files.push({ name: `${wrap}${title} ${other}.md`, data: `# ${title}\n`, keep: allow.has(other) });
+            fill(`${wrap}${title}`, false); break;
+          }
+          case 'loose': files.push({ name: `${wrap}${title}.png`, data: png, keep: false }); break;
+          case 'stray-zip': files.push({ name: `${wrap}${title}.zip`, data: zip([{ name: `${title} ${rid}.md`, data: '# 숨김\n' }]), keep: false }); break;
+        }
+      }
+      // Each top-level file goes to disk or to one of two parts at random.
+      const source = join(work, `fuzz-${round}`); mkdirSync(source);
+      const parts: { name: string; data: string | Buffer }[][] = [[], []];
+      for (const f of files) {
+        const where = rand();
+        if (where < 0.4) { mkdirSync(join(source, posix.dirname(f.name)), { recursive: true }); writeFileSync(join(source, f.name), f.data); }
+        else parts[where < 0.7 ? 0 : 1]!.push(f);
+      }
+      parts.forEach((entries, i) => { if (entries.length) writeFileSync(join(source, `Export-${round}-Part-${i + 1}.zip`), zip(entries)); });
+      const keep = new Set(files.filter((f) => f.keep).map((f) => f.name));
+      const kept = (rel: string) => keep.has(rel) || [...keep].some((k) => k.endsWith('.zip') && rel.startsWith(posix.dirname(k) + '/') && !files.some((f) => f.name === rel && !f.keep));
+      const { result: p, seen } = traced(() => plan(source, { allowlist: [...allow] }));
+      for (const [kind, rel] of seen) {
+        if (kind === 'list' && /^Export-\d+-Part-\d\.zip$/.test(rel)) continue;
+        expect(kept(rel), `round ${round}: ${kind} ${rel}`).toBe(true);
+      }
+      expect(p.undecidable, `round ${round}`).toBe(unsure);
+      coverage.reads += seen.filter(([kind]) => kind !== 'list').length; coverage.unsure += unsure;
+      coverage.brokenKept += p.zips.length; coverage.dropped += files.filter((f) => !f.keep).length;
+      // A broken zip is an error only where it is kept; elsewhere it is never opened.
+      expect(p.zips.length, `round ${round}`).toBe(files.filter((f) => f.keep && f.name.endsWith('bad.zip')).length);
+      p.cleanup();
+    }
+    // The cases above were really exercised, not skipped.
+    for (const [what, n] of Object.entries(coverage)) expect(n, what).toBeGreaterThan(0);
+  });
+});
+
 function zip(entries: { name: string; data?: string | Buffer; symlink?: string; deflate?: boolean; descriptor?: boolean }[], options: { zip64?: boolean } = {}): Buffer {
   const parts: Buffer[] = []; const centrals: Buffer[] = []; let offset = 0;
   const date = ((2024 - 1980) << 9) | (1 << 5) | 1;
