@@ -379,6 +379,32 @@ describe('YG-115 Notion import: nested zips', () => {
     broken.cleanup();
   });
 
+  it('drops an excluded CSV row everywhere: table, row page and its files, for folder and part zip alike', async () => {
+    const ROW = '3a2b3c4d5e6f40718293a4b5c6d7e8f3';
+    const fixture = 'test/fixtures/notion-export-sample';
+    const packed = join(work, 'packed'); mkdirSync(packed);
+    const names = readdirSync(fixture, { recursive: true, encoding: 'utf8' }).filter((name) => statSync(join(fixture, name)).isFile());
+    writeFileSync(join(packed, 'Part-1.zip'), zip(names.map((name) => ({ name, data: readFileSync(join(fixture, name)) })), {}));
+    const results = [];
+    for (const source of [fixture, packed]) {
+      const p = plan(source, { exclude: [OTHER, ROW] });
+      expect(p.excluded).toEqual({ '제외 규칙': 2 });
+      expect(report(p)).not.toMatch(/첫 회의|diagram/);
+      const me = await owner();
+      await run(p, me.token, join(work, `state-${results.length}`));
+      p.cleanup();
+      const docs = await documentsOf(me.id);
+      const db = docs.find((d) => d.title === '회의록 DB')!;
+      expect(docs.some((d) => d.title === '첫 회의')).toBe(false);
+      expect(db.body).not.toMatch(/첫 회의|쉼표|완료/);
+      expect(db.body.split('\n').filter((line) => line.startsWith('| [')).length).toBe(2); // 둘째 회의, 제목 없음
+      const files = (await pool.query('SELECT f.mime FROM document_files f WHERE f.owner_id = $1', [me.id])).rows;
+      expect(files.map((f) => f.mime).sort()).toEqual(['application/pdf', 'image/png']); // the row's diagram.png is not uploaded
+      results.push(await shape(me.id));
+    }
+    expect(results[1]).toEqual(results[0]);
+  });
+
   it('counts excluded roots the same whether they come as folders or inside a part zip', () => {
     // Same two roots, once on disk and once packed in one part zip: one allowed, one not.
     const pages = [

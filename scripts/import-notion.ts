@@ -115,18 +115,14 @@ export function plan(input: string, options: Filters = {}) {
   const oversized = new Map<string, number>();
   try {
     for (let round = 0; ; round++) {
-      const p = planOnce(input, options, overlays, oversized);
+      const p = planOnce(input, options, overlays, oversized, skipped);
       let todo = p.zips.filter((z) => !tried.has(z.abs));
       if (!todo.length || round === 10) {
         for (const z of todo) failed.push({ where: z.rel, what: 'zip', reason: 'zip 중첩이 너무 깊음' });
+        // A page left unread inside a zip must have stayed excluded; importing it would mean an empty page.
+        if (p.docs.some((d) => d.md?.abs === '' || d.csv?.abs === '')) throw new Error('zip 안에서 건너뛴 페이지가 가져올 대상에 남았습니다. 제외 규칙을 확인하세요.');
         // Judged against the final tree: a page found in a later zip may have excluded an earlier one.
-        // Pages skipped inside zips never became nodes; count each excluded page once, like the ones on disk.
-        const units = new Map<string, string>();
-        for (const rel of skipped) { const rule = p.nameRule(rel); if (rule) units.set(rule.unit, rule.why); }
-        const covered = (unit: string) => [...p.excludedKeys, ...units.keys()].some((key) => key !== unit && unit.startsWith(key + '/')) || p.excludedKeys.has(unit);
-        const excluded = { ...p.excluded };
-        for (const [unit, why] of units) if (!covered(unit)) excluded[why] = (excluded[why] ?? 0) + 1;
-        return { ...p, excluded, zips: failed.filter((f) => !p.isExcluded(f.where)).map((f) => ({ ...f, where: maskIds(f.where) })), temp, cleanup };
+        return { ...p, zips: failed.filter((f) => !p.isExcluded(f.where)).map((f) => ({ ...f, where: maskIds(f.where) })), temp, cleanup };
       }
       // Shallowest first: multi-part zips at the top may hold the pages that decide whether a deeper zip is excluded.
       const depth = (rel: string) => rel.split('/').length;
@@ -142,7 +138,7 @@ export function plan(input: string, options: Filters = {}) {
         // Only entries outside excluded pages are written; the rest are read from the zip's index and skipped.
         const keep = (name: string) => {
           const rel = posix.join(at, name);
-          if (!p.isExcluded(rel)) return true;
+          if (!p.isRuledOut(rel)) return true;
           if (/\.(md|csv)$/i.test(name)) skipped.add(rel);
           return false;
         };
@@ -153,8 +149,16 @@ export function plan(input: string, options: Filters = {}) {
   } catch (error) { cleanup(); throw error; }
 }
 
-function planOnce(input: string, options: Filters, overlays: { abs: string; rel: string }[], oversized = new Map<string, number>()) {
+function planOnce(input: string, options: Filters, overlays: { abs: string; rel: string }[], oversized = new Map<string, number>(), skipped = new Set<string>()) {
   const { root, files, dirs, zips, rejected, clashes } = walk(input, overlays);
+  // Pages left inside a zip because they are excluded still take their place in the tree, unread, so a folder and a
+  // part zip give the same tree: the same exclusions, counts, and CSV row matches.
+  const addDir = (rel: string) => {
+    if (dirs.has(rel)) return;
+    const parent = posix.dirname(rel) === '.' ? '' : posix.dirname(rel);
+    addDir(parent); dirs.get(parent)!.push(rel); dirs.set(rel, []);
+  };
+  for (const rel of skipped) if (!files.has(rel)) { addDir(posix.dirname(rel) === '.' ? '' : posix.dirname(rel)); files.set(rel, { rel, abs: '', size: 0 }); }
   // Oversized zip entries were never extracted: they exist for the report only. fileVerdict refuses them on size alone
   // (or on type) before anything is read, so their empty `abs` is never opened.
   for (const [rel, size] of oversized) if (!files.has(rel)) files.set(rel, { rel, abs: '', size });
@@ -184,10 +188,10 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
       else if (node.title !== raw) titleIssues.push({ where: node.key, what: raw.slice(0, 60), reason: `${MAX_TITLE}자로 자름`, node });
     };
     for (const node of nodes.values()) {
-      if (node.md) node.rawTitle = readFileSync(node.md.abs, 'utf8').replace(/^﻿/, '').match(/^# (.*)/)?.[1] ?? node.rawTitle;
+      if (node.md?.abs) node.rawTitle = readFileSync(node.md.abs, 'utf8').replace(/^﻿/, '').match(/^# (.*)/)?.[1] ?? node.rawTitle;
       node.title = cleanTitle(node.rawTitle);
       checkTitle(node);
-      if (node.csv) { addRows(node); node.children.filter((c) => c.kind === 'row').forEach(checkTitle); }
+      if (node.csv?.abs) { addRows(node); node.children.filter((c) => c.kind === 'row').forEach(checkTitle); }
     }
     return [...nodes.values()].sort((a, b) => a.title.localeCompare(b.title, 'ko') || a.key.localeCompare(b.key));
   };
@@ -241,6 +245,9 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   const excludedDirs = [...excluded.keys()].map((n) => n.key + '/');
   const excludedEntries = new Set([...excluded.keys()].flatMap((n) => [n.key, n.md?.rel, n.csv?.rel, n.key + '.csv']));
   const isExcluded = (rel: string) => excludedEntries.has(rel) || excludedDirs.some((dir) => rel.startsWith(dir)) || !!nameRule(rel);
+  // Excluded by a rule, not merely an empty folder (which a later zip may fill): decides what stays inside a zip.
+  const ruledOut = [...excluded].filter(([, why]) => why !== '빈 폴더').map(([n]) => n.key);
+  const isRuledOut = (rel: string) => !!nameRule(rel) || ruledOut.some((key) => rel === key || rel.startsWith(key + '/') || rel === `${key}.md` || rel === `${key}.csv` || rel === `${key}_all.csv`);
 
   const nodeByRel = new Map<string, Node>(); const byHash = new Map<string, Node | null>();
   for (const n of all) {
@@ -320,7 +327,7 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   }
   const referenced = new Set([...fileRefs.values()].map((f) => f.rel));
   return {
-    root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist, clashes, isExcluded, nameRule, excludedKeys: new Set([...excluded.keys()].map((n) => n.key)),
+    root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist, clashes, isExcluded, isRuledOut,
     rejected: rejected.filter((r) => !isExcluded(r.where)),
     titleIssues: titleIssues.filter((t) => !excluded.has(t.node!)),
     zips: zips.filter((z) => !isExcluded(z.rel)),
@@ -354,8 +361,10 @@ function table(db: Node, id: (n: Node) => string | null): string {
   const rows = (db as Node & { rows?: [string[], Node][] }).rows ?? [];
   const lines = [`| ${header.map(cell).join(' | ')} |`, `| ${header.map(() => '---').join(' | ')} |`];
   for (const [cells, node] of rows) {
+    // An excluded row leaves no trace in the table either: not its title, not its properties.
     const target = id(node);
-    const first = target ? `[${cell(node.title).replace(/[[\]]/g, '\\$&')}](#document-${target})` : cell(cells[0] ?? '');
+    if (!target) continue;
+    const first = `[${cell(node.title).replace(/[[\]]/g, '\\$&')}](#document-${target})`;
     lines.push(`| ${[first, ...header.slice(1).map((_, j) => cell(cells[j + 1] ?? ''))].join(' | ')} |`);
   }
   return lines.join('\n') + '\n';
