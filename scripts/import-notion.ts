@@ -148,6 +148,7 @@ function walk(inputDir: string, overlays: { abs: string; rel: string }[], judge:
   if (!fromExport.stat('', root, null).isDirectory()) throw new Error('입력은 Notion export zip을 푼 폴더여야 합니다. zip 파일이면 먼저 압축을 푸세요.');
   const files = new Map<string, Entry>(); const dirs = new Map<string, string[]>([['', []]]);
   const zips: Entry[] = []; const rejected: Issue[] = []; const seen = new Set([root]); let clashes = 0;
+  const links: { rel: string; abs: string; base: string; baseRel: string }[] = [];
   // `base`: the folder links must stay in (the export, or an extracted zip), and `baseRel` its path in the export.
   const visit = (absDir: string, relDir: string, base: string, baseRel: string) => {
     // macOS unzip leftovers: AppleDouble `._x.md` files would otherwise turn into garbage pages.
@@ -157,35 +158,12 @@ function walk(inputDir: string, overlays: { abs: string; rel: string }[], judge:
     for (const e of entries) names.add(posix.join(relDir, e.name.normalize('NFC')) + (e.isDirectory() ? '/' : ''));
     for (const e of entries) {
       const rel = posix.join(relDir, e.name.normalize('NFC'));
-      let abs = join(absDir, e.name); let isDir = e.isDirectory(); let size: number | undefined;
+      const abs = join(absDir, e.name); const isDir = e.isDirectory();
       const placeholder = () => { if (PAGE_FILE.test(rel) && !files.has(rel)) files.set(rel, { rel, abs: '', size: 0 }); };
-      let target: string | undefined;
       if (e.isSymbolicLink()) {
-        // Judged before it is followed: the link's own path, then where its text points, then where it really ends up
-        // (links may chain). Each must be inside the export and kept by rule R; nothing is touched before that.
-        // Judged as files: folder links are not followed (below).
-        if (judge(rel)) { placeholder(); continue; }
-        const refuse = (reason: string) => { rejected.push({ where: rel, what: 'symlink', reason }); };
-        const toRel = (absPath: string) => posix.join(baseRel, posix.relative(base, absPath));
-        // Hop by hop, never resolving more than one link at a time: each hop's path is judged before it is looked at,
-        // and every folder on the way must be a plain folder (folder links are not followed).
-        let at = abs; let found: { abs: string; size: number } | null = null; let why = '';
-        for (let hop = 0; hop < 8 && !found && !why; hop++) {
-          const text = fromExport.readlink(hop ? toRel(at) : rel, at, null);
-          const next = resolvePath(posix.dirname(at), text);
-          if (posix.isAbsolute(text) || !inside(base, next)) { why = '입력 폴더 밖'; break; }
-          if (judge(toRel(next))) { why = '제외된 경로를 가리킴'; break; }
-          const folders = posix.relative(base, posix.dirname(next)).split('/').filter(Boolean);
-          if (folders.some((_, k) => { const dir = join(base, ...folders.slice(0, k + 1)); return fromExport.lstat(toRel(dir), dir, null).isSymbolicLink(); })) { why = '폴더 symlink 는 따라가지 않음'; break; }
-          let stat;
-          try { stat = fromExport.lstat(toRel(next), next, null); } catch { why = '대상 없음'; break; }
-          if (stat.isSymbolicLink()) { at = next; continue; }
-          if (stat.isDirectory()) why = '폴더 symlink 는 따라가지 않음';
-          else if (stat.isFile()) found = { abs: next, size: stat.size };
-          else why = '대상 없음';
-        }
-        if (!found) { refuse(why || '순환 symlink'); continue; }
-        target = toRel(found.abs); abs = found.abs; size = found.size;
+        // Judged as a file (folder links are not followed) and followed only after the walk, below.
+        if (judge(rel)) placeholder(); else links.push({ rel, abs, base, baseRel });
+        continue;
       } else if (!isDir && !e.isFile()) continue;
       if (isDir) {
         if (judge(rel + '/')) continue;
@@ -196,14 +174,37 @@ function walk(inputDir: string, overlays: { abs: string; rel: string }[], judge:
         continue;
       }
       if (judge(rel)) { placeholder(); continue; }
-      size ??= fromExport.stat(rel, abs, null).size;
+      const size = fromExport.stat(rel, abs, null).size;
       if (ext(rel) === '.zip') zips.push({ rel, abs, size });
       else if (files.has(rel) && files.get(rel)!.abs) clashes++;
-      else files.set(rel, { rel, abs, size, target });
+      else files.set(rel, { rel, abs, size });
     }
   };
   visit(root, '', root, '');
   for (const overlay of overlays) visit(overlay.abs, overlay.rel, overlay.abs, overlay.rel);
+  // Links last, once every kept folder is listed: a target is judged with all its folders' names known, whatever
+  // order the folders came in. Hop by hop, each judged before it is read, and a target is only ever a file the walk
+  // itself listed in plain kept folders, so following a link touches nothing the walk did not.
+  const linkAt = new Map(links.map((link) => [link.rel, link]));
+  for (const link of links) {
+    const toRel = (absPath: string) => posix.join(link.baseRel, posix.relative(link.base, absPath)).normalize('NFC');
+    let at = link; let found: Entry | undefined; let why = '';
+    for (let hop = 0; hop < 8 && !found && !why; hop++) {
+      const text = fromExport.readlink(at.rel, at.abs, null);
+      const next = resolvePath(posix.dirname(at.abs), text);
+      if (posix.isAbsolute(text) || !inside(link.base, next)) { why = '입력 폴더 밖'; break; }
+      const nextRel = toRel(next);
+      if (judge(nextRel)) { why = '제외된 경로를 가리킴'; break; }
+      const parent = posix.dirname(nextRel) === '.' ? '' : posix.dirname(nextRel);
+      if (!dirs.has(parent)) why = '대상 없음 또는 폴더 symlink';
+      else if (linkAt.has(nextRel)) at = linkAt.get(nextRel)!;
+      else if (files.get(nextRel)?.abs) found = files.get(nextRel);
+      else why = dirs.has(nextRel) ? '폴더 symlink 는 따라가지 않음' : '대상 없음';
+    }
+    if (!found || ext(link.rel) === '.zip') { rejected.push({ where: link.rel, what: 'symlink', reason: why || (found ? 'zip symlink' : '순환 symlink') }); continue; }
+    if (files.get(link.rel)?.abs) clashes++;
+    else files.set(link.rel, { rel: link.rel, abs: found.abs, size: found.size, target: found.rel });
+  }
   return { root, files, dirs, zips, rejected, clashes };
 }
 

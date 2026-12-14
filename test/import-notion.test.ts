@@ -712,6 +712,25 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
     } finally { chmodSync(join(source, 'Workspace', '루트 B'), 0o755); }
   });
 
+  it('follows a link between two kept pages the same way whichever folder is walked first', () => {
+    const [from, mid, child] = ['a1', 'b2', 'c3'].map((k) => k.repeat(16));
+    for (const name of ['Alpha', 'Zulu']) {
+      const source = join(work, `order-${name}`); const ws = join(source, 'Workspace');
+      mkdirSync(join(ws, name), { recursive: true }); mkdirSync(join(ws, 'Middle', 'Child'), { recursive: true });
+      writeFileSync(join(ws, `${name} ${from}.md`), `# ${name}\n\n[f](${name}/link.pdf)\n`);
+      writeFileSync(join(ws, `Middle ${mid}.md`), '# Middle\n');
+      writeFileSync(join(ws, 'Middle', `Child ${child}.md`), '# Child\n');
+      writeFileSync(join(ws, 'Middle', 'Child', 'source.pdf'), '%PDF-1.4\n');
+      symlinkSync('../Middle/Child/source.pdf', join(ws, name, 'link.pdf'));
+      const p = plan(source, { allowlist: [from, mid] });
+      expect(p.rejected, name).toEqual([]);
+      const ref = [...p.fileRefs.values()].find((f) => f.rel === `Workspace/${name}/link.pdf`);
+      expect(ref, name).toBeDefined();
+      expect(p.bytes(ref!).equals(readFileSync(join(ws, 'Middle', 'Child', 'source.pdf'))), name).toBe(true);
+      p.cleanup();
+    }
+  });
+
   it('keeps file system access in notion-io.ts, and every read of the export behind gate()', () => {
     const script = readFileSync('scripts/import-notion.ts', 'utf8');
     expect(script).not.toMatch(/from 'node:fs'|require\('node:fs'\)|from 'fs'/);
@@ -720,7 +739,7 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
     const io = readFileSync('scripts/notion-io.ts', 'utf8');
     const door = io.slice(io.indexOf('export const input = {'), io.indexOf('\nfunction readZip'));
     const methods = door.split('\n').filter((line) => /^  \w+: \(/.test(line));
-    expect(methods.length).toBe(9);
+    expect(methods.length).toBe(8);
     for (const line of methods) expect(door.slice(door.indexOf(line)).split('\n').slice(0, 2).join('\n')).toMatch(/gate\('/);
   });
 
@@ -729,7 +748,7 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
     const rand = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
     const pick = <T>(items: T[]) => items[Math.floor(rand() * items.length)]!;
     const png = readFileSync(join(MODERN, 'Workspace/루트 A/그림.png'));
-    const coverage = { reads: 0, unsure: 0, brokenKept: 0, dropped: 0 };
+    const coverage = { reads: 0, unsure: 0, brokenKept: 0, dropped: 0, linked: 0, linkRefused: 0, deepLinked: 0 };
     for (let round = 0; round < 60; round++) {
       let serial = 0; const hex = () => (++serial).toString(16).padStart(8, '0') + (round + 1).toString(16).padStart(24, 'f');
       // `keep`: kept under the allowlist; `owners`: the page ids the file belongs to, for --exclude.
@@ -780,11 +799,30 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
       }
       // Each top-level file goes to disk or to one of two parts at random.
       const source = join(work, `fuzz-${round}`); mkdirSync(source);
-      const parts: { name: string; data: string | Buffer }[][] = [[], []];
-      for (const f of files) {
-        const where = rand();
-        if (where < 0.4) { mkdirSync(join(source, posix.dirname(f.name)), { recursive: true }); writeFileSync(join(source, f.name), f.data); }
-        else parts[where < 0.7 ? 0 : 1]!.push(f);
+      const parts: { name: string; data: string | Buffer }[][] = [[], []]; const onDisk: typeof files = [];
+      const where = files.map(() => rand());
+      // A deep attachment on disk takes its folder's page along: the folder's id is then known only once the walk
+      // reaches it, which is what a link from an earlier folder must wait for.
+      files.forEach((f, i) => {
+        if (where[i]! >= 0.4 || !f.name.endsWith('/자식/깊은.png')) return;
+        const page = files.findIndex((g) => g.name.startsWith(posix.dirname(posix.dirname(f.name)) + '/자식 ') && g.name.endsWith('.md'));
+        if (page >= 0) where[page] = 0;
+      });
+      files.forEach((f, i) => {
+        if (where[i]! < 0.4) { mkdirSync(join(source, posix.dirname(f.name)), { recursive: true }); writeFileSync(join(source, f.name), f.data); onDisk.push(f); }
+        else parts[where[i]! < 0.7 ? 0 : 1]!.push(f);
+      });
+      // Links between attachments on disk, either way round: the target is often in a folder walked after the link.
+      const pngs = onDisk.filter((f) => f.name.endsWith('.png') && f.name.includes('/'));
+      const links: { name: string; from: (typeof files)[number]; to: (typeof files)[number] }[] = [];
+      const deep = pngs.filter((f) => f.name.endsWith('/자식/깊은.png'));
+      for (let k = 0; k < 3 && pngs.length > 1; k++) {
+        // Mostly a deep target, linked from a folder the walk reaches first.
+        const to = deep.length && rand() < 0.7 ? pick(deep) : pick(pngs);
+        const earlier = pngs.filter((f) => f.name < to.name);
+        const from = earlier.length && rand() < 0.7 ? pick(earlier) : pick(pngs); if (from === to) continue;
+        const name = posix.join(posix.dirname(from.name), `링크${k}.png`);
+        symlinkSync(posix.relative(posix.dirname(from.name), to.name), join(source, name)); links.push({ name, from, to });
       }
       parts.forEach((entries, i) => { if (entries.length) writeFileSync(join(source, `Export-${round}-Part-${i + 1}.zip`), zip(entries)); });
       // --exclude some page ids (top-level or child, inherited by id-less folders too); a third of the rounds have no
@@ -796,6 +834,7 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
       const unsure = withAllowlist ? unsureBy.filter((by) => !by.some((o) => exclude.includes(o))).length : 0;
       const keep = new Set(files.filter((f) => f.keep).map((f) => f.name));
       for (const e of entries) if (keep.has(e.zip) && !e.owners.some((o) => exclude.includes(o))) keep.add(e.name);
+      for (const link of links) if (link.from.keep) keep.add(link.name); // read as itself; its target is judged apart
       const kept = (rel: string) => keep.has(rel);
       const { result: p, seen } = traced(() => plan(source, { exclude, allowlist: withAllowlist ? [...allow] : undefined }));
       // A folder may be listed when it is the root, a wrapper, or holds something kept.
@@ -808,6 +847,14 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
         expect(kept(rel), `round ${round}: ${kind} ${rel}`).toBe(true);
       }
       expect(p.undecidable, `round ${round}`).toBe(unsure);
+      // A kept link is followed exactly when its target is kept too, whichever folder the walk reached first. (A link
+      // left in a folder pruned for holding no pages is not reported either way.)
+      const refused = new Set(p.rejected.map((r) => r.where));
+      for (const link of links.filter((l) => l.from.keep && !p.isExcluded(l.name))) {
+        expect(refused.has(link.name), `round ${round}: ${link.name} -> ${link.to.name}`).toBe(!link.to.keep);
+        if (link.to.keep) coverage.linked++; else coverage.linkRefused++;
+        if (link.to.keep && link.to.name.endsWith('/자식/깊은.png') && link.from.name < link.to.name) coverage.deepLinked++;
+      }
       coverage.reads += seen.filter(([kind]) => kind !== 'list').length; coverage.unsure += unsure;
       coverage.brokenKept += p.zips.length; coverage.dropped += files.filter((f) => !f.keep).length;
       // A broken zip is an error only where it is kept (and not under a folder pruned for holding no pages); elsewhere
