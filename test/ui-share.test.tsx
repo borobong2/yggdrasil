@@ -7,7 +7,7 @@ import type { Document, SharedDocument } from '../src/contracts/items';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const token = 'T'.repeat(32);
-const view = (changes: Partial<SharedDocument> = {}): SharedDocument => ({ id: 'page', rootId: 'root', title: 'Shared page', icon: '📘', format: 'markdown',
+const view = (changes: Partial<SharedDocument> = {}): SharedDocument => ({ id: 'page', rootId: 'root', title: 'Shared page', icon: '📘', format: 'markdown', databaseId: null,
   body: '# Heading\n\n- [x] done @Ship it\n\n| a |\n| --- |\n| cell |\n\n<details>\n<summary>More</summary>\n\nhidden text\n</details>',
   path: [{ id: 'root', title: 'Root', icon: null }], children: [{ id: 'kid', title: 'Kid', icon: null }], ...changes });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); history.replaceState(null, '', '/'); });
@@ -45,7 +45,7 @@ it('says so when the link is gone', async () => {
 });
 
 it('turns sharing on, copies the link and turns it off', async () => {
-  const page: Document = { id: '00000000-0000-4000-8000-000000000001', title: 'Parent', body: '', format: 'markdown', parentId: null, position: 0, archivedAt: null, icon: null, shareToken: null, createdAt: '2026-10-01Z', updatedAt: '2026-10-01Z' };
+  const page: Document = { id: '00000000-0000-4000-8000-000000000001', title: 'Parent', body: '', format: 'markdown', parentId: null, position: 0, archivedAt: null, icon: null, shareToken: null, databaseId: null, createdAt: '2026-10-01Z', updatedAt: '2026-10-01Z' };
   const fetcher = vi.fn(async (path: string, init?: RequestInit) => path.endsWith('/share') ? json({ ...page, shareToken: init?.method === 'POST' ? token : null })
     : json(path === '/api/documents' ? [page] : []));
   const writeText = vi.fn(async () => {});
@@ -65,7 +65,7 @@ it('turns sharing on, copies the link and turns it off', async () => {
 });
 
 it('turns sharing off even when autosave is failing, and reports a failed unshare', async () => {
-  const page: Document = { id: '00000000-0000-4000-8000-000000000001', title: 'Parent', body: '', format: 'markdown', parentId: null, position: 0, archivedAt: null, icon: null, shareToken: token, createdAt: '2026-10-01Z', updatedAt: '2026-10-01Z' };
+  const page: Document = { id: '00000000-0000-4000-8000-000000000001', title: 'Parent', body: '', format: 'markdown', parentId: null, position: 0, archivedAt: null, icon: null, shareToken: token, databaseId: null, createdAt: '2026-10-01Z', updatedAt: '2026-10-01Z' };
   let offline = true;
   const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
     if (init?.method === 'PATCH') return json({}, 500);

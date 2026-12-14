@@ -71,7 +71,7 @@ describe('public share links', () => {
 
     const view = await (await app.request(`/api/share/${token}/${grandchild.id}`)).json();
     expect(view).toEqual({ id: grandchild.id, rootId: root.id, title: 'Grandchild', icon: null, format: 'markdown', body: 'deep',
-      path: [{ id: root.id, title: 'Root', icon: null }, { id: child.id, title: 'Child', icon: null }], children: [] });
+      path: [{ id: root.id, title: 'Root', icon: null }, { id: child.id, title: 'Child', icon: null }], children: [], databaseId: null });
     expect((await (await app.request(`/api/share/${token}`)).json())).toMatchObject({ id: root.id, path: [], children: [{ id: child.id, title: 'Child', icon: null }] });
 
     await post(`/api/documents/${child.id}/archive`);

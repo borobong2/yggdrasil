@@ -1,8 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { and, asc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, notExists, sql } from 'drizzle-orm';
 import type { Document, DocumentFormat, DocumentIssueLink } from '../contracts/items.js';
 import { getDb } from './db.js';
-import { appOwners, documentIssueLinks, documents, issues } from './schema.js';
+import { appOwners, databaseRows, documentIssueLinks, documents, issues } from './schema.js';
 import { NotFoundError } from './work.js';
 
 const db = getDb();
@@ -14,35 +14,37 @@ export async function createDocument(ownerId: string, title: string, body: strin
   if (parentId) await liveParent(ownerId, parentId);
   await db.insert(appOwners).values({ ownerId }).onConflictDoNothing();
   const [{ next }] = await db.select({ next: sql<number>`coalesce(max(${documents.position}), -1)::int + 1` }).from(documents).where(and(eq(documents.ownerId, ownerId), siblingsOf(parentId)));
-  return document((await db.insert(documents).values({ id: crypto.randomUUID(), ownerId, title, body, parentId, icon, format, position: next }).returning())[0]!);
+  return one((await db.insert(documents).values({ id: crypto.randomUUID(), ownerId, title, body, parentId, icon, format, position: next }).returning())[0]!);
 }
 
 /** Live pages in tree order; `archived` lists the trash instead. */
 export async function listDocuments(ownerId: string, archived = false): Promise<Document[]> {
-  return (await db.select().from(documents).where(and(eq(documents.ownerId, ownerId), archived ? isNotNull(documents.archivedAt) : isNull(documents.archivedAt)))
-    .orderBy(asc(documents.position), asc(documents.createdAt), asc(documents.id))).map(document);
+  return withDatabaseIds(await db.select().from(documents).where(and(eq(documents.ownerId, ownerId), archived ? isNotNull(documents.archivedAt) : isNull(documents.archivedAt)))
+    .orderBy(asc(documents.position), asc(documents.createdAt), asc(documents.id)));
 }
 
 /** Reparent and reorder: `index` is the slot among the new parent's live children (clamped). */
 export async function moveDocument(ownerId: string, id: string, parentId: string | null, index: number): Promise<Document> {
   const current = await documentRow(ownerId, id);
   if (current.archivedAt) throw new DocumentValidationError('Archived document');
+  await notRow(id);
   await validParent(ownerId, id, parentId);
-  return db.transaction(async (tx) => {
-    const siblings = (await tx.select({ id: documents.id }).from(documents).where(and(eq(documents.ownerId, ownerId), siblingsOf(parentId), isNull(documents.archivedAt)))
+  await db.transaction(async (tx) => {
+    // Database rows are hidden from the page tree, so the client's index counts pages only.
+    const siblings = (await tx.select({ id: documents.id }).from(documents).where(and(eq(documents.ownerId, ownerId), siblingsOf(parentId), isNull(documents.archivedAt), notExists(tx.select().from(databaseRows).where(eq(databaseRows.documentId, documents.id)))))
       .orderBy(asc(documents.position), asc(documents.createdAt), asc(documents.id)).for('update')).map((row) => row.id).filter((sibling) => sibling !== id);
     siblings.splice(Math.max(0, Math.min(index, siblings.length)), 0, id);
     for (const [position, sibling] of siblings.entries()) {
       await tx.update(documents).set(sibling === id ? { parentId, position, updatedAt: new Date() } : { position }).where(and(eq(documents.id, sibling), eq(documents.ownerId, ownerId)));
     }
-    return document((await tx.select().from(documents).where(eq(documents.id, id)))[0]!);
   });
+  return getDocument(ownerId, id);
 }
 
 /** Trash a page and every live descendant with one shared timestamp, so restore brings back exactly that batch. */
 export async function archiveDocument(ownerId: string, id: string): Promise<Document> {
   const current = await documentRow(ownerId, id);
-  if (current.archivedAt) return document(current);
+  if (current.archivedAt) return one(current);
   await db.execute(sql`
     WITH RECURSIVE tree AS (
       SELECT id FROM documents WHERE id = ${id} AND owner_id = ${ownerId}
@@ -54,7 +56,10 @@ export async function archiveDocument(ownerId: string, id: string): Promise<Docu
 /** Restore the batch trashed with this page; if its parent is still in the trash, it comes back at the top level. */
 export async function restoreDocument(ownerId: string, id: string): Promise<Document> {
   const current = await documentRow(ownerId, id);
-  if (!current.archivedAt) return document(current);
+  if (!current.archivedAt) return one(current);
+  const parent = current.parentId ? (await db.select().from(documents).where(eq(documents.id, current.parentId)))[0] : undefined;
+  // A row lives under its host page; restoring it to the top level would cut it from its database.
+  if (parent?.archivedAt && await rowDatabaseId(id)) throw new DocumentValidationError('Parent is archived');
   await db.transaction(async (tx) => {
     await tx.execute(sql`
       WITH RECURSIVE tree AS (
@@ -70,21 +75,21 @@ export async function restoreDocument(ownerId: string, id: string): Promise<Docu
   return getDocument(ownerId, id);
 }
 
-export async function getDocument(ownerId: string, id: string): Promise<Document> { return document(await documentRow(ownerId, id)); }
+export async function getDocument(ownerId: string, id: string): Promise<Document> { return one(await documentRow(ownerId, id)); }
 
 export async function updateDocument(ownerId: string, id: string, changes: Partial<{ title: string; body: string; format: DocumentFormat; parentId: string | null; icon: string | null }>): Promise<Document> {
   const current = await documentRow(ownerId, id);
   if (changes.format !== undefined) validFormat(changes.format);
-  if (changes.parentId !== undefined) await validParent(ownerId, id, changes.parentId);
+  if (changes.parentId !== undefined && changes.parentId !== current.parentId) { await notRow(id); await validParent(ownerId, id, changes.parentId); }
   const row = (await db.update(documents).set({ ...changes, updatedAt: new Date() }).where(and(eq(documents.id, current.id), eq(documents.ownerId, ownerId))).returning())[0]!;
-  return document(row);
+  return one(row);
 }
 
 /** Turning sharing on keeps an existing link; turning it off kills it for good. */
 export async function shareDocument(ownerId: string, id: string, shared: boolean): Promise<Document> {
   await documentRow(ownerId, id);
   const token = shared ? sql`coalesce(${documents.shareToken}, ${randomBytes(24).toString('base64url')})` : null;
-  return document((await db.update(documents).set({ shareToken: token }).where(and(eq(documents.id, id), eq(documents.ownerId, ownerId))).returning())[0]!);
+  return one((await db.update(documents).set({ shareToken: token }).where(and(eq(documents.id, id), eq(documents.ownerId, ownerId))).returning())[0]!);
 }
 
 export async function listIssueLinks(ownerId: string, documentId: string): Promise<DocumentIssueLink[]> {
@@ -109,9 +114,10 @@ export async function unlinkIssue(ownerId: string, documentId: string, issueId: 
 
 /** Live documents linked to one of the owner's issues (YG-33), in tree order. */
 export async function listIssueDocuments(ownerId: string, issueId: string): Promise<Document[]> {
-  return (await db.select({ doc: documents }).from(documentIssueLinks).innerJoin(documents, eq(documentIssueLinks.documentId, documents.id))
+  const rows = await db.select({ doc: documents }).from(documentIssueLinks).innerJoin(documents, eq(documentIssueLinks.documentId, documents.id))
     .where(and(eq(documentIssueLinks.issueId, issueId), eq(documents.ownerId, ownerId), isNull(documents.archivedAt)))
-    .orderBy(asc(documents.position), asc(documents.id))).map((row) => document(row.doc));
+    .orderBy(asc(documents.position), asc(documents.id));
+  return withDatabaseIds(rows.map((row) => row.doc));
 }
 
 async function validParent(ownerId: string, id: string, parentId: string | null) {
@@ -138,9 +144,20 @@ async function documentRow(ownerId: string, id: string) {
   return row[0];
 }
 
-function document(row: typeof documents.$inferSelect): Document {
-  return { id: row.id, title: row.title, body: row.body, format: row.format, parentId: row.parentId, position: row.position, archivedAt: row.archivedAt?.toISOString() ?? null, icon: row.icon, shareToken: row.shareToken, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() };
+function document(row: typeof documents.$inferSelect, databaseId: string | null): Document {
+  return { id: row.id, title: row.title, body: row.body, format: row.format, parentId: row.parentId, position: row.position, archivedAt: row.archivedAt?.toISOString() ?? null, icon: row.icon, shareToken: row.shareToken, databaseId, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() };
 }
+async function withDatabaseIds(rows: (typeof documents.$inferSelect)[]): Promise<Document[]> {
+  const links = rows.length ? await db.select().from(databaseRows).where(inArray(databaseRows.documentId, rows.map((row) => row.id))) : [];
+  const byId = new Map(links.map((link) => [link.documentId, link.databaseId]));
+  return rows.map((row) => document(row, byId.get(row.id) ?? null));
+}
+async function one(row: typeof documents.$inferSelect): Promise<Document> { return (await withDatabaseIds([row]))[0]!; }
+export async function rowDatabaseId(id: string): Promise<string | null> {
+  return (await db.select({ databaseId: databaseRows.databaseId }).from(databaseRows).where(eq(databaseRows.documentId, id)).limit(1))[0]?.databaseId ?? null;
+}
+/** A row stays under its host page: moving it would cut it from its database. */
+async function notRow(id: string) { if (await rowDatabaseId(id)) throw new DocumentValidationError('Database rows stay in their database'); }
 function linkFor(row: typeof documentIssueLinks.$inferSelect): DocumentIssueLink { return { documentId: row.documentId, issueId: row.issueId, createdAt: row.createdAt.toISOString() }; }
 
 function validFormat(format: unknown): asserts format is DocumentFormat {

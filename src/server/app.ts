@@ -21,6 +21,7 @@ import { registerBriefingRoutes } from './routes/briefing.js';
 import { registerReviewRoutes } from './routes/review.js';
 import { registerShareRoutes } from './routes/share.js';
 import { registerDocumentFileRoutes } from './routes/document-files.js';
+import { registerDatabaseRoutes } from './routes/databases.js';
 import { type FileStorage, storageFromEnv } from './storage.js';
 
 export function createApp(provider?: SuggestionProvider, deliveryPlanProvider?: DeliveryPlanProvider, storage: FileStorage | undefined = storageFromEnv()) {
@@ -37,6 +38,7 @@ export function createApp(provider?: SuggestionProvider, deliveryPlanProvider?: 
   registerPatRoutes(app);
   registerDocumentRoutes(app);
   registerDocumentFileRoutes(app, storage);
+  registerDatabaseRoutes(app);
   registerPlanningRoutes(app);
   registerBoardRoutes(app);
   registerTodoRoutes(app);
