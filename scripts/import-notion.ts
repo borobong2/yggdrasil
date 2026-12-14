@@ -590,6 +590,10 @@ export function readList(file: string, label: string): string[] {
   });
 }
 
+// The export's own location, cut from any error the CLI prints: errors show paths relative to it, ids masked.
+const inputPaths: string[] = [];
+export const maskError = (message: string) => maskIds(inputPaths.reduce((m, root) => m.split(root).join('<입력>'), message));
+
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     apply: { type: 'boolean', default: false }, 'dry-run': { type: 'boolean', default: false },
@@ -598,6 +602,7 @@ async function main() {
   } });
   const input = positionals[0];
   if (!input || positionals.length > 1 || values.apply && values['dry-run']) throw new Error('사용법: tsx scripts/import-notion.ts <export 폴더> [--dry-run | --apply] [--exclude <제목|id>] [--exclude-file f] [--root-allowlist f] [--state-dir d] [--new-root]');
+  inputPaths.push(...new Set([realPathOf(input), resolvePath(input)]));
   // Ctrl+C still runs the exit hook that removes extracted nested zips.
   process.once('SIGINT', () => process.exit(130));
   const filters = {
@@ -623,5 +628,5 @@ async function run(p: Plan, values: { apply?: boolean; url?: string; 'state-dir'
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  main().catch((error: Error) => { console.error(`중단: ${error.message}`); process.exit(1); });
+  main().catch((error: Error) => { console.error(`중단: ${maskError(error.message)}`); process.exit(1); });
 }

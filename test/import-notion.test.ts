@@ -424,6 +424,27 @@ describe('YG-115 Notion import: nested zips', () => {
     expect(shapes[1]).toEqual(shapes[0]);
   });
 
+  it('never opens an id-less top-level page outside the allowlist inside a zip, and masks paths in CLI errors', () => {
+    const packed = join(work, 'packed'); mkdirSync(packed);
+    writeFileSync(join(packed, 'Part-1.zip'), zip([
+      { name: `${P}/가짜 홈 ${HOME}.md`, data: '# 가짜 홈\n' },
+      { name: `${P}/unlisted.md`, data: '# UNLISTED-MARK\n' }
+    ]));
+    const p = plan(packed, { allowlist: [HOME] });
+    // Not extracted: never written to the temp dir, so never read.
+    expect(readdirSync(p.temp!, { recursive: true, encoding: 'utf8' }).some((f) => f.includes('unlisted'))).toBe(false);
+    expect(p.excluded).toEqual({ 'allowlist 밖': 1 });
+    expect(report(p)).not.toMatch(/unlisted|UNLISTED/);
+    p.cleanup();
+    // An error that would carry the export's path shows it relative, ids masked.
+    const bad = spawnSync(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'scripts/import-notion.ts', input, '--root-allowlist', join(input, P, `없는 목록 ${HOME}.txt`)], { encoding: 'utf8' });
+    expect(bad.status).toBe(1);
+    expect(bad.stderr).toContain('중단: ENOENT');
+    expect(bad.stderr).toContain('<입력>/Private & Shared/없는 목록 1a2b…');
+    expect(bad.stderr).not.toContain(input);
+    expect(bad.stderr).not.toMatch(/[0-9a-f]{32}/);
+  });
+
   it('counts a database inside another database\'s row as one more database', () => {
     const row = join(input, SUB_DIR, `회의록 DB 2a2b3c4d5e6f40718293a4b5c6d7e8f2`, `첫 회의 3a2b3c4d5e6f40718293a4b5c6d7e8f3`);
     writeFileSync(join(row, `할 일 db2b3c4d5e6f40718293a4b5c6d7e8f9.csv`), '이름\n하나\n둘\n');
