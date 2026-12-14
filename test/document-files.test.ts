@@ -144,3 +144,46 @@ it('accepts a client-chosen file id once', async () => {
   expect((await send(fileId)).status).toBe(400);
   expect((await send('../x')).status).toBe(400);
 });
+
+describe('YG-114 files on public share links', () => {
+  const post = (path: string, body: object = {}, headers = auth) => app.request(path, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const page = async (body: object, headers = auth) => (await (await post('/api/documents', body, headers)).json()) as { id: string };
+  const attach = async (documentId: string, headers = auth) => (await (await upload(documentId, png, 'image/png', headers)).json()) as { id: string };
+  const share = async (id: string) => ((await (await post(`/api/documents/${id}/share`)).json()) as { shareToken: string }).shareToken;
+
+  it('serves files of the shared page and its live descendants without sign-in', async () => {
+    const root = await page({ title: 'Shared' });
+    const child = await page({ title: 'Child', parentId: root.id });
+    const token = await share(root.id);
+    for (const file of [await attach(root.id), await attach(child.id)]) {
+      const served = await app.request(`/s/${token}/files/${file.id}`);
+      expect(served.status).toBe(200);
+      expect(new Uint8Array(await served.arrayBuffer())).toEqual(png);
+      expect(served.headers.get('content-type')).toBe('image/png');
+      expect(served.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(served.headers.get('x-robots-tag')).toBe('noindex');
+      expect(served.headers.get('cache-control')).toBe('no-store');
+      expect(served.headers.get('referrer-policy')).toBe('no-referrer');
+    }
+  });
+
+  it('returns 404 outside the share scope, in the trash and after revoking', async () => {
+    const parent = await page({ title: 'Above' });
+    const root = await page({ title: 'Root', parentId: parent.id });
+    const child = await page({ title: 'Trashed', parentId: root.id });
+    const token = await share(root.id);
+    const status = async (fileId: string, link = token) => (await app.request(`/s/${link}/files/${fileId}`)).status;
+    const above = await attach(parent.id);
+    const inside = await attach(root.id);
+    const trashed = await attach(child.id);
+    const foreign = await attach((await page({ title: 'Foreign' }, other)).id, other);
+    await post(`/api/documents/${child.id}/archive`);
+
+    for (const id of [above.id, trashed.id, foreign.id, crypto.randomUUID(), 'nope']) expect(await status(id)).toBe(404);
+    expect(await status(inside.id, 'A'.repeat(32))).toBe(404);
+    expect(await status(inside.id)).toBe(200);
+    expect((await createApp().request(`/s/${token}/files/${inside.id}`)).status).toBe(503);
+    await app.request(`/api/documents/${root.id}/share`, { method: 'DELETE', headers: auth });
+    expect(await status(inside.id)).toBe(404);
+  });
+});

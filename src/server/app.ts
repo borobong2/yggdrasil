@@ -44,7 +44,7 @@ export function createApp(provider?: SuggestionProvider, deliveryPlanProvider?: 
   registerGitHubRoutes(app);
   registerBriefingRoutes(app);
   registerReviewRoutes(app);
-  registerShareRoutes(app);
+  registerShareRoutes(app, storage);
   return app;
 }
 

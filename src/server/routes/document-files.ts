@@ -1,4 +1,4 @@
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { type AppEnv, ownerAuth } from '../auth.js';
 import { createDocumentFile, getDocumentFile } from '../document-files.js';
@@ -35,13 +35,17 @@ export function registerDocumentFileRoutes(app: Hono<AppEnv>, storage?: FileStor
     if (!storage) return c.json(unavailable, 503);
     const id = c.req.param('id');
     const row = uuid.test(id) ? await getDocumentFile(c.get('user').id, id).catch((error) => { if (error instanceof NotFoundError) return null; throw error; }) : null;
-    const bytes = row && await storage.get(row.path);
-    if (!row || !bytes) return c.json({ error: 'Not found' }, 404);
-    return c.body(bytes, 200, {
-      'content-type': row.mime,
-      'x-content-type-options': 'nosniff',
-      'content-security-policy': "default-src 'none'; sandbox",
-      'cache-control': 'private, no-store'
-    });
+    return sendFile(c, storage, row, 'private, no-store');
+  });
+}
+
+export async function sendFile(c: Context<AppEnv>, storage: FileStorage, row: { path: string; mime: string } | null, cacheControl: string) {
+  const bytes = row && await storage.get(row.path);
+  if (!row || !bytes) return c.json({ error: 'Not found' }, 404);
+  return c.body(bytes, 200, {
+    'content-type': row.mime,
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; sandbox",
+    'cache-control': cacheControl
   });
 }

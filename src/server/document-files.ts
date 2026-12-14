@@ -2,6 +2,7 @@ import { and, eq } from 'drizzle-orm';
 import { getDb } from './db.js';
 import { DocumentValidationError, getDocument } from './documents.js';
 import { documentFiles } from './schema.js';
+import { findSharedDocument } from './share.js';
 import type { FileStorage } from './storage.js';
 import { NotFoundError } from './work.js';
 
@@ -22,4 +23,13 @@ export async function getDocumentFile(ownerId: string, id: string) {
   const row = (await db.select().from(documentFiles).where(and(eq(documentFiles.id, id), eq(documentFiles.ownerId, ownerId))).limit(1))[0];
   if (!row) throw new NotFoundError();
   return row;
+}
+
+/** The file, only if its page is inside the share link's scope (same check as the public page itself). */
+export async function getSharedFile(token: string, id: string) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return null;
+  const row = (await db.select().from(documentFiles).where(eq(documentFiles.id, id)).limit(1))[0];
+  if (!row) return null;
+  const page = await findSharedDocument(token, row.documentId);
+  return page?.ownerId === row.ownerId ? row : null;
 }

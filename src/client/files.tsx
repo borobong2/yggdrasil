@@ -3,6 +3,8 @@ import { createContext, useContext, useEffect, useState, useSyncExternalStore } 
 // YG-114: `/files/<id>` needs the bearer token, which `<img src>` cannot send, so the bytes are fetched
 // here and shown through an object URL. The workspace provides the token.
 export const FileToken = createContext('');
+/** `/s/<token>` on a public page: files load straight from the share route, which needs no sign-in. */
+export const SharedFiles = createContext('');
 
 export type Upload = { markdown: string; done: Promise<boolean> };
 
@@ -42,21 +44,25 @@ async function fileUrl(path: string, token: string) {
 // ponytail: refetched on every mount (e.g. leaving block edit mode); cache by id if that gets slow.
 export function FileImage({ path, alt }: { path: string; alt: string }) {
   const token = useContext(FileToken);
+  const shared = useContext(SharedFiles);
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let url = '';
     let live = true;
+    if (shared) return;
     setSrc(null); setFailed(false);
     fileUrl(path, token).then((next) => { if (live) setSrc(url = next); else URL.revokeObjectURL(next); }, () => { if (live) setFailed(true); });
     return () => { live = false; if (url) URL.revokeObjectURL(url); };
-  }, [path, token]);
+  }, [path, token, shared]);
+  if (shared) return <img src={shared + path} alt={alt} className="my-1 max-w-full rounded-md" />;
   if (failed) return <span className="text-sm text-danger">이미지를 불러오지 못했습니다: {alt}</span>;
   return src ? <img src={src} alt={alt} className="my-1 max-w-full rounded-md" /> : <span className="text-sm text-faint">{alt} 불러오는 중…</span>;
 }
 
 export function FileLink({ path, name }: { path: string; name: string }) {
   const token = useContext(FileToken);
+  const shared = useContext(SharedFiles);
   const [failed, setFailed] = useState(false);
   async function download() {
     try {
@@ -67,5 +73,6 @@ export function FileLink({ path, name }: { path: string; name: string }) {
       setFailed(false);
     } catch { setFailed(true); }
   }
+  if (shared) return <a href={shared + path} download={name} className="text-accent-ink underline decoration-line-strong underline-offset-2">{name}</a>;
   return <button type="button" className="text-accent-ink underline decoration-line-strong underline-offset-2" onClick={() => void download()}>{name}{failed && <span className="text-danger"> (불러오지 못했습니다)</span>}</button>;
 }
