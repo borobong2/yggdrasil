@@ -64,7 +64,10 @@ export type GitHubSummary = { pr: { number: number; url: string; state: string; 
 export type GitHubRepo = { id: string; fullName: string; prefix: string; createdAt: string; lastEventAt: string | null; lastStatus: string | null };
 
 export type DocumentFormat = 'markdown' | 'html';
-export type Document = WorkRecord & { format: DocumentFormat; body: string; parentId: string | null; position: number; archivedAt: string | null; icon: string | null };
+export type Document = WorkRecord & { format: DocumentFormat; body: string; parentId: string | null; position: number; archivedAt: string | null; icon: string | null; shareToken: string | null };
+type SharedPageRef = { id: string; title: string; icon: string | null };
+/** YG-113: the anonymous read-only view. `path` starts at the shared page and excludes this one. */
+export type SharedDocument = SharedPageRef & { rootId: string; format: DocumentFormat; body: string; path: SharedPageRef[]; children: SharedPageRef[] };
 export type DocumentIssueLink = { documentId: string; issueId: string; createdAt: string };
 
 export type Progress = { done: number; total: number; ratio: number };

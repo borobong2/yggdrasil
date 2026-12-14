@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { DragEvent } from 'react';
-import { ArrowLeft, ChevronRight, Clock, FileText, MoveHorizontal, Plus, RotateCcw, SmilePlus, Trash2 } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Clock, FileText, Globe, Link, MoveHorizontal, Plus, RotateCcw, SmilePlus, Trash2 } from 'lucide-react';
 import type { Document, DocumentFormat, Issue } from '../contracts/items.js';
 import { BlockEditor } from './BlockEditor.js';
 import { HtmlDocument } from './HtmlDocument.js';
@@ -35,6 +35,7 @@ export function DocumentsWorkspace({ token }: Props) {
   const [status, setStatus] = useState<Status>('idle');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [copied, setCopied] = useState<string | null>(null);
   const [drag, setDrag] = useState<{ id: string; over?: string | null; zone?: Zone } | null>(null);
   const pending = useRef(new Map<string, SaveJob>());
   const saving = useRef<Promise<boolean> | null>(null);
@@ -174,6 +175,21 @@ export function DocumentsWorkspace({ token }: Props) {
     else setError('할 일을 연결하지 못했습니다.');
   }
 
+  async function share(doc: Document) {
+    const off = !!doc.shareToken;
+    if (!off && !await flush()) return; // publish what is on screen; turning off must never wait for a save
+    const response = await fetch(`/api/documents/${doc.id}/share`, { method: off ? 'DELETE' : 'POST', headers }).catch(() => null);
+    if (!response?.ok) return setError(off ? '공유를 해제하지 못했습니다. 링크가 아직 열려 있습니다.' : '공유하지 못했습니다.');
+    const { shareToken }: Document = await response.json();
+    setDocuments((all) => all.map((d) => d.id === doc.id ? { ...d, shareToken } : d));
+    setCopied(null); setError('');
+  }
+  async function copyLink(shareToken: string) {
+    const url = `${location.origin}/s/${shareToken}`;
+    try { await navigator.clipboard.writeText(url); setCopied(shareToken); }
+    catch { setError(`복사하지 못했습니다. 링크: ${url}`); }
+  }
+
   // A render function, not a component: a nested component type would remount rows mid-drag.
   function row(doc: Document, depth: number) {
     const kids = children(doc.id);
@@ -253,6 +269,8 @@ export function DocumentsWorkspace({ token }: Props) {
             <span role="status" aria-live="polite" data-save-status className={`ml-auto shrink-0 text-xs ${status === 'error' ? 'text-danger' : ''}`}>
               {status === 'error' ? <button type="button" className="underline" onClick={() => void flush()}>{statusText.error}</button> : statusText[status]}
             </span>
+            <button type="button" className="btn btn-ghost h-8 shrink-0 px-2 text-xs aria-pressed:text-accent-ink" aria-pressed={!!selected.shareToken} title="로그인 없이 볼 수 있는 읽기 전용 링크 (하위 페이지 포함)" onClick={() => void share(selected)}><Globe />공유</button>
+            {selected.shareToken && <button type="button" className="btn btn-ghost h-8 shrink-0 px-2 text-xs" onClick={() => void copyLink(selected.shareToken!)}><Link />{copied === selected.shareToken ? '복사됨' : '링크 복사'}</button>}
             <button type="button" className="btn btn-ghost h-8 px-2 max-lg:hidden" aria-pressed={wide} title="편집기를 영역 전체 폭으로" onClick={toggleWide}><MoveHorizontal />전체 폭</button>
           </div>
           <div data-editor-measure className={`mx-auto ${htmlSelected ? 'px-3 pb-6 pt-6 md:px-6 md:pt-8' : 'px-5 pb-10 pt-8 md:px-14 md:pt-14'} ${wide ? '' : 'max-w-[920px]'}`}>

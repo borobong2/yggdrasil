@@ -33,12 +33,12 @@ const listTypes: BlockType[] = ['bullet', 'numbered', 'todo'];
 const rawTypes: BlockType[] = ['code', 'table']; // edited as raw text: Enter is a newline, no slash menu, paste stays verbatim
 const tableTemplate = '| 열 1 | 열 2 | 열 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |';
 const placeholders: Partial<Record<BlockType, string>> = { h1: '제목 1', h2: '제목 2', h3: '제목 3', bullet: '목록', numbered: '목록', todo: '할 일', quote: '인용', code: '코드', callout: '내용을 입력하세요', toggle: '토글 제목 · Shift+Enter로 내용' };
-const typography: Record<BlockType, string> = {
+export const typography: Record<BlockType, string> = {
   p: 'text-[15px] leading-7', h1: 'text-[26px] leading-9 font-bold tracking-tight', h2: 'text-[21px] leading-8 font-semibold tracking-tight', h3: 'text-[17px] leading-7 font-semibold',
   bullet: 'text-[15px] leading-7', numbered: 'text-[15px] leading-7', todo: 'text-[15px] leading-7', quote: 'text-[15px] leading-7', callout: 'text-[15px] leading-7',
   code: 'font-mono text-[13px] leading-6', table: 'font-mono text-[13px] leading-6', toggle: 'text-[15px] leading-7', divider: '',
 };
-const spacing: Partial<Record<BlockType, string>> = { h1: 'mt-6', h2: 'mt-5', h3: 'mt-3', code: 'my-1', table: 'my-1', callout: 'my-1', quote: 'my-0.5' };
+export const spacing: Partial<Record<BlockType, string>> = { h1: 'mt-6', h2: 'mt-5', h3: 'mt-3', code: 'my-1', table: 'my-1', callout: 'my-1', quote: 'my-0.5' };
 
 type Menu = { kind: 'slash' | 'mention'; blockId: string; start: number; query: string; index: number };
 type Props = { initial: string; issues: Issue[]; onChange: (markdown: string) => void; onMention: (issueId: string) => void };
@@ -271,7 +271,7 @@ function CommandMenu({ menu, items, choose, hover }: { menu: Menu; items: (Comma
 }
 
 // GFM table preview. Text that no longer parses as a table (mid-edit) shows as-is, so nothing is hidden or lost.
-function Table({ text }: { text: string }) {
+export function Table({ text }: { text: string }) {
   const table = tableCells(text);
   if (!table) return <div className="whitespace-pre-wrap break-words font-mono text-[13px] leading-6 text-muted">{text}</div>;
   const cell = 'h-9 min-w-24 border border-line px-3 py-1.5 align-top';
@@ -285,7 +285,7 @@ function Table({ text }: { text: string }) {
 
 // Inline markdown renderer for unfocused blocks. React elements only: no HTML injection.
 const inlineRe = /\[@([^\]]*)\]\(#issue-([0-9a-f-]{36})\)|\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|~~([^~]+)~~|\*([^*\s][^*]*)\*/g;
-function Inline({ text }: { text: string }) {
+export function Inline({ text }: { text: string }) {
   const parts: ReactNode[] = [];
   let last = 0;
   for (const m of text.matchAll(inlineRe)) {
