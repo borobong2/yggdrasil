@@ -33,6 +33,7 @@ type Entry = { rel: string; abs: string; size: number };
 export type Node = {
   key: string; kind: 'page' | 'db' | 'folder' | 'row' | 'more'; title: string; rawTitle: string; hash?: string;
   md?: Entry; csv?: Entry; dir: string; children: Node[]; parent?: Node; row?: [string, string][]; of?: Node; part?: number;
+  rows?: [string[], Node][]; fileTitle?: string;
 };
 type Issue = { where: string; what: string; reason: string; node?: Node };
 
@@ -163,6 +164,11 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   // (or on type) before anything is read, so their empty `abs` is never opened.
   for (const [rel, size] of oversized) if (!files.has(rel)) files.set(rel, { rel, abs: '', size });
   const titleIssues: Issue[] = [];
+  const checkTitle = (node: Node) => {
+    const raw = node.rawTitle.normalize('NFC').replace(/\s+/g, ' ').trim();
+    if (node.title === UNTITLED && raw !== UNTITLED) titleIssues.push({ where: node.key, what: raw, reason: `빈 제목 → ${UNTITLED}`, node });
+    else if (node.title !== raw) titleIssues.push({ where: node.key, what: raw.slice(0, 60), reason: `${MAX_TITLE}자로 자름`, node });
+  };
   const build = (dir: string, parent?: Node): Node[] => {
     const nodes = new Map<string, Node>();
     for (const file of [...files.values()].filter((f) => posix.dirname(f.rel) === (dir || '.'))) {
@@ -170,7 +176,7 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
       let key = file.rel.slice(0, -type.length); const all = type === '.csv' && key.endsWith('_all');
       if (all) key = key.slice(0, -4);
       const name = posix.basename(key);
-      const node = nodes.get(key) ?? { key, kind: 'page', title: '', rawTitle: name.replace(HASH, ''), hash: name.match(HASH)?.[1]?.toLowerCase(), dir: posix.dirname(file.rel), children: [], parent };
+      const node = nodes.get(key) ?? { key, kind: 'page', title: '', rawTitle: name.replace(HASH, ''), fileTitle: name.replace(HASH, ''), hash: name.match(HASH)?.[1]?.toLowerCase(), dir: posix.dirname(file.rel), children: [], parent };
       nodes.set(key, node);
       if (type === '.md') node.md = file; else { node.kind = 'db'; if (all || !node.csv) node.csv = file; }
     }
@@ -182,16 +188,10 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
       // A folder of attachments only is not a page; its files are reached through the links that point at them.
       if (folder.children.length) nodes.set(sub, folder);
     }
-    const checkTitle = (node: Node) => {
-      const raw = node.rawTitle.normalize('NFC').replace(/\s+/g, ' ').trim();
-      if (node.title === UNTITLED && raw !== UNTITLED) titleIssues.push({ where: node.key, what: raw, reason: `빈 제목 → ${UNTITLED}`, node });
-      else if (node.title !== raw) titleIssues.push({ where: node.key, what: raw.slice(0, 60), reason: `${MAX_TITLE}자로 자름`, node });
-    };
     for (const node of nodes.values()) {
       if (node.md?.abs) node.rawTitle = readFileSync(node.md.abs, 'utf8').replace(/^﻿/, '').match(/^# (.*)/)?.[1] ?? node.rawTitle;
       node.title = cleanTitle(node.rawTitle);
       checkTitle(node);
-      if (node.csv?.abs) { addRows(node); node.children.filter((c) => c.kind === 'row').forEach(checkTitle); }
     }
     return [...nodes.values()].sort((a, b) => a.title.localeCompare(b.title, 'ko') || a.key.localeCompare(b.key));
   };
@@ -232,6 +232,44 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
     const found = new Set(tops.map((n) => n.hash));
     // Ids are shown masked: the list is the user's own and may be pasted into chats or tickets.
     allowlist = { matched: [...allowed].filter((id) => found.has(id)).length, unmatched: [...allowed].filter((id) => !found.has(id)).map((id) => `${id.slice(0, 4)}…`) };
+  }
+  // CSV rows to row pages, once exclusion is known, failing closed. A row is paired by a Notion id in its cells, or by
+  // title only when exactly one page fits, its file name and heading agree, no other row shares the title, and the page
+  // is not excluded. Anything less certain makes the row ambiguous: it is written nowhere (no table line, no page, no
+  // files), only counted, and --apply needs --drop-ambiguous-rows to go on without it.
+  let ambiguousRows = 0;
+  for (const db of all.filter((n) => n.csv?.abs && !excluded.has(n))) {
+    const [header = [], ...rows] = parseCsv(readFileSync(db.csv!.abs, 'utf8'));
+    const live = rows.filter((r) => r.some(Boolean));
+    const pages = db.children.filter((c) => c.kind === 'page');
+    const keysOf = (c: Node) => new Set([rowKey(c.fileTitle ?? c.rawTitle), ...c.md?.abs ? [rowKey(c.rawTitle)] : []]);
+    const csvCount = new Map<string, number>();
+    for (const cells of live) csvCount.set(rowKey(cells[0] ?? ''), (csvCount.get(rowKey(cells[0] ?? '')) ?? 0) + 1);
+    const resolved = live.map((cells) => {
+      const ids = new Set((cells.join(' ').match(/[0-9a-f]{32}/gi) ?? []).map((id) => id.toLowerCase()));
+      const byId = pages.filter((c) => c.hash && ids.has(c.hash));
+      if (byId.length) return { cells, page: byId.length === 1 ? byId[0] : undefined, candidates: byId, sure: byId.length === 1 };
+      const key = rowKey(cells[0] ?? '');
+      const candidates = pages.filter((c) => keysOf(c).has(key));
+      const page = candidates[0];
+      return { cells, page, candidates, sure: !page || candidates.length === 1 && csvCount.get(key) === 1 && keysOf(page).size === 1 && !excluded.has(page) };
+    });
+    // An excluded row page that no row even names as a candidate could be any CSV-only row.
+    const paired = new Set(resolved.flatMap((r) => r.candidates));
+    const loose = pages.some((c) => excluded.has(c) && !paired.has(c));
+    db.rows = [];
+    resolved.forEach(({ cells, page, candidates, sure }, i) => {
+      if (sure && page) { db.rows!.push([cells, page]); return; }
+      if (sure && !loose) {
+        const title = cleanTitle(cells[0] ?? '');
+        const row: Node = { key: `${db.key}#row-${i + 1}`, kind: 'row', title, rawTitle: cells[0] ?? '', dir: db.dir, children: [], parent: db, row: header.map((h, j) => [h, cells[j] ?? '']) };
+        checkTitle(row); db.children.push(row); all.push(row); db.rows!.push([cells, row]);
+        if (rules.has(title)) exclude(row, '제외 규칙');
+        return;
+      }
+      ambiguousRows++;
+      for (const c of candidates) if (!excluded.has(c)) exclude(c, '모호한 DB 행');
+    });
   }
   // A folder left with nothing to import is not created either.
   const prune = (n: Node): boolean => {
@@ -327,7 +365,7 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   }
   const referenced = new Set([...fileRefs.values()].map((f) => f.rel));
   return {
-    root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist, clashes, isExcluded, isRuledOut,
+    root, docs, render, fileRefs, links, excludedLinks, ambiguousRows, rejectedFiles, allowlist, clashes, isExcluded, isRuledOut,
     rejected: rejected.filter((r) => !isExcluded(r.where)),
     titleIssues: titleIssues.filter((t) => !excluded.has(t.node!)),
     zips: zips.filter((z) => !isExcluded(z.rel)),
@@ -342,23 +380,14 @@ export type Plan = ReturnType<typeof plan>;
 const count = (n: Node): number => 1 + n.children.reduce((sum, c) => sum + count(c), 0);
 
 /** CSV rows become child pages: a row's own exported page when its title matches one, otherwise a page of its properties. */
-function addRows(db: Node) {
-  const [header = [], ...rows] = parseCsv(readFileSync(db.csv!.abs, 'utf8'));
-  const free = [...db.children];
-  (db as Node & { rows?: [string[], Node][] }).rows = rows.filter((r) => r.some(Boolean)).map((cells, i) => {
-    const title = cleanTitle(cells[0] ?? '');
-    const at = free.findIndex((c) => c.kind === 'page' && c.title === title);
-    if (at >= 0) return [cells, free.splice(at, 1)[0]!];
-    const row: Node = { key: `${db.key}#row-${i + 1}`, kind: 'row', title, rawTitle: cells[0] ?? '', dir: db.dir, children: [], parent: db, row: header.map((h, j) => [h, cells[j] ?? '']) };
-    db.children.push(row);
-    return [cells, row];
-  });
-}
+// Notion drops these characters from file names, so a page known only by its file name still matches its CSV row.
+const rowKey = (title: string) => cleanTitle(title).replace(/[/\\:*?"<>|]/g, '').replace(/\s+/g, ' ').trim();
+
 
 function table(db: Node, id: (n: Node) => string | null): string {
   const [header = []] = parseCsv(readFileSync(db.csv!.abs, 'utf8'));
   const cell = (value: string) => value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
-  const rows = (db as Node & { rows?: [string[], Node][] }).rows ?? [];
+  const rows = db.rows ?? [];
   const lines = [`| ${header.map(cell).join(' | ')} |`, `| ${header.map(() => '---').join(' | ')} |`];
   for (const [cells, node] of rows) {
     // An excluded row leaves no trace in the table either: not its title, not its properties.
@@ -413,6 +442,7 @@ export function report(p: Plan): string {
     `- 깨진·거부 링크 ${p.links.length} (원문 그대로 둠):`, ...list(p.links.map((l) => `${l.where}: ${l.what} — ${l.reason}`)),
     `- 제외된 페이지로 가는 링크 ${p.excludedLinks} (원문 그대로 둠)`,
     `- 제목 처리 ${p.titleIssues.length}:`, ...list(p.titleIssues.map((t) => `${t.where} — ${t.reason}`)),
+    `- 모호한 DB 행 ${p.ambiguousRows} (표·행 문서·첨부 어디에도 쓰지 않음${p.ambiguousRows ? '; --apply 는 --drop-ambiguous-rows 가 있어야 진행' : ''})`,
     `- 제외(하위 포함, 이름은 표시 안 함): ${Object.entries(p.excluded).map(([why, n]) => `${why} ${n}`).join(', ') || '없음'}`,
     `- 경로 거부 ${p.rejected.length}:`, ...list(p.rejected.map((r) => `${r.where} — ${r.what} ${r.reason}`)),
     `- 풀지 못한 중첩 zip ${p.zips.length}${p.zips.length ? ' (--apply 불가)' : ''}:`, ...list(p.zips.map((z) => `${z.where} — ${z.reason}`)),
@@ -425,11 +455,12 @@ export function report(p: Plan): string {
 type State = { version: 1; target: string; docs: Record<string, { id?: string; nonce?: string; parentId: string | null; title: string; bodyHash?: string }>; files: Record<string, { id: string; documentId: string; done?: boolean }> };
 
 /** Writes the plan through the HTTP API. Every step is recorded before and after it runs, so a rerun picks up where it stopped. */
-export async function apply(p: Plan, options: { baseUrl: string; token: string; stateDir: string; newRoot?: boolean; fetch?: typeof fetch; log?: (line: string) => void }) {
+export async function apply(p: Plan, options: { baseUrl: string; token: string; stateDir: string; newRoot?: boolean; dropAmbiguousRows?: boolean; fetch?: typeof fetch; log?: (line: string) => void }) {
   if (p.zips.length) throw new Error('안전하게 풀 수 없는 중첩 zip이 있습니다. dry-run 보고를 확인하세요.');
   if (inside(p.root, realPathOf(options.stateDir))) throw new Error('매핑 폴더(--state-dir)는 입력 폴더 밖이어야 합니다.');
   if (p.allowlist?.matched === 0) throw new Error('--root-allowlist 와 일치하는 root 페이지가 없습니다. 목록을 확인하세요.');
   if (!p.docs.length) throw new Error('가져올 페이지가 없습니다.');
+  if (p.ambiguousRows && !options.dropAmbiguousRows) throw new Error(`CSV 행과 확실히 맞출 수 없는 DB 행이 ${p.ambiguousRows}개 있습니다. 빼고 진행하려면 --drop-ambiguous-rows.`);
   const base = new URL(options.baseUrl);
   const send = options.fetch ?? fetch;
   mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
@@ -611,10 +642,10 @@ async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     apply: { type: 'boolean', default: false }, 'dry-run': { type: 'boolean', default: false },
     exclude: { type: 'string', multiple: true, default: [] }, 'exclude-file': { type: 'string' }, 'root-allowlist': { type: 'string' },
-    'state-dir': { type: 'string' }, url: { type: 'string' }, 'new-root': { type: 'boolean', default: false }
+    'state-dir': { type: 'string' }, url: { type: 'string' }, 'new-root': { type: 'boolean', default: false }, 'drop-ambiguous-rows': { type: 'boolean', default: false }
   } });
   const input = positionals[0];
-  if (!input || positionals.length > 1 || values.apply && values['dry-run']) throw new Error('사용법: tsx scripts/import-notion.ts <export 폴더> [--dry-run | --apply] [--exclude <제목|id>] [--exclude-file f] [--root-allowlist f] [--state-dir d] [--new-root]');
+  if (!input || positionals.length > 1 || values.apply && values['dry-run']) throw new Error('사용법: tsx scripts/import-notion.ts <export 폴더> [--dry-run | --apply] [--exclude <제목|id>] [--exclude-file f] [--root-allowlist f] [--state-dir d] [--new-root] [--drop-ambiguous-rows]');
   // Ctrl+C still runs the exit hook that removes extracted nested zips.
   process.once('SIGINT', () => process.exit(130));
   const filters = {
@@ -625,7 +656,7 @@ async function main() {
   try { await run(p, values); } finally { p.cleanup(); }
 }
 
-async function run(p: Plan, values: { apply?: boolean; url?: string; 'state-dir'?: string; 'new-root'?: boolean }) {
+async function run(p: Plan, values: { apply?: boolean; url?: string; 'state-dir'?: string; 'new-root'?: boolean; 'drop-ambiguous-rows'?: boolean }) {
   console.log(report(p));
   if (!values.apply) { console.log('\n쓰기 없이 끝났습니다. 실제로 가져오려면 YGGDRASIL_URL, YGGDRASIL_PAT 를 두고 --apply 를 붙이세요.'); return; }
   const baseUrl = values.url ?? process.env.YGGDRASIL_URL; const token = process.env.YGGDRASIL_PAT;
@@ -634,7 +665,7 @@ async function run(p: Plan, values: { apply?: boolean; url?: string; 'state-dir'
   if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error('토큰 보호를 위해 localhost 밖은 https 만 허용합니다.');
   const stateDir = values['state-dir'] ?? join(homedir(), '.yggdrasil', 'notion-import', sha(`${p.root}\n${url.origin}`).slice(0, 12));
   console.log(`\n매핑·로그: ${stateDir}`);
-  const result = await apply(p, { baseUrl, token, stateDir, newRoot: values['new-root'], log: (line) => console.log(line) })
+  const result = await apply(p, { baseUrl, token, stateDir, newRoot: values['new-root'], dropAmbiguousRows: values['drop-ambiguous-rows'], log: (line) => console.log(line) })
     .catch((error: Error) => { throw new Error(`${error.message}\n같은 명령을 다시 실행하면 이어서 진행합니다.`); });
   console.log(`루트 문서: #document-${result.rootId} (공유 꺼짐)`);
 }

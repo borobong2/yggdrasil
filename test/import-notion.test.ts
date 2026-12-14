@@ -389,9 +389,12 @@ describe('YG-115 Notion import: nested zips', () => {
     for (const source of [fixture, packed]) {
       const p = plan(source, { exclude: [OTHER, ROW] });
       expect(p.excluded).toEqual({ '제외 규칙': 2 });
+      // 첫 회의 matches an excluded page by title only: ambiguous, so --apply needs the explicit drop.
+      expect(p.ambiguousRows).toBe(1);
       expect(report(p)).not.toMatch(/첫 회의|diagram/);
       const me = await owner();
-      await run(p, me.token, join(work, `state-${results.length}`));
+      await expect(run(p, me.token, join(work, `refused-${results.length}`))).rejects.toThrow('--drop-ambiguous-rows');
+      await apply(p, { baseUrl: 'http://localhost', token: me.token, stateDir: join(work, `state-${results.length}`), fetch: viaApp, dropAmbiguousRows: true });
       p.cleanup();
       const docs = await documentsOf(me.id);
       const db = docs.find((d) => d.title === '회의록 DB')!;
@@ -403,6 +406,50 @@ describe('YG-115 Notion import: nested zips', () => {
       results.push(await shape(me.id));
     }
     expect(results[1]).toEqual(results[0]);
+  });
+
+  it('writes no CSV row it cannot tie to one page for sure, from folders or a part zip alike', async () => {
+    const id = (n: number) => `${n}c2b3c4d5e6f40718293a4b5c6d7e8f${n}`;
+    const db = `${P}/행 DB ${id(9)}`;
+    const files: { name: string; data: string }[] = [
+      { name: `${db}.csv`, data: '이름,속성\nRow/Alpha,EXCL-PROP-1\n허용 행,ALLOW-PROP\nRow Alpha,MISMATCH-PROP\n같은 이름,EXCL-PROP-2\n같은 이름,DUP-PROP\nCSV만 있는 행,CSVONLY-PROP\n' },
+      // Notion dropped "/" from the file name; the heading keeps it. Excluded by id.
+      { name: `${db}/RowAlpha ${id(1)}.md`, data: '# Row/Alpha\n\nEXCL-BODY-1\n' },
+      { name: `${db}/허용 행 ${id(2)}.md`, data: '# 허용 행\n\nALLOW-BODY\n' },
+      // File name and heading disagree.
+      { name: `${db}/Row ${id(3)}.md`, data: '# Row Alpha\n\nMISMATCH-BODY\n' },
+      // Two rows, two pages, one title: the excluded one and an allowed one, in opposite orders.
+      { name: `${db}/같은 이름 ${id(5)}.md`, data: '# 같은 이름\n\nDUP-BODY\n' },
+      { name: `${db}/같은 이름 ${id(4)}.md`, data: '# 같은 이름\n\nEXCL-BODY-2\n' }
+    ];
+    const flat = join(work, 'rows-flat'); const packed = join(work, 'rows-packed');
+    for (const f of files) { mkdirSync(join(flat, f.name, '..'), { recursive: true }); writeFileSync(join(flat, f.name), f.data); }
+    mkdirSync(packed); writeFileSync(join(packed, 'Part-1.zip'), zip(files));
+    const shapes = [];
+    for (const source of [flat, packed]) {
+      const p = plan(source, { exclude: [id(1), id(4)] });
+      // Row/Alpha (excluded page), Row Alpha (name ≠ heading), both 같은 이름 rows.
+      expect(p.ambiguousRows).toBe(4);
+      expect(report(p)).toContain('모호한 DB 행 4');
+      expect(report(p)).not.toMatch(/Row|같은 이름|CSV만|PROP|BODY/);
+      const me = await owner();
+      await expect(run(p, me.token, join(work, `rows-refused-${shapes.length}`))).rejects.toThrow('4개');
+      expect(await documentsOf(me.id)).toEqual([]);
+      await apply(p, { baseUrl: 'http://localhost', token: me.token, stateDir: join(work, `rows-${shapes.length}`), fetch: viaApp, dropAmbiguousRows: true });
+      p.cleanup();
+      const docs = await documentsOf(me.id);
+      const all = docs.map((d) => `${d.title}\n${d.body}`).join('\n');
+      expect(all).not.toMatch(/EXCL|MISMATCH|DUP|Row|같은 이름/);
+      expect(docs.find((d) => d.title === '행 DB')!.body).toContain('| ALLOW-PROP |');
+      expect(docs.find((d) => d.title === '허용 행')!.body).toContain('ALLOW-BODY');
+      expect(docs.find((d) => d.title === 'CSV만 있는 행')!.body).toContain('CSVONLY-PROP');
+      expect(docs.map((d) => d.title).sort()).toEqual(['Notion 이관', 'Private & Shared', '행 DB', '허용 행', 'CSV만 있는 행'].sort());
+      shapes.push(await shape(me.id));
+    }
+    expect(shapes[1]).toEqual(shapes[0]);
+    // An excluded page no CSV row names (Notion shortened its name) could be the CSV-only row: that row is held back too.
+    writeFileSync(join(flat, `${db}/전혀 다른 이름 ${id(6)}.md`), '# 전혀 다른 이름\n');
+    expect(plan(flat, { exclude: [id(1), id(4), id(6)] }).ambiguousRows).toBe(5);
   });
 
   it('counts excluded roots the same whether they come as folders or inside a part zip', () => {
