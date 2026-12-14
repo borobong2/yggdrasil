@@ -5,9 +5,13 @@ import type { Pool } from 'pg';
 // pool.end() resolves before its sockets are closed (pg-pool only *starts* client.end()). Dropping WITH (FORCE) in
 // that window terminates our own closing backend: FATAL 57P01 reaches the pool's idle listener, the pool has no
 // 'error' listener, and the test run dies with an uncaught exception. So wait until the database has no sessions
-// left (≤5 s), then drop; FORCE only matters for a session that never went away.
+// left (≤ SCRATCH_SESSION_WAIT_MS), then drop; FORCE only matters for a session that never went away.
+export const SCRATCH_SESSION_WAIT_MS = 5_000;
+// Upper bound for a whole dropScratch call: the session wait plus room for the DROP itself. A caller that puts its
+// own time limit around dropScratch must allow at least this much, or it closes the admin connection mid-drop.
+export const SCRATCH_DROP_BUDGET_MS = SCRATCH_SESSION_WAIT_MS + 10_000;
 export async function dropScratch(admin: Pool, name: string) {
-  for (let waited = 0; waited < 5_000; waited += 50) {
+  for (let waited = 0; waited < SCRATCH_SESSION_WAIT_MS; waited += 50) {
     const { rows } = await admin.query('SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1', [name]);
     if (rows[0].n === 0) break;
     await new Promise((done) => setTimeout(done, 50));

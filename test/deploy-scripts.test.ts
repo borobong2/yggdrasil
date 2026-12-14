@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { Pool } from 'pg';
-import { dropScratch, tolerateScratchDrop } from './scratch-db.js';
+import { dropScratch, SCRATCH_DROP_BUDGET_MS, tolerateScratchDrop } from './scratch-db.js';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 
@@ -264,16 +264,18 @@ let base = '';
 // Releases whatever setup got to, each step on its own, and always drops the scratch DB — also when setup failed
 // half-way (e.g. migration error before the server existed).
 async function teardown(state: Scratch) {
-  const steps: Array<() => unknown> = [
-    () => state.server && new Promise<void>((done) => state.server!.close(() => done())),
-    () => state.getDb?.().$client.end(),
-    () => state.pool?.end(),
-    () => dropScratch(state.admin, state.name),
-    () => state.admin.end()
+  // Each step gets its own limit and the next one runs anyway. The drop's limit is derived from dropScratch's own
+  // bound, so the admin connection is never closed while the DROP is still running.
+  const steps: Array<[() => unknown, number]> = [
+    [() => state.server && new Promise<void>((done) => state.server!.close(() => done())), 5_000],
+    [() => state.getDb?.().$client.end(), 5_000],
+    [() => state.pool?.end(), 5_000],
+    [() => dropScratch(state.admin, state.name), SCRATCH_DROP_BUDGET_MS],
+    [() => state.admin.end(), 5_000]
   ];
   const errors: unknown[] = [];
-  const within = (work: Promise<unknown>) => Promise.race([work, new Promise((_, fail) => setTimeout(() => fail(new Error('teardown step timed out')), 5_000).unref())]);
-  for (const step of steps) await within(Promise.resolve().then(() => step())).catch((error) => errors.push(error));
+  const within = (work: Promise<unknown>, ms: number) => Promise.race([work, new Promise((_, fail) => setTimeout(() => fail(new Error(`teardown step timed out after ${ms} ms`)), ms).unref())]);
+  for (const [step, ms] of steps) await within(Promise.resolve().then(() => step()), ms).catch((error) => errors.push(error));
   if (errors.length) throw new AggregateError(errors, 'scratch DB teardown');
 }
 
@@ -300,19 +302,24 @@ afterAll(async () => {
   delete process.env.SUPABASE_ANON_KEY;
   process.env.DATABASE_URL = sharedUrl;
   await teardown(smokeDb);
-});
+}, SCRATCH_DROP_BUDGET_MS + 20_000);
 
-it('scratch DB teardown finishes and drops the database when setup stopped before the server existed', async () => {
+it('scratch DB teardown finishes and drops the database when setup stopped before the server existed, even with a session left open', async () => {
   const half: Scratch = { name: `yggdrasil_test_smoke_${crypto.randomUUID().slice(0, 8)}`, admin: new Pool({ connectionString: sharedUrl }) };
   await half.admin.query(`CREATE DATABASE ${half.name}`);
   half.pool = tolerateScratchDrop(new Pool({ connectionString: Object.assign(new URL(sharedUrl), { pathname: `/${half.name}` }).toString() }));
   await half.pool.query('SELECT 1'); // then "migration failed": open pool, no app, no server
+  // A session that never closes (here a second pool nobody ends): the drop waits SCRATCH_SESSION_WAIT_MS, then FORCE
+  // ends it — the outer step limit must not cut that short.
+  const stuck = tolerateScratchDrop(new Pool({ connectionString: Object.assign(new URL(sharedUrl), { pathname: `/${half.name}` }).toString() }));
+  await stuck.query('SELECT 1');
   await teardown(half);
+  await stuck.end().catch(() => {});
   const check = new Pool({ connectionString: sharedUrl });
   try {
     expect((await check.query('SELECT 1 FROM pg_database WHERE datname = $1', [half.name])).rowCount).toBe(0);
   } finally { await check.end(); }
-}, 15_000);
+}, SCRATCH_DROP_BUDGET_MS + 20_000);
 
 it('smoke.sh passes against the real app and fails when the documents table is really unavailable', async () => {
   const ok = await run('bash', [smoke, base], { env: hostEnv() }).catch((error) => error);
