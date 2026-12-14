@@ -101,7 +101,16 @@ This replaces this worktree's prior hook path; integrate existing custom hooks m
 `HUSKY=0 npm ci` skips installation for environments without Git hooks.
 
 These are local checks: `git push --no-verify`, `HUSKY=0`, or editing Git config can
-bypass them. They do not enforce a remote policy. CI/branch protection is outside YG-71.
+bypass them. They do not enforce a remote policy; GitHub CI and rulesets do (below).
+
+### Branches, CI and deploy
+
+`develop` is the default branch. Open feature PRs (`feat/yg-<n>-<slug>`) against `develop`;
+they merge only after the required `verify` check (Node 22, `npm ci`, typecheck, migrations
+and tests on a throwaway PostgreSQL, build) passes. `develop` is never deployed. A release is
+a `develop → main` PR, opened only when a deploy is requested; `release-gate` rejects any
+other head. Merging it deploys that commit to Cloud Run (backup, candidate revision, smoke,
+automatic rollback). Details, activation and manual fallback: [docs/deploy/cicd.md](docs/deploy/cicd.md).
 
 Coverage includes **every `src/**/*.ts` and `src/**/*.tsx`**, even unimported files,
 including client entry points and server startup. Only TypeScript declaration files
