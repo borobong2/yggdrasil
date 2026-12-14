@@ -1,22 +1,42 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 
 // Throwaway databases created by tests (yggdrasil_test_*_<random>) on the shared test server.
 
 // pool.end() resolves before its sockets are closed (pg-pool only *starts* client.end()). Dropping WITH (FORCE) in
 // that window terminates our own closing backend: FATAL 57P01 reaches the pool's idle listener, the pool has no
 // 'error' listener, and the test run dies with an uncaught exception. So wait until the database has no sessions
-// left (≤ SCRATCH_SESSION_WAIT_MS), then drop; FORCE only matters for a session that never went away.
+// left, then drop; FORCE only matters for a session that never went away.
 export const SCRATCH_SESSION_WAIT_MS = 5_000;
-// Upper bound for a whole dropScratch call: the session wait plus room for the DROP itself. A caller that puts its
-// own time limit around dropScratch must allow at least this much, or it closes the admin connection mid-drop.
-export const SCRATCH_DROP_BUDGET_MS = SCRATCH_SESSION_WAIT_MS + 10_000;
-export async function dropScratch(admin: Pool, name: string) {
-  for (let waited = 0; waited < SCRATCH_SESSION_WAIT_MS; waited += 50) {
-    const { rows } = await admin.query('SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1', [name]);
-    if (rows[0].n === 0) break;
-    await new Promise((done) => setTimeout(done, 50));
+// Server-side limit for each statement dropScratch sends (a poll, the DROP): a slow or stuck server ends the
+// statement instead of the call hanging.
+export const SCRATCH_STATEMENT_TIMEOUT_MS = 10_000;
+// Upper bound for a whole dropScratch call: polling stops at the wall-clock deadline, the last poll and the DROP are
+// each capped by statement_timeout. Callers size test/hook timeouts from this; nothing should cut a drop short.
+export const SCRATCH_DROP_BUDGET_MS = SCRATCH_SESSION_WAIT_MS + 2 * SCRATCH_STATEMENT_TIMEOUT_MS + 1_000;
+
+type SessionCount = (client: PoolClient, name: string) => Promise<number>;
+const countSessions: SessionCount = async (client, name) =>
+  (await client.query('SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1', [name])).rows[0].n;
+
+// The wait is a wall-clock deadline (poll round trips count), and once it passes the DROP is always sent. Resolves
+// only after the DROP finished or failed on the server, so the caller may close the admin pool right after.
+export async function dropScratch(admin: Pool, name: string, options: { waitMs?: number; sessions?: SessionCount } = {}) {
+  const { waitMs = SCRATCH_SESSION_WAIT_MS, sessions = countSessions } = options;
+  const deadline = Date.now() + waitMs;
+  const client = await admin.connect();
+  let broken = false;
+  try {
+    await client.query(`SET statement_timeout = ${SCRATCH_STATEMENT_TIMEOUT_MS}`);
+    while (Date.now() < deadline && (await sessions(client, name)) > 0) {
+      await new Promise((done) => setTimeout(done, Math.min(50, Math.max(0, deadline - Date.now()))));
+    }
+    await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+  } catch (error) {
+    broken = true;
+    throw error;
+  } finally {
+    client.release(broken); // a connection that failed is discarded, not returned to the pool
   }
-  await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
 }
 
 // A pool on a scratch database: the session terminations its own teardown may cause (57P01) are expected and

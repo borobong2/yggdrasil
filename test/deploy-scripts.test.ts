@@ -264,18 +264,20 @@ let base = '';
 // Releases whatever setup got to, each step on its own, and always drops the scratch DB — also when setup failed
 // half-way (e.g. migration error before the server existed).
 async function teardown(state: Scratch) {
-  // Each step gets its own limit and the next one runs anyway. The drop's limit is derived from dropScratch's own
-  // bound, so the admin connection is never closed while the DROP is still running.
-  const steps: Array<[() => unknown, number]> = [
-    [() => state.server && new Promise<void>((done) => state.server!.close(() => done())), 5_000],
-    [() => state.getDb?.().$client.end(), 5_000],
-    [() => state.pool?.end(), 5_000],
-    [() => dropScratch(state.admin, state.name), SCRATCH_DROP_BUDGET_MS],
-    [() => state.admin.end(), 5_000]
+  // Releasing app resources may hang (a stuck socket): those steps get 5 s each, and the next one runs anyway.
+  const release: Array<() => unknown> = [
+    () => state.server && new Promise<void>((done) => state.server!.close(() => done())),
+    () => state.getDb?.().$client.end(),
+    () => state.pool?.end()
   ];
   const errors: unknown[] = [];
-  const within = (work: Promise<unknown>, ms: number) => Promise.race([work, new Promise((_, fail) => setTimeout(() => fail(new Error(`teardown step timed out after ${ms} ms`)), ms).unref())]);
-  for (const [step, ms] of steps) await within(Promise.resolve().then(() => step()), ms).catch((error) => errors.push(error));
+  const within = (work: Promise<unknown>) => Promise.race([work, new Promise((_, fail) => setTimeout(() => fail(new Error('teardown step timed out')), 5_000).unref())]);
+  for (const step of release) await within(Promise.resolve().then(() => step())).catch((error) => errors.push(error));
+  // No outer timer on the drop: dropScratch bounds itself (wall-clock wait, statement_timeout) and settles only once
+  // the DROP finished or failed, so the admin connection is closed strictly after it. The test/hook timeout
+  // (sized from SCRATCH_DROP_BUDGET_MS) is the last safety net.
+  await dropScratch(state.admin, state.name).catch((error) => errors.push(error));
+  await state.admin.end().catch((error) => errors.push(error));
   if (errors.length) throw new AggregateError(errors, 'scratch DB teardown');
 }
 
