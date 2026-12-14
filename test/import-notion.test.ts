@@ -1,4 +1,5 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -77,6 +78,8 @@ describe('YG-115 Notion import: dry-run', () => {
     expect(p.excludedLinks).toBe(2);
     expect(p.excluded).toEqual({ '제외 규칙': 1 });
     expect(text).not.toMatch(new RegExp(`남의|${OTHER}`));
+    expect(text).not.toMatch(/[0-9a-f]{32}/);
+    expect(text).toContain('가짜 홈 [1a2b…]');
     expect(p.titleIssues.map((t) => t.reason).sort()).toEqual(['200자로 자름', '빈 제목 → 제목 없음', '빈 제목 → 제목 없음']);
     // Symlinks: one leaving the export is refused and never read; one staying inside is followed like a file.
     expect(p.rejected).toEqual([expect.objectContaining({ where: `${P}/바깥 링크 9a2b3c4d5e6f40718293a4b5c6d7e8f9.md`, reason: '입력 폴더 밖' })]);
@@ -101,6 +104,16 @@ describe('YG-115 Notion import: dry-run', () => {
     expect(() => readList(allowFile, 'allowlist')).toThrow('1번째 항목');
   });
 
+  it('treats an allowlist file with no ids as matching nothing', async () => {
+    const allowFile = join(work, 'empty.txt');
+    writeFileSync(allowFile, '# 아직 비어 있음\n\n');
+    const p = plan(input, { allowlist: readList(allowFile, 'allowlist') });
+    expect(p.allowlist).toEqual({ matched: 0, unmatched: [] });
+    expect(p.docs).toEqual([]);
+    expect(report(p)).toContain('일치 root 0');
+    await expect(run(p, 'unused')).rejects.toThrow('일치하는 root 페이지가 없습니다');
+  });
+
   it('refuses to apply when no allowlisted root matches or nothing is left to import, and names no excluded page', async () => {
     const none = plan(input, { allowlist: ['deadbeefdeadbeefdeadbeefdeadbeef'] });
     expect(none.allowlist).toEqual({ matched: 0, unmatched: ['dead…'] });
@@ -119,6 +132,23 @@ describe('YG-115 Notion import: dry-run', () => {
     expect(existsSync(join(work, 'state'))).toBe(false);
   });
 
+  it('leaves an id-less top-level page out of an allowlisted import', () => {
+    writeFileSync(join(input, P, '메모.md'), '# 메모\n\nNotion id가 없는 최상위 페이지\n');
+    const p = plan(input, { allowlist: [HOME] });
+    expect(p.excluded).toEqual({ 'allowlist 밖': 2 });
+    expect(p.docs.some((d) => d.title === '메모')).toBe(false);
+    expect(report(p)).not.toContain('메모');
+    expect(plan(input).top.map((t) => t.id)).toEqual([HOME, OTHER, 'id 없음']);
+  });
+
+  it('never names an excluded page through a link to something missing under it', () => {
+    appendFileSync(join(input, P, `가짜 홈 ${HOME}.md`), `\n[없는 첨부](남의%20공유%20페이지%20${OTHER}/missing.png) [폴더](남의%20공유%20페이지%20${OTHER})\n`);
+    for (const p of [plan(input, { exclude: [OTHER] }), plan(input, { allowlist: [HOME] })]) {
+      expect(p.excludedLinks).toBe(4);
+      expect(report(p)).not.toMatch(new RegExp(`남의|${OTHER}`));
+    }
+  });
+
   it('cleans titles and parses quoted CSV cells', () => {
     expect(cleanTitle('  ')).toBe('제목 없음');
     expect(cleanTitle('Untitled')).toBe('제목 없음');
@@ -133,7 +163,11 @@ describe('YG-115 Notion import: apply', () => {
   it('rebuilds the tree under one private root, swaps links and files, and a rerun changes nothing', async () => {
     const me = await owner();
     const p = plan(input, { exclude: ['남의 공유 페이지'] });
-    const first = await run(p, me.token);
+    const lines: string[] = [];
+    const first = await apply(p, { baseUrl: 'http://localhost', token: me.token, stateDir: join(work, 'state'), fetch: viaApp, log: (line) => lines.push(line) });
+    const logged = lines.join('\n') + readFileSync(join(work, 'state', 'import.log'), 'utf8');
+    expect(logged).toContain('created');
+    expect(logged).not.toMatch(new RegExp(`남의|${OTHER}|[0-9a-f]{32}|${me.token}`));
     expect(first).toMatchObject({ created: 10, uploaded: 3, recovered: 0 });
 
     const docs = await documentsOf(me.id);
@@ -189,8 +223,8 @@ describe('YG-115 Notion import: apply', () => {
     await run(plan(input, { exclude: [OTHER] }), clean.token, join(work, 'clean'));
     const expected = await shape(clean.id);
     let calls = 0;
-    await run(plan(input, { exclude: [OTHER] }), clean.token, join(work, 'count'), (async (url: string, init?: RequestInit) => { calls++; return viaApp(url, init); }) as typeof fetch);
-    expect(calls).toBe(22); // 10 creates, 3 uploads, 9 bodies
+    await run(plan(input, { exclude: [OTHER] }), (await owner()).token, join(work, 'count'), (async (url: string, init?: RequestInit) => { calls++; return viaApp(url, init); }) as typeof fetch);
+    expect(calls).toBe(24); // 1 root check, 10 creates, 1 root body, 3 uploads, 9 bodies
 
     for (const replyLost of [false, true]) {
       for (let stopAt = 1; stopAt <= calls; stopAt++) {
@@ -206,11 +240,34 @@ describe('YG-115 Notion import: apply', () => {
     }
   }, 120_000);
 
+  it('never adopts an existing same-named root: stops unless --new-root, even after a failed first request', async () => {
+    const me = await owner();
+    const auth = { authorization: `Bearer ${me.token}`, 'content-type': 'application/json' };
+    const old = await (await app.request('/api/documents', { method: 'POST', headers: auth, body: JSON.stringify({ title: ROOT_TITLE, body: '예전 루트' }) })).json();
+    await app.request(`/api/documents/${old.id}/share`, { method: 'POST', headers: auth });
+    const p = plan(input, { exclude: [OTHER] });
+    await expect(run(p, me.token, join(work, 'fresh'))).rejects.toThrow('이미 1개 있습니다');
+    expect(await documentsOf(me.id)).toHaveLength(1);
+
+    // First POST never reaches the server, then a rerun: the old root must not be taken for the one that was asked for.
+    let n = 0;
+    const lost = (async (url: string, init?: RequestInit) => { if (init?.method === 'POST' && ++n === 1) throw new Error('network down'); return viaApp(url, init); }) as typeof fetch;
+    await expect(apply(p, { baseUrl: 'http://localhost', token: me.token, stateDir: join(work, 'resume'), newRoot: true, fetch: lost })).rejects.toThrow('network down');
+    await expect(run(p, me.token, join(work, 'resume'))).rejects.toThrow('이미 1개 있습니다');
+    const result = await apply(p, { baseUrl: 'http://localhost', token: me.token, stateDir: join(work, 'resume'), newRoot: true, fetch: viaApp });
+    expect(result.rootId).not.toBe(old.id);
+    const docs = await documentsOf(me.id);
+    expect(docs.find((d) => d.id === old.id)).toMatchObject({ body: '예전 루트', share_token: expect.any(String) });
+    expect(docs.filter((d) => d.id !== old.id).every((d) => d.share_token === null)).toBe(true);
+    expect(docs).toHaveLength(11);
+  });
+
   it('refuses a mapping made for another target and never echoes the token in errors', async () => {
     const me = await owner();
     const p = plan(input, { exclude: [OTHER] });
     await expect(run(p, 'ygpat_' + 'x'.repeat(43))).rejects.toThrow(/401 Unauthorized$/);
     await expect(run(p, 'ygpat_' + 'x'.repeat(43))).rejects.not.toThrow(/ygpat_/);
+    await run(p, me.token);
     await expect(apply(p, { baseUrl: 'http://127.0.0.1', token: me.token, stateDir: join(work, 'state'), fetch: viaApp })).rejects.toThrow('다른 대상');
   });
 
@@ -235,6 +292,23 @@ describe('YG-115 Notion import: nested zips', () => {
     await expect(run(before, 'unused')).rejects.toThrow('--unzip-nested');
     unzipNested(input, () => {});
     expect(plan(input, { exclude: [OTHER] }).docs.map((d) => d.title)).toContain('새 페이지');
+  });
+
+  it('extracts only as its own CLI step, never during a dry-run', () => {
+    writeFileSync(join(input, 'Part-3.zip'), zip([{ name: 'Part-3/셋째 9b2b3c4d5e6f40718293a4b5c6d7e8f9.md', data: '# 셋째\n' }]));
+    const cli = (...args: string[]) => spawnSync(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'scripts/import-notion.ts', input, ...args], { encoding: 'utf8' });
+    const before = tree(input);
+    const mixed = cli('--dry-run', '--unzip-nested');
+    expect(mixed.status).toBe(1);
+    const dry = cli();
+    expect(dry.status).toBe(0);
+    expect(dry.stdout).toContain('풀지 않은 중첩 zip 1');
+    expect(tree(input)).toEqual(before);
+    const unzip = cli('--unzip-nested');
+    expect(unzip.status).toBe(0);
+    expect(unzip.stdout).toContain('문서 쓰기 없음');
+    expect(unzip.stdout).not.toContain('쓰기 없이 끝났습니다');
+    expect(existsSync(join(input, 'Part-3', 'Part-3', '셋째 9b2b3c4d5e6f40718293a4b5c6d7e8f9.md'))).toBe(true);
   });
 
   it.each([

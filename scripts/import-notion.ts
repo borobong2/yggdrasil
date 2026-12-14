@@ -132,12 +132,13 @@ export function plan(input: string, options: { exclude?: string[]; allowlist?: s
   const rules = new Set((options.exclude ?? []).map((v) => notionId(v) ?? v.normalize('NFC').trim()));
   const exclude = (node: Node, why: string) => { if (!excluded.has(node)) excluded.set(node, why); node.children.forEach((child) => exclude(child, why)); };
   for (const node of all) if (!excluded.has(node) && (node.hash && rules.has(node.hash) || rules.has(node.rawTitle.normalize('NFC').trim()) || rules.has(node.title))) exclude(node, '제외 규칙');
-  // The shallowest pages carrying a Notion id are the workspace's top-level pages; id-less wrapper folders are looked through.
-  const tops: Node[] = []; const findTops = (nodes: Node[]) => { for (const n of nodes) if (n.hash) tops.push(n); else findTops(n.children); }; findTops(tree);
+  // Top-level pages: the shallowest pages, looking through id-less wrapper folders. An id-less page is a top-level page
+  // too, so an allowlist (which can only name ids) leaves it out.
+  const tops: Node[] = []; const findTops = (nodes: Node[]) => { for (const n of nodes) if (n.hash || n.kind !== 'folder') tops.push(n); else findTops(n.children); }; findTops(tree);
   let allowlist: { matched: number; unmatched: string[] } | undefined;
   if (options.allowlist) {
     const allowed = new Set(options.allowlist);
-    for (const n of tops) if (!allowed.has(n.hash!) && !excluded.has(n)) exclude(n, 'allowlist 밖');
+    for (const n of tops) if (!(n.hash && allowed.has(n.hash)) && !excluded.has(n)) exclude(n, 'allowlist 밖');
     const found = new Set(tops.map((n) => n.hash));
     // Ids are shown masked: the list is the user's own and may be pasted into chats or tickets.
     allowlist = { matched: [...allowed].filter((id) => found.has(id)).length, unmatched: [...allowed].filter((id) => !found.has(id)).map((id) => `${id.slice(0, 4)}…`) };
@@ -152,7 +153,7 @@ export function plan(input: string, options: { exclude?: string[]; allowlist?: s
   tree.forEach(prune);
   // Excluded pages stay out of every part of the report too: counted, never named.
   const excludedDirs = [...excluded.keys()].map((n) => n.key + '/');
-  const excludedEntries = new Set([...excluded.keys()].flatMap((n) => [n.md?.rel, n.csv?.rel, n.key + '.csv']));
+  const excludedEntries = new Set([...excluded.keys()].flatMap((n) => [n.key, n.md?.rel, n.csv?.rel, n.key + '.csv']));
   const isExcluded = (rel: string) => excludedEntries.has(rel) || excludedDirs.some((dir) => rel.startsWith(dir));
 
   const nodeByRel = new Map<string, Node>(); const byHash = new Map<string, Node | null>();
@@ -193,11 +194,11 @@ export function plan(input: string, options: { exclude?: string[]; allowlist?: s
       if (!target) return whole;
       const issue = (reason: string) => { if (issues) links.push({ where: node.key, what: href, reason }); return whole; };
       if ('reason' in target) return issue(target.reason);
+      if ('excluded' in target) { if (issues) excludedLinks++; return whole; }
       if ('node' in target) {
         if (excluded.has(target.node)) { if (issues) excludedLinks++; return whole; }
         return `${bang}[${label}](#document-${ids.doc(target.node)}${title})`;
       }
-      if (isExcluded(target.file.rel)) { if (issues) excludedLinks++; return whole; }
       const reason = fileVerdict(target.file);
       if (reason) { if (issues) rejectedFiles.set(target.file.rel, reason); return issue(`거부 파일: ${reason}`); }
       if (issues) fileRefs.set(`${node.key}\n${target.file.rel}`, target.file);
@@ -205,7 +206,7 @@ export function plan(input: string, options: { exclude?: string[]; allowlist?: s
     });
     return split(text);
   };
-  const resolve = (href: string, dir: string): { node: Node } | { file: Entry } | { reason: string } | null => {
+  const resolve = (href: string, dir: string): { node: Node } | { file: Entry } | { reason: string } | { excluded: true } | null => {
     if (/^[a-z][a-z0-9+.-]*:/i.test(href)) {
       const id = href.match(/^https?:\/\/(?:www\.)?notion\.so\/[^?#]*?([0-9a-f]{32})(?:[?#]|$)/i)?.[1]?.toLowerCase();
       const node = id ? byHash.get(id) : undefined;
@@ -217,6 +218,8 @@ export function plan(input: string, options: { exclude?: string[]; allowlist?: s
     if (path.startsWith('/') || path.includes('\\') || /^[a-z]:/i.test(path)) return { reason: '절대경로 거부' };
     const rel = posix.normalize(posix.join(dir, path));
     if (rel === '..' || rel.startsWith('../')) return { reason: '입력 폴더 밖 경로 거부' };
+    // Anything under an excluded page, present or not, is only counted: its path would name the page.
+    if (isExcluded(rel)) return { excluded: true };
     const node = nodeByRel.get(rel); if (node) return { node };
     const file = files.get(rel); if (file) return { file };
     return { reason: '대상 없음' };
@@ -236,7 +239,7 @@ export function plan(input: string, options: { exclude?: string[]; allowlist?: s
     titleIssues: titleIssues.filter((t) => !excluded.has(t.node!)),
     zips: zips.filter((z) => !existsSync(z.abs.slice(0, -4)) && !isExcluded(z.rel)),
     excluded: [...excluded].filter(([n, why]) => !n.parent || excluded.get(n.parent) !== why).reduce<Record<string, number>>((counts, [, why]) => ({ ...counts, [why]: (counts[why] ?? 0) + 1 }), {}),
-    top: tops.filter((n) => !excluded.has(n)).map((n) => ({ title: n.title, id: n.hash!, size: count(n) })),
+    top: tops.filter((n) => !excluded.has(n)).map((n) => ({ title: n.title, id: n.hash ?? 'id 없음', size: count(n) })),
     unreferenced: [...files.values()].filter((f) => !['.md', '.csv'].includes(ext(f.rel)) && !referenced.has(f.rel) && !rejectedFiles.has(f.rel) && !isExcluded(f.rel)).length,
     totalFiles: [...files.values()].filter((f) => !['.md', '.csv'].includes(ext(f.rel))).length
   };
@@ -298,6 +301,9 @@ function split(text: string): string[] {
   return [...parts, text];
 }
 
+/** Notion ids (and dashed uuids) cut to 4 characters in anything printed or logged; the mapping file keeps them whole. */
+export const maskIds = (text: string) => text.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}/gi, (id) => `${id.slice(0, 4)}…`);
+
 export function report(p: Plan): string {
   const kinds = (k: Node['kind']) => p.docs.filter((n) => n.kind === k).length;
   const list = (items: string[]) => items.length ? items.map((i) => `  - ${i}`) : ['  - 없음'];
@@ -317,13 +323,13 @@ export function report(p: Plan): string {
     `- 풀지 않은 중첩 zip ${p.zips.length}${p.zips.length ? ' (--apply 불가: --unzip-nested 로 먼저 푸세요)' : ''}:`, ...list(p.zips.map((z) => z.rel)),
     `- 가져올 최상위 페이지 ${p.top.length} (남이 소유하고 나에게 공유된 페이지인지 확인 후 --exclude 또는 --root-allowlist 로 빼세요):`,
     ...list(p.top.map((t) => `${t.title} [${t.id}] 하위 포함 ${t.size}`))
-  ].join('\n');
+  ].map(maskIds).join('\n');
 }
 
-type State = { version: 1; target: string; docs: Record<string, { id?: string; parentId: string | null; title: string; bodyHash?: string }>; files: Record<string, { id: string; documentId: string; done?: boolean }> };
+type State = { version: 1; target: string; docs: Record<string, { id?: string; nonce?: string; parentId: string | null; title: string; bodyHash?: string }>; files: Record<string, { id: string; documentId: string; done?: boolean }> };
 
 /** Writes the plan through the HTTP API. Every step is recorded before and after it runs, so a rerun picks up where it stopped. */
-export async function apply(p: Plan, options: { baseUrl: string; token: string; stateDir: string; fetch?: typeof fetch; log?: (line: string) => void }) {
+export async function apply(p: Plan, options: { baseUrl: string; token: string; stateDir: string; newRoot?: boolean; fetch?: typeof fetch; log?: (line: string) => void }) {
   if (p.zips.length) throw new Error('풀지 않은 중첩 zip이 있습니다. --unzip-nested 로 먼저 푸세요.');
   if (p.allowlist?.matched === 0) throw new Error('--root-allowlist 와 일치하는 root 페이지가 없습니다. 목록을 확인하세요.');
   if (!p.docs.length) throw new Error('가져올 페이지가 없습니다.');
@@ -332,7 +338,7 @@ export async function apply(p: Plan, options: { baseUrl: string; token: string; 
   mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
   const stateFile = join(options.stateDir, 'mapping.json');
   const logFile = join(options.stateDir, 'import.log');
-  const log = (line: string) => { appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 }); options.log?.(line); };
+  const log = (raw: string) => { const line = maskIds(raw); appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 }); options.log?.(line); };
   const state: State = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : { version: 1, target: base.origin, docs: {}, files: {} };
   if (state.target !== base.origin) throw new Error(`이 매핑은 다른 대상(${state.target})용입니다. --state-dir 를 따로 주세요.`);
   const save = () => { writeFileSync(stateFile + '.tmp', JSON.stringify(state, null, 1), { mode: 0o600 }); renameSync(stateFile + '.tmp', stateFile); };
@@ -345,25 +351,35 @@ export async function apply(p: Plan, options: { baseUrl: string; token: string; 
     return data;
   };
 
-  let live: { id: string; title: string; parentId: string | null }[] | undefined;
+  // A page is created with a one-off marker recorded in the mapping first, so a page whose reply was lost is found
+  // again by that marker, never by its title. The body pass overwrites the marker.
+  const marker = (nonce: string) => `<!-- notion-import ${nonce} -->`;
+  let live: { id: string; title: string; parentId: string | null; body: string }[] | undefined;
+  const listLive = async () => live ??= await call('GET', '/api/documents') as unknown as typeof live;
   const stats = { created: 0, recovered: 0, reused: 0, uploaded: 0, bodies: 0, unchanged: 0 };
   const ensureDoc = async (key: string, title: string, parentId: string | null): Promise<string> => {
     const known = state.docs[key];
     if (known?.id) { stats.reused++; return known.id; }
-    if (known) {
-      // The last run asked for this page but stopped before writing its id down: adopt the page it made, if any.
-      live ??= await call('GET', '/api/documents') as unknown as typeof live;
-      const mapped = new Set(Object.values(state.docs).map((d) => d.id));
-      const orphan = live!.find((d) => d.parentId === parentId && d.title === title && !mapped.has(d.id));
-      if (orphan) { state.docs[key] = { ...known, id: orphan.id }; save(); stats.recovered++; log(`recovered ${key}`); return orphan.id; }
+    if (known?.nonce) {
+      const orphan = (await listLive())!.find((d) => d.body.includes(marker(known.nonce!)));
+      if (orphan) { state.docs[key] = { parentId, title, id: orphan.id }; save(); stats.recovered++; log(`recovered ${key}`); return orphan.id; }
     }
-    state.docs[key] = { parentId, title }; save();
-    const { id } = await call('POST', '/api/documents', { title, parentId }) as { id: string };
+    const nonce = randomUUID();
+    state.docs[key] = { parentId, title, nonce }; save();
+    const { id } = await call('POST', '/api/documents', { title, parentId, body: marker(nonce) }) as { id: string };
     state.docs[key] = { parentId, title, id }; save(); stats.created++; log(`created ${key}`);
     return id;
   };
 
+  if (!state.docs['']?.id) {
+    // No root in this mapping: a same-named root most likely means a lost mapping folder, and a second full tree.
+    const nonce = state.docs['']?.nonce;
+    const existing = (await listLive())!.filter((d) => d.parentId === null && d.title === ROOT_TITLE && !(nonce && d.body.includes(marker(nonce))));
+    if (existing.length && !options.newRoot) throw new Error(`같은 이름의 최상위 문서 "${ROOT_TITLE}"가 이미 ${existing.length}개 있습니다. 예전 매핑 폴더가 있으면 --state-dir 로 지정하세요. 따로 새 루트를 만들려면 --new-root.`);
+    if (existing.length) log(`경고: 같은 이름의 루트 ${existing.length}개가 있지만 --new-root 로 새로 만듭니다`);
+  }
   const rootId = await ensureDoc('', ROOT_TITLE, null);
+  if (state.docs['']!.bodyHash === undefined) { await call('PATCH', `/api/documents/${rootId}`, { body: '' }); state.docs['']!.bodyHash = sha(''); save(); }
   const ids = new Map<Node, string>();
   for (const node of p.docs) ids.set(node, await ensureDoc(node.key, node.title, node.parent ? ids.get(node.parent)! : rootId));
 
@@ -448,11 +464,12 @@ async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     apply: { type: 'boolean', default: false }, 'dry-run': { type: 'boolean', default: false }, 'unzip-nested': { type: 'boolean', default: false },
     exclude: { type: 'string', multiple: true, default: [] }, 'exclude-file': { type: 'string' }, 'root-allowlist': { type: 'string' },
-    'state-dir': { type: 'string' }, url: { type: 'string' }
+    'state-dir': { type: 'string' }, url: { type: 'string' }, 'new-root': { type: 'boolean', default: false }
   } });
   const input = positionals[0];
-  if (!input || positionals.length > 1 || values.apply && values['dry-run']) throw new Error('사용법: tsx scripts/import-notion.ts <export 폴더> [--apply] [--exclude <제목|id>] [--exclude-file f] [--root-allowlist f] [--state-dir d] [--unzip-nested]');
-  if (values['unzip-nested']) unzipNested(input);
+  // Extracting writes into the export folder, so it is its own step: never part of a dry-run or an import.
+  if (!input || positionals.length > 1 || [values.apply, values['dry-run'], values['unzip-nested']].filter(Boolean).length > 1) throw new Error('사용법: tsx scripts/import-notion.ts <export 폴더> [--apply] [--exclude <제목|id>] [--exclude-file f] [--root-allowlist f] [--state-dir d] [--new-root] [--unzip-nested]  (--dry-run, --apply, --unzip-nested 는 함께 쓸 수 없음)');
+  if (values['unzip-nested']) { unzipNested(input); console.log('중첩 zip을 입력 폴더 안에 풀었습니다(문서 쓰기 없음). 이제 dry-run 으로 다시 확인하세요.'); return; }
   const p = plan(input, {
     exclude: [...values.exclude!, ...(values['exclude-file'] ? readList(values['exclude-file'], 'exclude') : [])],
     allowlist: values['root-allowlist'] ? readList(values['root-allowlist'], 'allowlist') : undefined
@@ -465,7 +482,7 @@ async function main() {
   if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error('토큰 보호를 위해 localhost 밖은 https 만 허용합니다.');
   const stateDir = values['state-dir'] ?? join(homedir(), '.yggdrasil', 'notion-import', sha(`${p.root}\n${url.origin}`).slice(0, 12));
   console.log(`\n매핑·로그: ${stateDir}`);
-  const result = await apply(p, { baseUrl, token, stateDir, log: (line) => console.log(line) })
+  const result = await apply(p, { baseUrl, token, stateDir, newRoot: values['new-root'], log: (line) => console.log(line) })
     .catch((error: Error) => { throw new Error(`${error.message}\n같은 명령을 다시 실행하면 이어서 진행합니다.`); });
   console.log(`루트 문서: #document-${result.rootId} (공유 꺼짐)`);
 }
