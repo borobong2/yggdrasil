@@ -1,0 +1,51 @@
+# PR checks for feature → develop and release develop → main; also runs on develop pushes and from deploy.yml.
+# No secrets, no OIDC, no environment: PR code runs here with a read-only token and a throwaway database.
+name: ci
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop]
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow_ref }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          # scripts/test-db-target.mjs only accepts localhost + yggdrasil_test_<name>.
+          POSTGRES_DB: yggdrasil_test_ci
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U test -d yggdrasil_test_ci"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      DATABASE_URL: postgres://test:test@127.0.0.1:5432/yggdrasil_test_ci
+      HUSKY: '0' # no git hooks on runners
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run db:migrate
+      - run: npm test
+      - run: npm run build
