@@ -103,7 +103,9 @@ describe('YG-115 Notion import: dry-run', () => {
     const allowFile = join(work, 'allow.txt');
     writeFileSync(allowFile, `# 내 페이지\n1a2b3c4d-5e6f-4071-8293-a4b5c6d7e8f1\ndeadbeefdeadbeefdeadbeefdeadbeef\n`);
     const p = plan(input, { allowlist: readList(allowFile, 'allowlist') });
-    expect(p.excluded).toEqual({ 'allowlist 밖': 1 });
+    // The other owner's page, and the symlink leaving the export: outside the allowlist, so not even resolved.
+    expect(p.excluded).toEqual({ 'allowlist 밖': 2 });
+    expect(p.rejected).toEqual([]);
     expect(p.allowlist).toEqual({ matched: 1, unmatched: ['dead…'] });
     const text = report(p);
     expect(text).toContain('root allowlist: 일치 root 1, 미일치 id 1 (dead…)');
@@ -146,7 +148,7 @@ describe('YG-115 Notion import: dry-run', () => {
   it('leaves an id-less top-level page out of an allowlisted import', () => {
     writeFileSync(join(input, P, '메모.md'), '# 메모\n\nNotion id가 없는 최상위 페이지\n');
     const p = plan(input, { allowlist: [HOME] });
-    expect(p.excluded).toEqual({ 'allowlist 밖': 2 });
+    expect(p.excluded).toEqual({ 'allowlist 밖': 3 }); // the other owner's page, the outward symlink, 메모
     expect(p.docs.some((d) => d.title === '메모')).toBe(false);
     expect(report(p)).not.toContain('메모');
     expect(plan(input).top.map((t) => t.id)).toEqual([HOME, OTHER, 'id 없음']);
@@ -664,6 +666,42 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
     expect(shapes[1]).toEqual(shapes[0]);
   });
 
+  it('lets --exclude win over the allowlist also for an id a folder inherits from its page', () => {
+    const source = join(work, 'both'); copyModern(source, ['동명', '고아 폴더']);
+    const { result: p, seen } = traced(() => plan(source, { allowlist: [A], exclude: [A] }));
+    expect(seen.filter(([, rel]) => rel.includes('루트 A'))).toEqual([]);
+    expect(p.docs).toEqual([]);
+    p.cleanup();
+  });
+
+  it('never lists a folder rule R leaves out: an unreadable one changes nothing, in a dry-run or the CLI', () => {
+    const source = join(work, 'locked'); copyModern(source, ['동명', '고아 폴더']);
+    const locked = [join(source, 'Workspace', '루트 B'), join(source, 'Workspace', '무ID')];
+    for (const dir of locked) chmodSync(dir, 0o000);
+    try {
+      const { result: p, seen } = traced(() => plan(source, { allowlist: [A] }));
+      expect(seen.filter(([, rel]) => /루트 B|무ID\//.test(rel))).toEqual([]);
+      expect(p.docs.map((d) => d.title).sort()).toEqual(['Workspace', '루트 A', '자식'].sort());
+      p.cleanup();
+      writeFileSync(join(work, 'allow.txt'), `${A}\n`);
+      const out = spawnSync(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'scripts/import-notion.ts', source, '--root-allowlist', join(work, 'allow.txt')], { encoding: 'utf8' });
+      expect(out.status).toBe(0);
+      expect(out.stdout + out.stderr).not.toMatch(/루트 B|무ID|EACCES|<입력>/);
+    } finally { for (const dir of locked) chmodSync(dir, 0o755); }
+  });
+
+  it('keeps file system access in notion-io.ts, and every read of the export behind gate()', () => {
+    const script = readFileSync('scripts/import-notion.ts', 'utf8');
+    expect(script).not.toMatch(/from 'node:fs'|require\('node:fs'\)|from 'fs'/);
+    expect(script).not.toMatch(/\b(readFileSync|readdirSync|openSync|statSync|lstatSync|realpathSync|opendirSync|existsSync|readSync)\(/);
+    expect(readFileSync('scripts/notion-rows.ts', 'utf8')).not.toMatch(/node:fs/);
+    const io = readFileSync('scripts/notion-io.ts', 'utf8');
+    const door = io.slice(io.indexOf('export const input = {'), io.indexOf('\nfunction readZip'));
+    const methods = door.split('\n').filter((line) => /^  \w+: \(/.test(line));
+    expect(methods.length).toBe(7);
+    for (const line of methods) expect(door.slice(door.indexOf(line)).split('\n').slice(0, 2).join('\n')).toMatch(/gate\('/);
+  });
+
   it('fuzz: reads only what rule R keeps, across random folders, parts, inner zips, id-less and nested ids', () => {
     let seed = 0x5eed;
     const rand = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
@@ -672,36 +710,50 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
     const coverage = { reads: 0, unsure: 0, brokenKept: 0, dropped: 0 };
     for (let round = 0; round < 60; round++) {
       let serial = 0; const hex = () => (++serial).toString(16).padStart(8, '0') + (round + 1).toString(16).padStart(24, 'f');
-      const files: { name: string; data: string | Buffer; keep: boolean }[] = [];
-      const allow = new Set<string>(); let unsure = 0;
+      // `keep`: kept under the allowlist; `owners`: the page ids the file belongs to, for --exclude.
+      const files: { name: string; data: string | Buffer; keep: boolean; owners: string[] }[] = [];
+      // Folders that cannot be judged, by the ids of the pages of their name (--exclude, which wins, may claim them).
+      const allow = new Set<string>(); const unsureBy: string[][] = [];
+      const add = (name: string, data: string | Buffer, keep: boolean, owners: string[]) => files.push({ name, data, keep, owners });
+      // Entries inside generated zips, where they land when extracted: kept with their zip, unless their own id is excluded.
+      const entries: { name: string; zip: string; owners: string[] }[] = [];
       const wrap = rand() < 0.6 ? 'W/' : '';
+      const wrappers = new Set(wrap ? ['W'] : []);
       // A page's folder content: attachments, a child page, an inner zip, sometimes a broken zip.
       // `wrapper`: the folder is a wrapper right under the root, so its child page is itself a top-level page.
-      const fill = (dir: string, keep: boolean, wrapper = false) => {
+      const fill = (dir: string, keep: boolean, owners: string[], wrapper = false) => {
         const childId = hex(); if (rand() < 0.4) allow.add(childId); // a deep allowlisted id must not promote anything
-        const childKeep = wrapper ? allow.has(childId) : keep;
-        files.push({ name: `${dir}/자식 ${childId}.md`, data: `# 자식\n`, keep: childKeep });
-        files.push({ name: `${dir}/${pick(['그림.png', '첨부.png'])}`, data: png, keep });
-        if (rand() < 0.5) files.push({ name: `${dir}/자식/깊은.png`, data: png, keep: childKeep });
-        if (rand() < 0.4) files.push({ name: `${dir}/inner.zip`, data: zip([{ name: `속 ${hex()}.md`, data: '# 속\n' }, { name: 'img.png', data: png }]), keep });
-        if (rand() < 0.2) files.push({ name: `${dir}/bad.zip`, data: 'not a zip', keep });
+        const childKeep = wrapper ? allow.has(childId) : keep; const childOwners = [...owners, childId];
+        add(`${dir}/자식 ${childId}.md`, `# 자식\n`, childKeep, childOwners);
+        add(`${dir}/${pick(['그림.png', '첨부.png'])}`, png, keep, owners);
+        if (rand() < 0.5) add(`${dir}/자식/깊은.png`, png, childKeep, childOwners);
+        if (rand() < 0.4) {
+          const inner = `속 ${hex()}`;
+          add(`${dir}/inner.zip`, zip([{ name: `${inner}.md`, data: '# 속\n' }, { name: 'img.png', data: png }]), keep, owners);
+          entries.push({ name: `${dir}/${inner}.md`, zip: `${dir}/inner.zip`, owners: [] }, { name: `${dir}/img.png`, zip: `${dir}/inner.zip`, owners: [] });
+        }
+        if (rand() < 0.2) add(`${dir}/bad.zip`, 'not a zip', keep, owners);
+        return childId;
       };
       for (let r = 0, n = 1 + Math.floor(rand() * 4); r < n; r++) {
         const title = `p${round}x${r}`; const rid = hex(); const allowed = rand() < 0.5; if (allowed) allow.add(rid);
         switch (pick(['new', 'old', 'idless', 'orphan', 'twins', 'loose', 'stray-zip'])) {
-          case 'new': files.push({ name: `${wrap}${title} ${rid}.md`, data: `# ${title}\n`, keep: allowed }); fill(`${wrap}${title}`, allowed); break;
-          case 'old': files.push({ name: `${wrap}${title} ${rid}.md`, data: `# ${title}\n`, keep: allowed }); fill(`${wrap}${title} ${rid}`, allowed); break;
-          case 'idless': files.push({ name: `${wrap}${title}.md`, data: `# ${title}\n`, keep: false }); fill(`${wrap}${title}`, false); break;
+          case 'new': add(`${wrap}${title} ${rid}.md`, `# ${title}\n`, allowed, [rid]); fill(`${wrap}${title}`, allowed, [rid]); break;
+          case 'old': add(`${wrap}${title} ${rid}.md`, `# ${title}\n`, allowed, [rid]); fill(`${wrap}${title} ${rid}`, allowed, [rid]); break;
+          case 'idless': add(`${wrap}${title}.md`, `# ${title}\n`, false, []); fill(`${wrap}${title}`, false, []); break;
           // Under a wrapper it cannot be judged; right under the root it is a wrapper itself.
-          case 'orphan': if (wrap) { unsure++; fill(`${wrap}${title}`, false); } else fill(title, false, true); break;
+          case 'orphan': if (wrap) { unsureBy.push([]); fill(`${wrap}${title}`, false, []); } else { wrappers.add(title); fill(title, false, [], true); } break;
           case 'twins': {
-            const other = hex(); if (rand() < 0.5) allow.add(other); unsure++;
-            files.push({ name: `${wrap}${title} ${rid}.md`, data: `# ${title}\n`, keep: allowed });
-            files.push({ name: `${wrap}${title} ${other}.md`, data: `# ${title}\n`, keep: allow.has(other) });
-            fill(`${wrap}${title}`, false); break;
+            const other = hex(); if (rand() < 0.5) allow.add(other); unsureBy.push([rid, other]);
+            add(`${wrap}${title} ${rid}.md`, `# ${title}\n`, allowed, [rid]);
+            add(`${wrap}${title} ${other}.md`, `# ${title}\n`, allow.has(other), [other]);
+            fill(`${wrap}${title}`, false, [rid, other]); break;
           }
-          case 'loose': files.push({ name: `${wrap}${title}.png`, data: png, keep: false }); break;
-          case 'stray-zip': files.push({ name: `${wrap}${title}.zip`, data: zip([{ name: `${title} ${rid}.md`, data: '# 숨김\n' }]), keep: false }); break;
+          case 'loose': add(`${wrap}${title}.png`, png, false, []); break;
+          // Its page carries its own id: --exclude reaches it inside the zip too.
+          case 'stray-zip':
+            add(`${wrap}${title}.zip`, zip([{ name: `${title} ${rid}.md`, data: '# 숨김\n' }]), false, []);
+            entries.push({ name: `${wrap}${title} ${rid}.md`, zip: `${wrap}${title}.zip`, owners: [rid] }); break;
         }
       }
       // Each top-level file goes to disk or to one of two parts at random.
@@ -713,18 +765,33 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
         else parts[where < 0.7 ? 0 : 1]!.push(f);
       }
       parts.forEach((entries, i) => { if (entries.length) writeFileSync(join(source, `Export-${round}-Part-${i + 1}.zip`), zip(entries)); });
+      // --exclude some page ids (top-level or child, inherited by id-less folders too); a third of the rounds have no
+      // allowlist at all, where everything not excluded is kept and nothing is undecidable.
+      const ids = [...new Set(files.flatMap((f) => f.owners))];
+      const exclude = ids.filter(() => rand() < 0.25);
+      const withAllowlist = rand() < 0.67;
+      for (const f of files) f.keep = (withAllowlist ? f.keep : true) && !f.owners.some((o) => exclude.includes(o));
+      const unsure = withAllowlist ? unsureBy.filter((by) => !by.some((o) => exclude.includes(o))).length : 0;
       const keep = new Set(files.filter((f) => f.keep).map((f) => f.name));
-      const kept = (rel: string) => keep.has(rel) || [...keep].some((k) => k.endsWith('.zip') && rel.startsWith(posix.dirname(k) + '/') && !files.some((f) => f.name === rel && !f.keep));
-      const { result: p, seen } = traced(() => plan(source, { allowlist: [...allow] }));
+      for (const e of entries) if (keep.has(e.zip) && !e.owners.some((o) => exclude.includes(o))) keep.add(e.name);
+      const kept = (rel: string) => keep.has(rel);
+      const { result: p, seen } = traced(() => plan(source, { exclude, allowlist: withAllowlist ? [...allow] : undefined }));
+      // A folder may be listed when it is the root, a wrapper, or holds something kept.
+      const listable = (dir: string) => !dir || wrappers.has(dir) || [...keep].some((k) => k.startsWith(dir + '/'));
       for (const [kind, rel] of seen) {
-        if (kind === 'list' && /^Export-\d+-Part-\d\.zip$/.test(rel)) continue;
+        if (/^Export-\d+-Part-\d\.zip$/.test(rel)) continue; // a container
+        if ((kind === 'list' || kind === 'stat') && !rel.endsWith('.zip') && !/\.\w+$/.test(rel)) {
+          expect(listable(rel), `round ${round}: ${kind} ${rel}`).toBe(true); continue;
+        }
         expect(kept(rel), `round ${round}: ${kind} ${rel}`).toBe(true);
       }
       expect(p.undecidable, `round ${round}`).toBe(unsure);
       coverage.reads += seen.filter(([kind]) => kind !== 'list').length; coverage.unsure += unsure;
       coverage.brokenKept += p.zips.length; coverage.dropped += files.filter((f) => !f.keep).length;
-      // A broken zip is an error only where it is kept; elsewhere it is never opened.
-      expect(p.zips.length, `round ${round}`).toBe(files.filter((f) => f.keep && f.name.endsWith('bad.zip')).length);
+      // A broken zip is an error only where it is kept (and not under a folder pruned for holding no pages); elsewhere
+      // it is never opened.
+      expect(p.zips.every((z) => z.where.endsWith('bad.zip')), `round ${round}`).toBe(true);
+      expect(p.zips.length, `round ${round}`).toBeLessThanOrEqual(files.filter((f) => f.keep && f.name.endsWith('bad.zip')).length);
       p.cleanup();
     }
     // The cases above were really exercised, not skipped.

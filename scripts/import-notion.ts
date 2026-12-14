@@ -11,13 +11,13 @@
 // into a temp dir outside it (never under an excluded page), and removed when the run ends. Databases (CSV) are counted
 // and skipped, with their rows and row pages: they are left for the database migration.
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, posix, resolve as resolvePath, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { crc32, inflateRawSync } from 'node:zlib';
 import { isAllowedFile, MAX_FILE_BYTES } from '../src/server/storage.js';
+import { extractZip, gate, input as fromExport, own, type ZipIndex } from './notion-io.js';
+export { ioTrace } from './notion-io.js';
 
 export const ROOT_TITLE = 'Notion 이관';
 const UNTITLED = '제목 없음';
@@ -58,12 +58,6 @@ export function notionId(value: string): string | undefined {
   return /^[0-9a-f]{32}$/.test(id) ? id : undefined;
 }
 
-/** The real path even before the folder exists: resolve symlinks in the part that does exist. */
-function realPathOf(path: string): string {
-  let at = resolvePath(path); const rest: string[] = [];
-  while (!existsSync(at)) { rest.unshift(posix.basename(at)); at = resolvePath(at, '..'); }
-  return join(realpathSync(at), ...rest);
-}
 
 export type Verdict = { why: '제외 규칙' | 'allowlist 밖' | '판정 불가'; unit: string } | null;
 /** A split export's part: the only zip opened at the top of the export. */
@@ -73,28 +67,22 @@ const titleOf = (name: string) => name.replace(HASH, '').normalize('NFC').trim()
 
 /** Names directly inside each folder of the export, for telling page folders from wrappers by their sibling pages. */
 export class NameIndex {
-  private dirs = new Map<string, Set<string>>();
+  private dirs = new Map<string, Set<string>>(); private all = new Set<string>();
+  /** A path; a folder ends in "/". The folders above it are recorded too. */
   add(rel: string) {
     const parts = rel.replace(/\/$/, '').split('/');
     for (let i = 0; i < parts.length; i++) {
       const dir = parts.slice(0, i).join('/');
       if (!this.dirs.has(dir)) this.dirs.set(dir, new Set());
       this.dirs.get(dir)!.add(parts[i]!);
+      this.all.add(parts.slice(0, i + 1).join('/') + (i < parts.length - 1 || rel.endsWith('/') ? '/' : ''));
     }
     return this;
   }
   in(dir: string): Iterable<string> { return this.dirs.get(dir) ?? []; }
-  clone() { const copy = new NameIndex(); for (const [dir, names] of this.dirs) copy.dirs.set(dir, new Set(names)); return copy; }
+  paths(): Iterable<string> { return this.all; }
 }
 
-/** The one door to the export's content: every file read, zip index read and zip entry written passes here, and only
- *  for a path rule R keeps. Tests watch `ioTrace` to prove nothing left out is ever read. */
-export const ioTrace: { log: ((kind: 'read' | 'list' | 'extract', rel: string) => void) | null } = { log: null };
-function gate<T>(kind: 'read' | 'list' | 'extract', rel: string, verdict: Verdict, open: () => T): T {
-  if (verdict) throw new Error(`제외된 경로는 열지 않습니다: ${maskIds(rel)}`);
-  ioTrace.log?.(kind, rel);
-  return open();
-}
 
 /**
  * Rule R, by path alone, before anything is opened: whether a path of the export is left out, and why.
@@ -113,22 +101,25 @@ export function judgePath(rel: string, names: NameIndex, rules: Set<string>, all
   const isLeaf = (k: number) => k === last && !isDir;
   const base = (k: number) => (isLeaf(k) && PAGE_FILE.test(parts[k]!) ? parts[k]!.replace(PAGE_FILE, '') : parts[k]!);
   const unit = (k: number) => parts.slice(0, k + 1).join('/');
-  for (let k = 0; k <= last; k++) {
-    if (isLeaf(k) && !PAGE_FILE.test(parts[k]!)) break; // a file's own name is not a page
-    const id = base(k).match(HASH)?.[1]?.toLowerCase();
-    if (id && rules.has(id) || rules.has(titleOf(base(k)))) return { why: '제외 규칙', unit: unit(k) };
-  }
-  if (!allowed) return null;
   const dirOf = (k: number) => parts.slice(0, k).join('/');
   // The pages beside folder k that carry its name: "Title <id>.md", "Title.md", "Title <id>.csv", …
   const pagesFor = (k: number) => [...names.in(dirOf(k))].filter((n) => PAGE_FILE.test(n) && titleOf(n.replace(PAGE_FILE, '')) === titleOf(parts[k]!));
+  const pageId = (name: string) => name.replace(PAGE_FILE, '').match(HASH)?.[1]?.toLowerCase();
+  for (let k = 0; k <= last; k++) {
+    if (isLeaf(k) && !PAGE_FILE.test(parts[k]!)) break; // a file's own name is not a page
+    const own = base(k).match(HASH)?.[1]?.toLowerCase();
+    // An id-less folder carries the ids of the pages of its name beside it: excluded if any of them is.
+    const ids = own ? [own] : isLeaf(k) ? [] : pagesFor(k).map(pageId).filter((id): id is string => !!id);
+    if (ids.some((id) => rules.has(id)) || rules.has(titleOf(base(k)))) return { why: '제외 규칙', unit: unit(k) };
+  }
+  if (!allowed) return null;
   // A folder's own id, or the one it takes from its page: an id, null for an id-less page, or 'unsure'.
   const folderId = (k: number): string | null | 'unsure' => {
     const own = parts[k]!.match(HASH)?.[1]?.toLowerCase();
     if (own) return own;
     const pages = pagesFor(k);
     if (pages.length !== 1) return 'unsure';
-    return pages[0]!.replace(PAGE_FILE, '').match(HASH)?.[1]?.toLowerCase() ?? null;
+    return pageId(pages[0]!) ?? null;
   };
   let top = 0;
   if (last === 0 && isLeaf(0) && PART_ZIP.test(parts[0]!)) return null;
@@ -146,37 +137,49 @@ export function judgePath(rel: string, names: NameIndex, rules: Set<string>, all
   return null;
 }
 
-/** Walks the export without leaving it: a symlink is followed only when its real path stays inside the input folder.
- *  Extracted nested zips (`overlays`, in a temp dir) are merged in at the folder that held the zip; on a clash the
- *  export's own file wins. */
-function walk(input: string, overlays: { abs: string; rel: string }[] = []) {
-  const root = realpathSync(input);
-  if (!statSync(root).isDirectory()) throw new Error('입력은 Notion export zip을 푼 폴더여야 합니다. zip 파일이면 먼저 압축을 푸세요.');
+/** Walks the export without leaving it, and without entering what rule R leaves out. A folder's names are recorded
+ *  first (they decide how its siblings are judged), then each child is judged: a left-out folder is never listed, a
+ *  left-out file never looked at (a left-out page stays as an unread placeholder, as when it is left inside a zip).
+ *  A symlink is followed only when its real path stays inside. Extracted nested zips (`overlays`, in a temp dir) are
+ *  merged in at the folder that held the zip; on a clash the export's own file wins. */
+function walk(inputDir: string, overlays: { abs: string; rel: string }[], judge: (rel: string) => Verdict, names: NameIndex) {
+  const root = fromExport.realpath('', inputDir, null);
+  if (!fromExport.stat('', root, null).isDirectory()) throw new Error('입력은 Notion export zip을 푼 폴더여야 합니다. zip 파일이면 먼저 압축을 푸세요.');
   const files = new Map<string, Entry>(); const dirs = new Map<string, string[]>([['', []]]);
   const zips: Entry[] = []; const rejected: Issue[] = []; const seen = new Set([root]); let clashes = 0;
   const visit = (absDir: string, relDir: string, base: string) => {
-    for (const name of readdirSync(absDir).sort()) {
-      // macOS unzip leftovers: AppleDouble `._x.md` files would otherwise turn into garbage pages.
-      if (name === '__MACOSX' || name === '.DS_Store' || name.startsWith('._')) continue;
-      const rel = posix.join(relDir, name.normalize('NFC'));
-      let abs = join(absDir, name);
-      if (lstatSync(abs).isSymbolicLink()) {
+    // macOS unzip leftovers: AppleDouble `._x.md` files would otherwise turn into garbage pages.
+    const entries = fromExport.list(relDir, absDir, relDir ? judge(relDir + '/') : null)
+      .filter((e) => !(e.name === '__MACOSX' || e.name === '.DS_Store' || e.name.startsWith('._')))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const e of entries) names.add(posix.join(relDir, e.name.normalize('NFC')) + (e.isDirectory() ? '/' : ''));
+    for (const e of entries) {
+      const rel = posix.join(relDir, e.name.normalize('NFC'));
+      let abs = join(absDir, e.name); let isDir = e.isDirectory(); let size: number | undefined;
+      const placeholder = () => { if (PAGE_FILE.test(rel) && !files.has(rel)) files.set(rel, { rel, abs: '', size: 0 }); };
+      if (e.isSymbolicLink()) {
+        // Judged before it is followed, as a folder and as a file: a link left out is not even resolved.
+        if (judge(rel) || judge(rel + '/')) { placeholder(); continue; }
         let real: string;
-        try { real = realpathSync(abs); } catch { rejected.push({ where: rel, what: 'symlink', reason: '대상 없음' }); continue; }
+        try { real = fromExport.realpath(rel, abs, null); } catch { rejected.push({ where: rel, what: 'symlink', reason: '대상 없음' }); continue; }
         if (!inside(base, real)) { rejected.push({ where: rel, what: 'symlink', reason: '입력 폴더 밖' }); continue; }
-        abs = real;
-      }
-      const stat = statSync(abs);
-      if (stat.isDirectory()) {
+        const stat = fromExport.stat(rel, real, null);
+        abs = real; isDir = stat.isDirectory(); size = stat.isFile() ? stat.size : undefined;
+        if (!isDir && size === undefined) continue;
+      } else if (!isDir && !e.isFile()) continue;
+      if (isDir) {
+        if (judge(rel + '/')) continue;
         if (seen.has(abs)) { rejected.push({ where: rel, what: 'symlink', reason: '순환 또는 중복 폴더' }); continue; }
         seen.add(abs);
         if (!dirs.has(rel)) { dirs.get(relDir)!.push(rel); dirs.set(rel, []); }
         visit(abs, rel, base);
-      } else if (stat.isFile()) {
-        if (ext(name) === '.zip') zips.push({ rel, abs, size: stat.size });
-        else if (files.has(rel)) clashes++;
-        else files.set(rel, { rel, abs, size: stat.size });
+        continue;
       }
+      if (judge(rel)) { placeholder(); continue; }
+      size ??= fromExport.stat(rel, abs, null).size;
+      if (ext(rel) === '.zip') zips.push({ rel, abs, size });
+      else if (files.has(rel) && files.get(rel)!.abs) clashes++;
+      else files.set(rel, { rel, abs, size });
     }
   };
   visit(root, '', root);
@@ -184,32 +187,39 @@ function walk(input: string, overlays: { abs: string; rel: string }[] = []) {
   return { root, files, dirs, zips, rejected, clashes };
 }
 
+// An entry rule R keeps, written out of a zip: through the gate, so tests see it.
+const ioTraceExtract = (rel: string, verdict: Verdict) => gate('extract', rel, verdict, () => true);
+
 type Filters = { exclude?: string[]; allowlist?: string[] };
 const filterRules = (options: Filters) => new Set((options.exclude ?? []).map((v) => notionId(v) ?? v.normalize('NFC').trim()).filter(Boolean));
 const temps = new Set<string>();
-process.once('exit', () => { for (const dir of temps) rmSync(dir, { recursive: true, force: true }); });
+process.once('exit', () => { for (const dir of temps) own.remove(dir); });
 
 /** Reads the export into a page tree and works out everything --apply would do. Writes nothing to the input folder:
  *  nested zips that are not under an excluded page are extracted into a temp dir outside it, removed by cleanup()
  *  or at exit. A zip that cannot be extracted safely is listed and blocks --apply. */
 export function plan(input: string, options: Filters = {}) {
   let temp: string | undefined;
-  const cleanup = () => { if (temp) { rmSync(temp, { recursive: true, force: true }); temps.delete(temp); } };
+  const cleanup = () => { if (temp) { own.remove(temp); temps.delete(temp); } };
   const overlays: { abs: string; rel: string }[] = []; const tried = new Set<string>(); const failed: Issue[] = []; const skipped = new Set<string>();
   const oversized = new Map<string, number>(); const unsure = new Set<string>();
   try {
     // The indexes of the top-level parts first: whether a top-level folder is a wrapper or a page's folder depends on
     // pages that may sit in any part, so nothing is judged (or read) before all of them are known.
     const rules = filterRules(options); const allowed = options.allowlist && new Set(options.allowlist);
-    const partNames: string[] = [];
-    for (const z of walk(input).zips.filter((z) => !z.rel.includes('/') && PART_ZIP.test(z.rel))) {
+    // Every name seen inside a zip so far, where it lands: pages there decide folders on disk, and the other way round.
+    const zipNames: string[] = [];
+    const root = fromExport.realpath('', input, null);
+    for (const e of fromExport.list('', root, null)) {
+      if (!e.isFile() || !PART_ZIP.test(e.name)) continue;
+      const rel = e.name.normalize('NFC');
       try {
-        const zip = gate('list', z.rel, judgePath(z.rel, new NameIndex(), rules, allowed), () => readZip(z.abs));
-        partNames.push(...zip.entries.map((entry) => posix.normalize(entry.name))); zip.close();
+        const zip = fromExport.zip(rel, join(root, e.name), judgePath(rel, new NameIndex(), rules, allowed));
+        zipNames.push(...zip.entries.map((entry) => posix.normalize(entry.name))); zip.close();
       } catch { /* reported when the part is extracted */ }
     }
     for (let round = 0; ; round++) {
-      const p = planOnce(input, options, overlays, oversized, skipped, partNames);
+      const p = planOnce(input, options, overlays, oversized, skipped, zipNames);
       let todo = p.zips.filter((z) => !tried.has(z.abs));
       if (!todo.length || round === 10) {
         for (const z of todo) failed.push({ where: z.rel, what: 'zip', reason: 'zip 중첩이 너무 깊음' });
@@ -223,17 +233,17 @@ export function plan(input: string, options: Filters = {}) {
       const shallowest = Math.min(...todo.map((z) => depth(z.rel)));
       todo = todo.filter((z) => depth(z.rel) === shallowest);
       if (!temp) {
-        temp = mkdtempSync(join(tmpdir(), 'notion-zip-')); temps.add(temp);
-        if (inside(p.root, realpathSync(temp))) throw new Error('임시 폴더가 입력 폴더 안에 생깁니다. TMPDIR 을 입력 밖으로 두세요.');
+        temp = own.tempDir(join(tmpdir(), 'notion-zip-')); temps.add(temp);
+        if (inside(p.root, own.realPathOf(temp))) throw new Error('임시 폴더가 입력 폴더 안에 생깁니다. TMPDIR 을 입력 밖으로 두세요.');
       }
       // Every index of this round first: a page in one part may decide a folder in another.
-      const names = p.known.clone(); const opened: [Entry, string, ReturnType<typeof readZip>][] = [];
+      const names = p.known; const opened: [Entry, string, ZipIndex][] = [];
       for (const z of todo) {
         tried.add(z.abs);
         const at = posix.dirname(z.rel) === '.' ? '' : posix.dirname(z.rel);
         try {
-          const zip = gate('list', z.rel, p.nameRule(z.rel), () => readZip(z.abs));
-          for (const entry of zip.entries) names.add(posix.join(at, posix.normalize(entry.name)));
+          const zip = fromExport.zip(z.rel, z.abs, p.nameRule(z.rel));
+          for (const entry of zip.entries) { const rel = posix.join(at, posix.normalize(entry.name)); names.add(rel); zipNames.push(rel); }
           opened.push([z, at, zip]);
         } catch (error) { failed.push({ where: z.rel, what: 'zip', reason: (error as Error).message }); }
       }
@@ -241,20 +251,28 @@ export function plan(input: string, options: Filters = {}) {
         // Only entries outside excluded pages are written; the rest are read from the zip's index and skipped.
         const keep = (name: string) => {
           const rel = posix.join(at, name);
-          if (!p.isRuledOut(rel, names)) return gate('extract', rel, p.nameRule(rel, names), () => true);
+          if (!p.isRuledOut(rel, names)) { ioTraceExtract(rel, p.nameRule(rel, names)); return true; }
           const verdict = p.nameRule(rel, names); if (verdict?.why === '판정 불가') unsure.add(verdict.unit);
-          if (/\.(md|csv)$/i.test(name)) skipped.add(rel);
+          // An unread placeholder, as a folder walk would leave it: only where its own folder would have been listed.
+          const dir = posix.dirname(rel) === '.' ? '' : posix.dirname(rel);
+          if (/\.(md|csv)$/i.test(name) && (!dir || !p.nameRule(dir + '/', names))) skipped.add(rel);
           return false;
         };
-        try { overlays.push({ abs: extractZip(zip, temp, keep, (name, size) => oversized.set(posix.join(at, name), size)), rel: at }); }
+        try { overlays.push({ abs: extractZip(zip, temp, keep, (name, size) => oversized.set(posix.join(at, name), size), MAX_FILE_BYTES), rel: at }); }
         catch (error) { failed.push({ where: z.rel, what: 'zip', reason: (error as Error).message }); }
       }
     }
   } catch (error) { cleanup(); throw error; }
 }
 
-function planOnce(input: string, options: Filters, overlays: { abs: string; rel: string }[], oversized = new Map<string, number>(), skipped = new Set<string>(), partNames: string[] = []) {
-  const { root, files, dirs, zips, rejected, clashes } = walk(input, overlays);
+function planOnce(input: string, options: Filters, overlays: { abs: string; rel: string }[], oversized = new Map<string, number>(), skipped = new Set<string>(), zipNames: string[] = []) {
+  const rules = filterRules(options);
+  const allowed = options.allowlist && new Set(options.allowlist);
+  const known = new NameIndex();
+  for (const name of zipNames) known.add(name);
+  // Rule R (judgePath). `names` adds what a zip being judged holds, for pages that sit beside their folders in it.
+  const nameRule = (rel: string, names?: NameIndex): Verdict => judgePath(rel, names ?? known, rules, allowed);
+  const { root, files, dirs, zips, rejected, clashes } = walk(input, overlays, (rel) => nameRule(rel), known);
   // Pages left inside a zip because they are excluded still take their place in the tree, unread, so a folder and a
   // part zip give the same tree: the same exclusions, counts, and CSV row matches.
   const addDir = (rel: string) => {
@@ -266,20 +284,12 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   // Oversized zip entries were never extracted: they exist for the report only. fileVerdict refuses them on size alone
   // (or on type) before anything is read, so their empty `abs` is never opened.
   for (const [rel, size] of oversized) if (!files.has(rel)) files.set(rel, { rel, abs: '', size });
-  const rules = filterRules(options);
-  const allowed = options.allowlist && new Set(options.allowlist);
-  const known = new NameIndex();
-  for (const rel of [...files.keys(), ...zips.map((z) => z.rel)]) known.add(rel);
-  for (const dir of dirs.keys()) if (dir) known.add(dir + '/');
-  for (const name of partNames) known.add(name);
-  // Rule R (judgePath). `names` adds what a zip being judged holds, for pages that sit beside their folders in it.
-  const nameRule = (rel: string, names?: NameIndex): Verdict => judgePath(rel, names ?? known, rules, allowed);
   // Paths rule R cannot judge: counted by their folder, and --apply is refused while there are any.
   const unsure = new Set<string>();
-  for (const rel of [...files.keys(), ...zips.map((z) => z.rel), ...[...dirs.keys()].filter(Boolean).map((d) => d + '/')]) {
+  for (const rel of known.paths()) {
     const verdict = nameRule(rel); if (verdict?.why === '판정 불가') unsure.add(verdict.unit);
   }
-  const read = (file: Entry) => gate('read', file.rel, nameRule(file.rel), () => readFileSync(file.abs, 'utf8'));
+  const read = (file: Entry) => fromExport.text(file.rel, file.abs, nameRule(file.rel));
   const titleIssues: Issue[] = [];
   const checkTitle = (node: Node) => {
     const raw = node.rawTitle.normalize('NFC').replace(/\s+/g, ' ').trim();
@@ -376,8 +386,7 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
       if (!mime) reason = `허용되지 않는 형식(${ext(file.rel) || '확장자 없음'})`;
       else if (file.size > MAX_FILE_BYTES) reason = '20MiB 초과';
       else {
-        const head = new Uint8Array(12);
-        gate('read', file.rel, nameRule(file.rel), () => { const fd = openSync(file.abs, 'r'); try { readSync(fd, head, 0, 12, 0); } finally { closeSync(fd); } });
+        const head = fromExport.head(file.rel, file.abs, nameRule(file.rel), 12);
         if (!isAllowedFile(mime, head)) reason = '내용이 형식과 다름';
       }
       verdicts.set(file.rel, reason);
@@ -438,7 +447,7 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   const referenced = new Set([...fileRefs.values()].map((f) => f.rel));
   return {
     root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist, clashes, isExcluded, isRuledOut, known, nameRule, unsure,
-    bytes: (file: Entry) => gate('read', file.rel, nameRule(file.rel), () => readFileSync(file.abs)),
+    bytes: (file: Entry) => fromExport.bytes(file.rel, file.abs, nameRule(file.rel)),
     rejected: rejected.filter((r) => !isExcluded(r.where)),
     titleIssues: titleIssues.filter((t) => !excluded.has(t.node!)),
     zips: zips.filter((z) => !isExcluded(z.rel)),
@@ -512,19 +521,19 @@ type State = { version: 1; target: string; docs: Record<string, { id?: string; n
 /** Writes the plan through the HTTP API. Every step is recorded before and after it runs, so a rerun picks up where it stopped. */
 export async function apply(p: Plan, options: { baseUrl: string; token: string; stateDir: string; newRoot?: boolean; fetch?: typeof fetch; log?: (line: string) => void }) {
   if (p.zips.length) throw new Error('안전하게 풀 수 없는 중첩 zip이 있습니다. dry-run 보고를 확인하세요.');
-  if (inside(p.root, realPathOf(options.stateDir))) throw new Error('매핑 폴더(--state-dir)는 입력 폴더 밖이어야 합니다.');
+  if (inside(p.root, own.realPathOf(options.stateDir))) throw new Error('매핑 폴더(--state-dir)는 입력 폴더 밖이어야 합니다.');
   if (p.allowlist?.matched === 0) throw new Error('--root-allowlist 와 일치하는 root 페이지가 없습니다. 목록을 확인하세요.');
   if (!p.docs.length) throw new Error('가져올 페이지가 없습니다.');
   if (p.undecidable) throw new Error(`어느 페이지에 속하는지 판정할 수 없는 폴더가 ${p.undecidable}개 있습니다. dry-run 보고를 확인하세요.`);
   const base = new URL(options.baseUrl);
   const send = options.fetch ?? fetch;
-  mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
+  own.makeDir(options.stateDir, 0o700);
   const stateFile = join(options.stateDir, 'mapping.json');
   const logFile = join(options.stateDir, 'import.log');
-  const log = (raw: string) => { const line = maskIds(raw); appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 }); options.log?.(line); };
-  const state: State = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : { version: 1, target: base.origin, docs: {}, files: {} };
+  const log = (raw: string) => { const line = maskIds(raw); own.append(logFile, `${new Date().toISOString()} ${line}\n`); options.log?.(line); };
+  const state: State = own.exists(stateFile) ? JSON.parse(own.readText(stateFile)) : { version: 1, target: base.origin, docs: {}, files: {} };
   if (state.target !== base.origin) throw new Error(`이 매핑은 다른 대상(${state.target})용입니다. --state-dir 를 따로 주세요.`);
-  const save = () => { writeFileSync(stateFile + '.tmp', JSON.stringify(state, null, 1), { mode: 0o600 }); renameSync(stateFile + '.tmp', stateFile); };
+  const save = () => own.writeAtomic(stateFile, JSON.stringify(state, null, 1));
 
   const call = async (method: string, path: string, body?: unknown) => {
     const form = body instanceof FormData;
@@ -604,102 +613,9 @@ export async function apply(p: Plan, options: { baseUrl: string; token: string; 
   return { ...stats, rootId };
 }
 
-const MAX_PAGE_BYTES = 50 * 1024 * 1024;
-const MAX_INNER_ZIP_BYTES = 1024 * 1024 * 1024;
-
-/** A small zip reader (stored and deflate, zip64): reads the index, refuses the whole zip on an entry that would land
- *  outside it, a symlink or encryption, then writes only the entries `keep` accepts into a new dir under `base`. */
-type ZipEntry = { name: string; flags: number; method: number; crc: number; packed: number; unpacked: number; mode: number; offset: number };
-/** A zip's index (central directory), checked whole before anything is extracted. Close it when done. */
-function readZip(zip: string) {
-  const fd = openSync(zip, 'r');
-  try {
-    const size = fstatSync(fd).size;
-    const read = (position: number, length: number) => {
-      if (position < 0 || length < 0 || position + length > size) throw new Error('zip 손상');
-      const buffer = Buffer.alloc(length); readSync(fd, buffer, 0, length, position); return buffer;
-    };
-    const tail = read(size - Math.min(size, 65_557), Math.min(size, 65_557));
-    const end = tail.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
-    if (end < 0 || end + 22 > tail.length) throw new Error('zip 형식이 아님');
-    let count = tail.readUInt16LE(end + 10); let indexSize = tail.readUInt32LE(end + 12); let indexAt = tail.readUInt32LE(end + 16);
-    if (count === 0xffff || indexSize === 0xffffffff || indexAt === 0xffffffff) {
-      if (end < 20 || tail.readUInt32LE(end - 20) !== 0x07064b50) throw new Error('zip 손상');
-      const record = read(Number(tail.readBigUInt64LE(end - 12)), 56);
-      if (record.readUInt32LE(0) !== 0x06064b50) throw new Error('zip 손상');
-      count = Number(record.readBigUInt64LE(32)); indexSize = Number(record.readBigUInt64LE(40)); indexAt = Number(record.readBigUInt64LE(48));
-    }
-    const index = read(indexAt, indexSize);
-    const entries: ZipEntry[] = [];
-    for (let i = 0, at = 0; i < count; i++) {
-      if (at + 46 > index.length || index.readUInt32LE(at) !== 0x02014b50) throw new Error('zip 손상');
-      const nameLength = index.readUInt16LE(at + 28); const extraLength = index.readUInt16LE(at + 30);
-      let packed = index.readUInt32LE(at + 20); let unpacked = index.readUInt32LE(at + 24); let offset = index.readUInt32LE(at + 42);
-      // ponytail: names are read as UTF-8 even without the UTF-8 flag (Notion and macOS write UTF-8); CP437 names would garble.
-      const name = index.toString('utf8', at + 46, at + 46 + nameLength).normalize('NFC');
-      for (let x = at + 46 + nameLength; x + 4 <= at + 46 + nameLength + extraLength;) {
-        const id = index.readUInt16LE(x); const length = index.readUInt16LE(x + 2); let y = x + 4;
-        if (id === 1) {
-          if (unpacked === 0xffffffff) { unpacked = Number(index.readBigUInt64LE(y)); y += 8; }
-          if (packed === 0xffffffff) { packed = Number(index.readBigUInt64LE(y)); y += 8; }
-          if (offset === 0xffffffff) offset = Number(index.readBigUInt64LE(y));
-        }
-        x += 4 + length;
-      }
-      entries.push({ name, flags: index.readUInt16LE(at + 8), method: index.readUInt16LE(at + 10), crc: index.readUInt32LE(at + 16), packed, unpacked, mode: index.readUInt32LE(at + 38) >>> 16, offset });
-      at += 46 + nameLength + extraLength + index.readUInt16LE(at + 32);
-    }
-    for (const entry of entries) {
-      const normal = posix.normalize(entry.name);
-      if (entry.name.startsWith('/') || entry.name.includes('\\') || /^[a-z]:/i.test(entry.name) || normal === '..' || normal.startsWith('../')) throw new Error('폴더 밖을 가리키는 항목이 있어 풀지 않음');
-      if ((entry.mode & 0o170000) === 0o120000) throw new Error('symlink 항목이 있어 풀지 않음');
-      if (entry.flags & 1) throw new Error('암호화된 항목이 있어 풀지 않음');
-    }
-    return { entries, read, close: () => closeSync(fd) };
-  } catch (error) {
-    closeSync(fd);
-    // Out-of-range reads from a damaged index surface as RangeError.
-    throw error instanceof RangeError ? new Error('zip 손상') : error;
-  }
-}
-
-/** Writes the entries `keep` admits into a new folder under `base`, checking each one's size and CRC. */
-function extractZip(zip: ReturnType<typeof readZip>, base: string, keep: (name: string) => boolean, oversized: (name: string, size: number) => void): string {
-  const { entries, read } = zip;
-  try {
-    const dir = mkdtempSync(join(base, 'z-'));
-    try {
-      for (const entry of entries) {
-        const name = posix.normalize(entry.name);
-        const leaf = posix.basename(name);
-        if (entry.name.endsWith('/') || name.split('/').includes('__MACOSX') || leaf.startsWith('._') || leaf === '.DS_Store' || !keep(name)) continue;
-        const target = join(dir, ...name.split('/'));
-        if (!inside(dir, target)) throw new Error('폴더 밖을 가리키는 항목이 있어 풀지 않음');
-        if (existsSync(target)) continue;
-        mkdirSync(join(target, '..'), { recursive: true });
-        const kind = /\.(md|csv)$/i.test(name) ? 'page' : /\.zip$/i.test(name) ? 'zip' : 'file';
-        // An attachment over the upload limit is only ever refused: it is not extracted, only its size is kept for the report.
-        if (kind === 'file' && entry.unpacked > MAX_FILE_BYTES) { oversized(name, entry.unpacked); continue; }
-        // ponytail: entries are inflated in memory; a zip inside a zip over 1 GiB must be extracted by hand first.
-        if (kind === 'page' && entry.unpacked > MAX_PAGE_BYTES || kind === 'zip' && entry.unpacked > MAX_INNER_ZIP_BYTES) throw new Error(kind === 'zip' ? '안쪽 zip이 1GiB를 넘어 먼저 따로 풀어야 함' : '너무 큰 페이지 항목');
-        const local = read(entry.offset, 30);
-        if (local.readUInt32LE(0) !== 0x04034b50) throw new Error('zip 손상');
-        const raw = read(entry.offset + 30 + local.readUInt16LE(26) + local.readUInt16LE(28), entry.packed);
-        if (entry.method !== 0 && entry.method !== 8) throw new Error('지원하지 않는 압축 방식');
-        // The declared size bounds the output, so a zip bomb fails instead of filling memory.
-        const data = entry.method === 0 ? raw : inflateRawSync(raw, { maxOutputLength: Math.max(entry.unpacked, 1) });
-        if (data.length !== entry.unpacked || crc32(data) !== entry.crc) throw new Error('zip 손상(크기·CRC 불일치)');
-        writeFileSync(target, data);
-      }
-      return dir;
-    } catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
-  } catch (error) {
-    throw error instanceof RangeError ? new Error('zip 손상') : error;
-  } finally { zip.close(); }
-}
 
 export function readList(file: string, label: string): string[] {
-  return readFileSync(file, 'utf8').split(/\r?\n/).map((l) => l.replace(/#.*/, '').trim()).filter(Boolean).map((line, i) => {
+  return own.readText(file).split(/\r?\n/).map((l) => l.replace(/#.*/, '').trim()).filter(Boolean).map((line, i) => {
     if (label !== 'allowlist') return line;
     const id = notionId(line); if (!id) throw new Error(`--root-allowlist ${i + 1}번째 항목이 32자리 Notion id가 아닙니다`);
     return id;
@@ -718,7 +634,7 @@ async function main() {
   } });
   const input = positionals[0];
   if (!input || positionals.length > 1 || values.apply && values['dry-run']) throw new Error('사용법: tsx scripts/import-notion.ts <export 폴더> [--dry-run | --apply] [--exclude <제목|id>] [--exclude-file f] [--root-allowlist f] [--state-dir d] [--new-root]');
-  inputPaths.push(...new Set([realPathOf(input), resolvePath(input)]));
+  inputPaths.push(...new Set([own.realPathOf(input), resolvePath(input)]));
   // Ctrl+C still runs the exit hook that removes extracted nested zips.
   process.once('SIGINT', () => process.exit(130));
   const filters = {
