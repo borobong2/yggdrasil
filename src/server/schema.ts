@@ -55,10 +55,33 @@ export const goals = pgTable('goals', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull()
 });
 
+/** YG-112: Goal → Project → Milestone → Epic. */
+export const projects = pgTable('projects', {
+  id: uuid('id').primaryKey(),
+  ownerId: uuid('owner_id').notNull(),
+  goalId: uuid('goal_id').notNull().references(() => goals.id, { onDelete: 'cascade' }),
+  title: text('title').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull()
+});
+
+export const milestones = pgTable('milestones', {
+  id: uuid('id').primaryKey(),
+  ownerId: uuid('owner_id').notNull(),
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  title: text('title').notNull(),
+  targetDate: date('target_date', { mode: 'string' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull()
+});
+
 export const epics = pgTable('epics', {
   id: uuid('id').primaryKey(),
   ownerId: uuid('owner_id').notNull(),
   goalId: uuid('goal_id').notNull().references(() => goals.id, { onDelete: 'cascade' }),
+  /** YG-112: null = 미배정. A set project is always in goalId's goal, a set milestone always in projectId (moveEpic keeps that). */
+  projectId: uuid('project_id').references(() => projects.id, { onDelete: 'set null' }),
+  milestoneId: uuid('milestone_id').references(() => milestones.id, { onDelete: 'set null' }),
   title: text('title').notNull(),
   /** YG-36: default ticket key prefix for new todos in this epic. */
   keyPrefix: text('key_prefix'),

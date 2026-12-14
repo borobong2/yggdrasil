@@ -6,7 +6,7 @@ import { formatDay, seoulDay } from '../contracts/dates.js';
 import { recurrenceLabel } from '../contracts/recurrence.js';
 import { appendActivity, type Transaction } from './activity.js';
 import { getDb } from './db.js';
-import { epics, goals, issues, recurrences } from './schema.js';
+import { epics, goals, issues, milestones, projects, recurrences } from './schema.js';
 import { nextSlot, recurrenceInput, ruleOf, setRecurrence, spawnNext, toRecurrence, type RecurrenceInput } from './recurrences.js';
 import { NotFoundError, issue } from './work.js';
 import { allocateKeys } from './ticket-keys.js';
@@ -25,7 +25,9 @@ const day = z.union([z.iso.date(), z.iso.datetime({ offset: true })]).describe("
 export const completedAtInput = day.refine((value) => dateOnly.test(value) ? value <= seoulDay(new Date()) : Date.parse(value) <= Date.now() + 5 * 60_000, 'completedAt cannot be in the future')
   .describe("When it was done: 'YYYY-MM-DD' (Asia/Seoul; stored as noon that day, or now if earlier) or ISO timestamp. Defaults to now; future values are rejected.");
 export const todoFields = {
-  epic: todoName.describe("Group inside the area; defaults to '일반'"),
+  epic: todoName.describe("Group inside the area; defaults to '일반'. If that name is in several projects/milestones of the area, pass project (and milestone) or the call fails."),
+  project: todoName.describe('YG-112: project (in the area) that holds the epic. Must already exist; a missing epic is created in it. Without it an epic is matched by name in the whole area, and a new one is 미배정.'),
+  milestone: todoName.describe('YG-112: milestone (in project) that holds the epic. Must already exist; needs project (on update, defaults to the current one).'),
   title: todoName,
   status: z.enum(['backlog', 'todo', 'doing', 'done']),
   priority: z.enum(['p1', 'p2', 'p3', 'p4']),
@@ -46,7 +48,7 @@ export const todoChanges = z.object({ area: todoName, ...todoFields, completedAt
 /** Date-only strings ('YYYY-MM-DD') are all-day: stored at 00:00 Asia/Seoul with the *AllDay flag. Anything else is a timed instant. */
 export type DateInput = Date | string | null;
 export type TodoInput = {
-  area: string; epic?: string; title: string; status?: IssueStatus; priority?: Priority; dueAt?: DateInput;
+  area: string; epic?: string; /** YG-112 */ project?: string; milestone?: string; title: string; status?: IssueStatus; priority?: Priority; dueAt?: DateInput;
   hold?: Hold | null; holdReason?: string | null; scheduledAt?: DateInput; targetAt?: DateInput; notes?: string; estimateMinutes?: number | null; actualMinutes?: number | null; source?: string | null;
   /**
    * Ticket key prefix (e.g. 'YG'): assigns the next key on create, or on update when the todo has none.
@@ -85,7 +87,7 @@ export const seoulDate = seoulDay;
 export async function createTodos(ownerId: string, inputs: TodoInput[], via: TodoVia = 'ui'): Promise<Todo[]> {
   if (!inputs.length) return [];
   return db.transaction(async (tx) => {
-    const places = await resolveEpics(tx, ownerId, inputs.map((input) => [input.area, input.epic ?? DEFAULT_EPIC]));
+    const places = await resolveEpics(tx, ownerId, inputs.map((input) => ({ area: input.area, epic: input.epic ?? DEFAULT_EPIC, project: input.project, milestone: input.milestone })));
     const rows: (typeof issues.$inferInsert & { status: IssueStatus })[] = [];
     for (const [i, input] of inputs.entries()) {
       const values = { ...columns(input), id: crypto.randomUUID(), ownerId, epicId: places[i]!.epicId, title: input.title.trim(), status: input.status ?? 'todo' };
@@ -101,11 +103,11 @@ export async function createTodos(ownerId: string, inputs: TodoInput[], via: Tod
       indexes.forEach((index, n) => Object.assign(rows[index]!, { key: keys[n] }));
     }
     const inserted = new Map((await tx.insert(issues).values(rows).returning()).map((row) => [row.id, row]));
-    await appendActivity(tx, ownerId, ...rows.map((row, i) => ({ kind: 'issue.created' as const, subjectType: 'issue' as const, subjectId: row.id, payload: { via, area: places[i]!.area, epic: places[i]!.epic } })));
+    await appendActivity(tx, ownerId, ...rows.map((row, i) => ({ kind: 'issue.created' as const, subjectType: 'issue' as const, subjectId: row.id, payload: { via, area: places[i]!.area, epic: places[i]!.epic, ...(places[i]!.project ? { project: places[i]!.project, milestone: places[i]!.milestone } : {}) } })));
     return rows.map((row, i) => {
       const saved = inserted.get(row.id)!;
       const rule = inputs[i]!.recurrence;
-      return { ...issue(saved), area: places[i]!.area, epic: places[i]!.epic, recurrence: rule && saved.recurrenceId ? { id: saved.recurrenceId, ...ruleOf(rule) } : null };
+      return { ...issue(saved), area: places[i]!.area, epic: places[i]!.epic, project: places[i]!.project, milestone: places[i]!.milestone, recurrence: rule && saved.recurrenceId ? { id: saved.recurrenceId, ...ruleOf(rule) } : null };
     });
   });
 }
@@ -121,9 +123,11 @@ export async function updateTodo(ownerId: string, id: string, changes: TodoChang
     const changed = Object.keys(changes).filter((key) => changes[key as keyof TodoChanges] !== undefined);
     if (!changed.length) return current;
     if (changes.completedAt !== undefined && (changes.status ?? current.status) !== 'done') throw new TodoValidationError('completedAt needs a done todo');
-    const place = changes.area === undefined && changes.epic === undefined
-      ? { epicId: current.epicId, area: current.area, epic: current.epic }
-      : (await resolveEpics(tx, ownerId, [[changes.area ?? current.area, changes.epic ?? (changes.area === undefined ? current.epic : DEFAULT_EPIC)]]))[0]!;
+    // YG-112: project/milestone alone moves the todo's epic (same name) there; milestone alone stays in the current project.
+    const place = changes.area === undefined && changes.epic === undefined && changes.project === undefined && changes.milestone === undefined
+      ? { epicId: current.epicId, area: current.area, epic: current.epic, project: current.project, milestone: current.milestone }
+      : (await resolveEpics(tx, ownerId, [{ area: changes.area ?? current.area, epic: changes.epic ?? (changes.area === undefined ? current.epic : DEFAULT_EPIC),
+        project: changes.project ?? (changes.milestone !== undefined && changes.area === undefined ? current.project ?? undefined : undefined), milestone: changes.milestone }]))[0]!;
     let set = columns(changes);
     if (changes.recurrence !== undefined) set = { ...await setRecurrence(tx, ownerId, current, changes.recurrence), ...set };
     if (changes.addLinks || changes.removeLinks) set.links = editLinks(set.links ?? current.links, changes.addLinks, changes.removeLinks);
@@ -135,8 +139,8 @@ export async function updateTodo(ownerId: string, id: string, changes: TodoChang
     const kind = set.status === 'done' && current.status !== 'done' ? 'issue.completed' : 'issue.updated';
     const rule = changes.recurrence;
     const recurrence = rule === undefined ? current.recurrence ?? null : rule && { id: row!.recurrenceId!, ...ruleOf(rule) };
-    const updated = { ...issue(row!), area: place.area, epic: place.epic, recurrence };
-    await appendActivity(tx, ownerId, { kind, subjectType: 'issue', subjectId: id, payload: { via, changes: changed, diff: todoDiff(current, updated, changed) } });
+    const updated = { ...issue(row!), area: place.area, epic: place.epic, project: place.project, milestone: place.milestone, recurrence };
+    await appendActivity(tx, ownerId, { kind, subjectType: 'issue', subjectId: id, payload: { via, changes: changed, diff: todoDiff(current, updated, place.epicId === current.epicId ? changed : [...changed, 'area', 'epic', 'project', 'milestone']) } });
     // Completing rolls the series; an active rule set on a done occurrence (resume / late attach) rolls it once too.
     if (kind === 'issue.completed' || (changes.recurrence && !changes.recurrence.paused && row!.status === 'done')) await spawnNext(tx, row!, { via });
     return updated;
@@ -214,7 +218,7 @@ export async function todoIdOf(ownerId: string, ref: { id?: string; key?: string
 const active = isNull(issues.archivedAt);
 
 export type TodoFilter = {
-  status?: IssueStatus[]; area?: string; epic?: string; hold?: Hold | 'none'; dueBefore?: string; dueAfter?: string; hasKey?: boolean; q?: string;
+  status?: IssueStatus[]; area?: string; epic?: string; project?: string; hold?: Hold | 'none'; dueBefore?: string; dueAfter?: string; hasKey?: boolean; q?: string;
   includeArchived?: boolean; limit?: number; cursor?: string;
 };
 /**
@@ -229,6 +233,7 @@ export async function listTodos(ownerId: string, filter: TodoFilter = {}): Promi
     filter.includeArchived ? undefined : active,
     filter.area === undefined ? undefined : eq(goals.title, filter.area.trim()),
     filter.epic === undefined ? undefined : eq(epics.title, filter.epic.trim()),
+    filter.project === undefined ? undefined : eq(projects.title, filter.project.trim()),
     filter.hold === undefined ? undefined : filter.hold === 'none' ? isNull(issues.hold) : eq(issues.hold, filter.hold),
     filter.dueBefore === undefined ? undefined : sql`${issues.dueAt} < ${parseTodoDate(filter.dueBefore)}`,
     filter.dueAfter === undefined ? undefined : sql`${issues.dueAt} >= ${parseTodoDate(filter.dueAfter)}`,
@@ -316,47 +321,81 @@ export async function staleView(ownerId: string, now = new Date()): Promise<Stal
 }
 
 export async function todoRows(where: SQL, executor: Transaction | typeof db = db, lock = false, order: SQL[] = []): Promise<Todo[]> {
-  const query = executor.select({ issue: issues, area: goals.title, epic: epics.title, recurrence: recurrences }).from(issues)
-    .innerJoin(epics, eq(issues.epicId, epics.id)).innerJoin(goals, eq(epics.goalId, goals.id)).leftJoin(recurrences, eq(issues.recurrenceId, recurrences.id)).where(where)
+  const query = executor.select({ issue: issues, area: goals.title, epic: epics.title, project: projects.title, milestone: milestones.title, recurrence: recurrences }).from(issues)
+    .innerJoin(epics, eq(issues.epicId, epics.id)).innerJoin(goals, eq(epics.goalId, goals.id)).leftJoin(projects, eq(epics.projectId, projects.id)).leftJoin(milestones, eq(epics.milestoneId, milestones.id))
+    .leftJoin(recurrences, eq(issues.recurrenceId, recurrences.id)).where(where)
     .orderBy(...order, asc(issues.priority), sql`${issues.dueAt} ASC NULLS LAST`, asc(issues.position), asc(issues.id));
-  return (await (lock ? query.for('update', { of: issues }) : query)).map((row) => ({ ...issue(row.issue), area: row.area, epic: row.epic, recurrence: toRecurrence(row.recurrence) }));
+  return (await (lock ? query.for('update', { of: issues }) : query)).map((row) => ({ ...issue(row.issue), area: row.area, epic: row.epic, project: row.project, milestone: row.milestone, recurrence: toRecurrence(row.recurrence) }));
 }
 
-type Place = { epicId: string; area: string; epic: string; keyPrefix: string | null };
+type Want = { area: string; epic: string; project?: string; milestone?: string };
+type Place = { epicId: string; area: string; epic: string; project: string | null; milestone: string | null; keyPrefix: string | null };
 /**
- * Finds (or creates) the area Goal and Epic for each [area, epic] pair, in input order. One lookup query when they all exist;
+ * Finds (or creates) the area Goal and Epic for each wanted place, in input order. One lookup query when they all exist;
  * only a miss takes the per-owner lock (so concurrent creates cannot duplicate a Goal/Epic) and re-reads before inserting.
  * YG-35: the lock used to be taken on every create, which serialized parallel creates for the whole transaction.
+ * YG-112: an epic name found in more than one project/milestone of the area is an error unless project (and milestone) narrow it to one;
+ * projects and milestones are never created here. Same-name epics in one place keep the old rule: the oldest wins.
  */
-async function resolveEpics(tx: Transaction, ownerId: string, pairs: [string, string][]): Promise<Place[]> {
-  const wanted = pairs.map(([area, epic]) => [area.trim(), epic.trim()] as const);
-  const areas = [...new Set(wanted.map(([area]) => area))];
-  const titles = [...new Set(wanted.map(([, epic]) => epic))];
+async function resolveEpics(tx: Transaction, ownerId: string, wants: Want[]): Promise<Place[]> {
+  const wanted = wants.map((want) => ({ area: want.area.trim(), epic: want.epic.trim(), project: want.project?.trim(), milestone: want.milestone?.trim() }));
+  if (wanted.some((want) => want.milestone !== undefined && want.project === undefined)) throw new TodoValidationError('milestone needs project');
+  const areas = [...new Set(wanted.map((want) => want.area))];
+  const titles = [...new Set(wanted.map((want) => want.epic))];
   const lookup = async () => {
-    const rows = await tx.select({ goalId: goals.id, area: goals.title, epicId: epics.id, epic: epics.title, keyPrefix: epics.keyPrefix }).from(goals)
-      .leftJoin(epics, and(eq(epics.goalId, goals.id), eq(epics.ownerId, ownerId), inArray(epics.title, titles)))
+    const rows = await tx.select({ goalId: goals.id, area: goals.title, epicId: epics.id, epic: epics.title, keyPrefix: epics.keyPrefix, projectId: epics.projectId, project: projects.title, milestoneId: epics.milestoneId, milestone: milestones.title })
+      .from(goals).leftJoin(epics, and(eq(epics.goalId, goals.id), eq(epics.ownerId, ownerId), inArray(epics.title, titles)))
+      .leftJoin(projects, eq(epics.projectId, projects.id)).leftJoin(milestones, eq(epics.milestoneId, milestones.id))
       .where(and(eq(goals.ownerId, ownerId), inArray(goals.title, areas))).orderBy(asc(goals.createdAt), asc(goals.id), asc(epics.createdAt), asc(epics.id));
     const goalOf = new Map<string, string>();
-    const epicOf = new Map<string, { id: string; keyPrefix: string | null }>();
-    for (const row of rows) {
-      if (!goalOf.has(row.area)) goalOf.set(row.area, row.goalId);
-      if (row.epicId && goalOf.get(row.area) === row.goalId && !epicOf.has(`${row.area}\n${row.epic}`)) epicOf.set(`${row.area}\n${row.epic}`, { id: row.epicId, keyPrefix: row.keyPrefix });
-    }
-    return { goalOf, epicOf };
+    for (const row of rows) if (!goalOf.has(row.area)) goalOf.set(row.area, row.goalId);
+    const found = wanted.map((want) => {
+      const matches = rows.filter((row) => row.epicId && row.goalId === goalOf.get(want.area) && row.epic === want.epic
+        && (want.project === undefined || row.project === want.project) && (want.milestone === undefined || row.milestone === want.milestone));
+      const where = [...new Set(matches.map((row) => [row.project ?? '미배정', row.milestone].filter(Boolean).join('/')))];
+      if (new Set(matches.map((row) => `${row.projectId}/${row.milestoneId}`)).size > 1)
+        throw new TodoValidationError(`Epic '${want.epic}' is in several places of '${want.area}' (${where.join(', ')}): pass ${want.project === undefined ? 'project' : 'milestone'} to pick one`);
+      const row = matches[0];
+      return row && { epicId: row.epicId!, keyPrefix: row.keyPrefix, area: want.area, epic: want.epic, project: row.project, milestone: row.milestone };
+    });
+    return { goalOf, found };
   };
-  let { goalOf, epicOf } = await lookup();
-  if (wanted.some(([area, epic]) => !epicOf.has(`${area}\n${epic}`))) {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${ownerId}, 0))`);
-    ({ goalOf, epicOf } = await lookup());
-    const newGoals = areas.filter((area) => !goalOf.has(area)).map((title) => ({ id: crypto.randomUUID(), ownerId, title }));
-    if (newGoals.length) await tx.insert(goals).values(newGoals);
-    for (const goal of newGoals) goalOf.set(goal.title, goal.id);
-    const missing = [...new Set(wanted.filter(([area, epic]) => !epicOf.has(`${area}\n${epic}`)).map(([area, epic]) => `${area}\n${epic}`))];
-    const newEpics = missing.map((key) => { const [area, title] = key.split('\n') as [string, string]; return { id: crypto.randomUUID(), ownerId, goalId: goalOf.get(area)!, title }; });
-    if (newEpics.length) await tx.insert(epics).values(newEpics);
-    missing.forEach((key, i) => epicOf.set(key, { id: newEpics[i]!.id, keyPrefix: null }));
-  }
-  return wanted.map(([area, epic]) => { const found = epicOf.get(`${area}\n${epic}`)!; return { epicId: found.id, keyPrefix: found.keyPrefix, area, epic }; });
+  let { goalOf, found } = await lookup();
+  if (found.every(Boolean)) return found as Place[];
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${ownerId}, 0))`);
+  ({ goalOf, found } = await lookup());
+  const missing = wanted.filter((_, i) => !found[i]);
+  // A missing epic named with a project goes into that (existing) project/milestone; checked before anything is inserted.
+  const named = [...new Set(missing.flatMap((want) => want.project === undefined ? [] : [want.project]))];
+  const projectRows = named.length ? await tx.select({ id: projects.id, goalId: projects.goalId, title: projects.title, milestoneId: milestones.id, milestone: milestones.title }).from(projects)
+    .leftJoin(milestones, eq(milestones.projectId, projects.id)).where(and(eq(projects.ownerId, ownerId), inArray(projects.title, named))) : [];
+  const target = (want: typeof wanted[number]) => {
+    if (want.project === undefined) return { projectId: null, milestoneId: null };
+    const inProject = projectRows.filter((row) => row.goalId === goalOf.get(want.area) && row.title === want.project);
+    const projectIds = [...new Set(inProject.map((row) => row.id))];
+    if (projectIds.length !== 1) throw new TodoValidationError(projectIds.length ? `Project '${want.project}' is in '${want.area}' more than once` : `No project '${want.project}' in '${want.area}': create it first`);
+    if (want.milestone === undefined) return { projectId: projectIds[0]!, milestoneId: null };
+    const milestoneIds = [...new Set(inProject.filter((row) => row.milestone === want.milestone).map((row) => row.milestoneId!))];
+    if (milestoneIds.length !== 1) throw new TodoValidationError(milestoneIds.length ? `Milestone '${want.milestone}' is in '${want.project}' more than once` : `No milestone '${want.milestone}' in '${want.project}': create it first`);
+    return { projectId: projectIds[0]!, milestoneId: milestoneIds[0]! };
+  };
+  const targets = missing.map(target);
+  const newGoals = areas.filter((area) => !goalOf.has(area)).map((title) => ({ id: crypto.randomUUID(), ownerId, title }));
+  if (newGoals.length) await tx.insert(goals).values(newGoals);
+  for (const goal of newGoals) goalOf.set(goal.title, goal.id);
+  const created = new Map<string, Place>();
+  const newEpics: (typeof epics.$inferInsert)[] = [];
+  missing.forEach((want, i) => {
+    const { projectId, milestoneId } = targets[i]!;
+    const key = [want.area, want.epic, projectId, milestoneId].join('\n');
+    if (created.has(key)) return;
+    const id = crypto.randomUUID();
+    newEpics.push({ id, ownerId, goalId: goalOf.get(want.area)!, title: want.epic, projectId, milestoneId });
+    created.set(key, { epicId: id, keyPrefix: null, area: want.area, epic: want.epic, project: projectId ? want.project! : null, milestone: milestoneId ? want.milestone! : null });
+  });
+  if (newEpics.length) await tx.insert(epics).values(newEpics);
+  let next = 0;
+  return wanted.map((want, i) => found[i] ?? (() => { const { projectId, milestoneId } = targets[next++]!; return created.get([want.area, want.epic, projectId, milestoneId].join('\n'))!; })());
 }
 
 /**
