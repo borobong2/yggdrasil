@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -7,7 +7,8 @@ import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { Pool } from 'pg';
-import { createApp } from '../src/server/app.js';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { migrate } from 'drizzle-orm/node-postgres/migrator';
 
 // Release logic of scripts/ci/deploy-cloud-run.sh against fake gcloud/git/curl (no GCP, no network),
 // and scripts/ci/smoke.sh against the real app. Async exec: the smoke target server runs in this process.
@@ -88,10 +89,18 @@ async function release(scenario: { fail?: string; head?: string; prev?: string; 
 }
 const did = (calls: string[], fragment: string) => calls.some((call) => call.includes(fragment));
 
+// Subprocess environment without any GIT_* variable. A git hook (pre-push runs npm test) exports GIT_DIR,
+// GIT_WORK_TREE, GIT_INDEX_FILE …; inherited, they make `git init`/`remote add` below act on the real repository.
+// GIT_CEILING_DIRECTORIES stops discovery from climbing out of the temp dir into a surrounding checkout.
+const hostEnv = (extra: Record<string, string> = {}) => ({
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+  GIT_CEILING_DIRECTORIES: realpathSync(tmpdir()), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', ...extra
+});
+
 // Real git: a bare "origin" with main/develop, so the guard's HEAD and release-lineage checks run for real.
 function repo() {
-  const dir = mkdtempSync(join(tmpdir(), 'yg-guard-'));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'yg-guard-'));
+  const env = hostEnv({ GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' });
   const git = (...args: string[]) => execFileSync('git', args, { cwd: join(dir, 'work'), env, encoding: 'utf8' }).trim();
   execFileSync('git', ['init', '-q', '--bare', '-b', 'main', join(dir, 'origin.git')], { env });
   execFileSync('git', ['init', '-q', '-b', 'main', join(dir, 'work')], { env });
@@ -105,7 +114,7 @@ function repo() {
 }
 async function guard(r: ReturnType<typeof repo>, sha: string) {
   const output = join(mkdtempSync(join(r.dir, "out-")), "output");
-  const result = await run('bash', [deploy, 'guard'], { cwd: join(r.dir, 'work'), env: { ...process.env, SHA: sha, REMOTE: join(r.dir, 'origin.git'), GITHUB_OUTPUT: output, GIT_CONFIG_GLOBAL: '/dev/null' } })
+  const result = await run('bash', [deploy, 'guard'], { cwd: join(r.dir, 'work'), env: hostEnv({ SHA: sha, REMOTE: join(r.dir, 'origin.git'), GITHUB_OUTPUT: output }) })
     .then((x) => ({ code: 0, ...x }), (e) => ({ code: e.code as number, stdout: e.stdout as string, stderr: e.stderr as string }));
   return { ...result, output: existsSync(output) ? readFileSync(output, 'utf8') : '' };
 }
@@ -118,8 +127,28 @@ it('guard: a develop release merge at main HEAD deploys; an older main commit sk
   const release2 = r.merge('develop'); r.push();
   expect(await guard(r, release1)).toMatchObject({ code: 0, output: 'deploy=false\n' });
   expect((await guard(r, release2)).output).toBe('deploy=true\n');
-  const broken = await run('bash', [deploy, 'guard'], { cwd: join(r.dir, 'work'), env: { ...process.env, SHA: release2, REMOTE: join(r.dir, 'missing.git') } }).catch((e) => e);
+  const broken = await run('bash', [deploy, 'guard'], { cwd: join(r.dir, 'work'), env: hostEnv({ SHA: release2, REMOTE: join(r.dir, 'missing.git') }) }).catch((e) => e);
   expect(broken.code).toBe(1);
+});
+
+it('git in these tests never touches a repository named by inherited GIT_* variables (as a pre-push hook sets them)', async () => {
+  const sentinel = mkdtempSync(join(realpathSync(tmpdir()), 'yg-sentinel-'));
+  const plain = hostEnv({ GIT_AUTHOR_NAME: 's', GIT_AUTHOR_EMAIL: 's@s', GIT_COMMITTER_NAME: 's', GIT_COMMITTER_EMAIL: 's@s' });
+  const sg = (...args: string[]) => execFileSync('git', args, { cwd: sentinel, env: plain, encoding: 'utf8' }).trim();
+  sg('init', '-q', '-b', 'main'); writeFileSync(join(sentinel, 'file'), 'x'); sg('add', 'file'); sg('commit', '-q', '-m', 'sentinel');
+  const state = () => [sg('config', '--local', '--list'), sg('for-each-ref'), sg('ls-files', '-s'), sg('write-tree')].join('\n---\n');
+  const before = state();
+  const hook = { GIT_DIR: join(sentinel, '.git'), GIT_WORK_TREE: sentinel, GIT_INDEX_FILE: join(sentinel, '.git', 'index') };
+  Object.assign(process.env, hook);
+  try {
+    const r = repo();
+    const release1 = r.merge('develop'); r.push();
+    expect(await guard(r, release1)).toMatchObject({ code: 0, output: 'deploy=true\n' });
+  } finally {
+    for (const key of Object.keys(hook)) delete process.env[key];
+  }
+  expect(state()).toBe(before);
+  expect(sg('config', '--local', '--get', 'core.bare')).toBe('false');
 });
 
 it('guard refuses main commits that are not a merge of develop, whatever the PR checks said', async () => {
@@ -220,10 +249,24 @@ it('refuses split traffic and images not tagged with the commit', async () => {
 });
 
 // ---- smoke.sh against the real app ----
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+// The app under test gets its own scratch database: this file breaks the documents table on purpose, and the
+// shared test DB may be in use by another run at the same time (e.g. a pre-push hook in another checkout).
+const sharedUrl = process.env.DATABASE_URL!;
+const scratch = `yggdrasil_test_smoke_${crypto.randomUUID().slice(0, 8)}`;
+const admin = new Pool({ connectionString: sharedUrl });
+let pool: Pool;
+let getDb: typeof import('../src/server/db.js').getDb;
 let server: ReturnType<typeof serve>;
 let base = '';
 beforeAll(async () => {
+  await admin.query(`CREATE DATABASE ${scratch}`);
+  const url = Object.assign(new URL(sharedUrl), { pathname: `/${scratch}` }).toString();
+  pool = new Pool({ connectionString: url });
+  await pool.query('GRANT USAGE ON SCHEMA public TO PUBLIC');
+  await migrate(drizzle(pool), { migrationsFolder: 'drizzle' });
+  process.env.DATABASE_URL = url; // server modules call getDb() at import time, so import the app only now
+  const { createApp } = await import('../src/server/app.js');
+  ({ getDb } = await import('../src/server/db.js'));
   process.env.SUPABASE_URL = 'https://smoke.supabase.co';
   process.env.SUPABASE_ANON_KEY = 'anon-smoke';
   const app = createApp();
@@ -231,22 +274,26 @@ beforeAll(async () => {
   server = serve({ port: 0, fetch: (request) => new URL(request.url).pathname === '/' ? new Response(shell, { headers: { 'content-type': 'text/html' } }) : app.fetch(request) });
   await new Promise((done) => server.once('listening', done));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-});
+}, 60_000);
 afterAll(async () => {
   delete process.env.SUPABASE_URL;
   delete process.env.SUPABASE_ANON_KEY;
-  await new Promise((done) => server.close(done));
-  await pool.end();
+  await new Promise((done) => server?.close(done));
+  if (getDb) await getDb().$client.end();
+  process.env.DATABASE_URL = sharedUrl;
+  await pool?.end();
+  await admin.query(`DROP DATABASE IF EXISTS ${scratch} WITH (FORCE)`);
+  await admin.end();
 });
 
 it('smoke.sh passes against the real app and fails when the documents table is really unavailable', async () => {
-  const ok = await run('bash', [smoke, base]).catch((error) => error);
+  const ok = await run('bash', [smoke, base], { env: hostEnv() }).catch((error) => error);
   expect(ok.stdout.split('\n').filter((line: string) => line.includes('FAIL'))).toEqual([]); // full lines on failure
   expect(ok.stdout.match(/smoke: ok/g)).toHaveLength(5);
-  // Break the table the share lookup reads (isolated test DB; files run serially) and put it back.
+  // Break the table the share lookup reads — in this file's scratch DB only — and put it back.
   await pool.query('ALTER TABLE documents RENAME TO documents_smoke_off');
   let failed;
-  try { failed = await run('bash', [smoke, base]).catch((error) => error); }
+  try { failed = await run('bash', [smoke, base], { env: hostEnv() }).catch((error) => error); }
   finally { await pool.query('ALTER TABLE documents_smoke_off RENAME TO documents'); }
   expect(failed.code).toBe(1);
   expect(failed.stdout).toContain('FAIL db-share-lookup');
@@ -257,7 +304,7 @@ it('smoke.sh fails on an empty anon key', async () => {
   const anon = process.env.SUPABASE_ANON_KEY;
   delete process.env.SUPABASE_ANON_KEY;
   try {
-    const noKey = await run('bash', [smoke, base]).catch((error) => error);
+    const noKey = await run('bash', [smoke, base], { env: hostEnv() }).catch((error) => error);
     expect(noKey.code).toBe(1);
     expect(noKey.stdout).toContain('FAIL config');
   } finally {
@@ -266,7 +313,7 @@ it('smoke.sh fails on an empty anon key', async () => {
 });
 
 it('GCP setup plan: WIF limited to this repo/main/production, least-privilege roles, backup job runs the repo script', async () => {
-  const { stderr } = await run('bash', [resolve('scripts/ci/setup-gcp-cicd.sh'), 'example-project'], { env: { ...process.env, DRY_RUN: '1' } });
+  const { stderr } = await run('bash', [resolve('scripts/ci/setup-gcp-cicd.sh'), 'example-project'], { env: hostEnv({ DRY_RUN: '1' }) });
   expect(stderr).toContain(`--attribute-condition assertion.repository=='borobong2/yggdrasil' && assertion.ref=='refs/heads/main' && assertion.environment=='production'`);
   expect(stderr).toContain('principalSet://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/github/attribute.repository/borobong2/yggdrasil');
   const roles = [...stderr.matchAll(/--role (\S+)/g)].map((match) => match[1]).sort();
