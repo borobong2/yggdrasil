@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { Pool } from 'pg';
+import { dropScratch, tolerateScratchDrop } from './scratch-db.js';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 
@@ -263,7 +264,7 @@ async function teardown(state: Scratch) {
     () => state.server && new Promise<void>((done) => state.server!.close(() => done())),
     () => state.getDb?.().$client.end(),
     () => state.pool?.end(),
-    () => state.admin.query(`DROP DATABASE IF EXISTS ${state.name} WITH (FORCE)`),
+    () => dropScratch(state.admin, state.name),
     () => state.admin.end()
   ];
   const errors: unknown[] = [];
@@ -275,7 +276,7 @@ async function teardown(state: Scratch) {
 beforeAll(async () => {
   await smokeDb.admin.query(`CREATE DATABASE ${smokeDb.name}`);
   const url = Object.assign(new URL(sharedUrl), { pathname: `/${smokeDb.name}` }).toString();
-  smokeDb.pool = new Pool({ connectionString: url });
+  smokeDb.pool = tolerateScratchDrop(new Pool({ connectionString: url }));
   await smokeDb.pool.query('GRANT USAGE ON SCHEMA public TO PUBLIC');
   await migrate(drizzle(smokeDb.pool), { migrationsFolder: 'drizzle' });
   process.env.DATABASE_URL = url; // server modules call getDb() at import time, so import the app only now
@@ -300,7 +301,7 @@ afterAll(async () => {
 it('scratch DB teardown finishes and drops the database when setup stopped before the server existed', async () => {
   const half: Scratch = { name: `yggdrasil_test_smoke_${crypto.randomUUID().slice(0, 8)}`, admin: new Pool({ connectionString: sharedUrl }) };
   await half.admin.query(`CREATE DATABASE ${half.name}`);
-  half.pool = new Pool({ connectionString: Object.assign(new URL(sharedUrl), { pathname: `/${half.name}` }).toString() });
+  half.pool = tolerateScratchDrop(new Pool({ connectionString: Object.assign(new URL(sharedUrl), { pathname: `/${half.name}` }).toString() }));
   await half.pool.query('SELECT 1'); // then "migration failed": open pool, no app, no server
   await teardown(half);
   const check = new Pool({ connectionString: sharedUrl });
