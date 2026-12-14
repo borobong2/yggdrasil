@@ -98,10 +98,10 @@ It does not set/change the shared `core.hooksPath`; sibling worktrees keep their
 previous hook behavior until they install this change themselves. Existing unusual
 `core.worktree`/bare configurations fail with guidance rather than being migrated.
 This replaces this worktree's prior hook path; integrate existing custom hooks manually.
-`HUSKY=0 npm ci` skips installation for environments without Git hooks.
-
-These are local checks: `git push --no-verify`, `HUSKY=0`, or editing Git config can
-bypass them. They do not enforce a remote policy. CI/branch protection is outside YG-71.
+`HUSKY=0 npm ci` skips installation for environments without Git hooks. (conflict probe)
+ (conflict probe)
+These are local checks: `git push --no-verify`, `HUSKY=0`, or editing Git config can (conflict probe)
+bypass them. They do not enforce a remote policy. CI/branch protection is outside YG-71. (conflict probe)
 
 Coverage includes **every `src/**/*.ts` and `src/**/*.tsx`**, even unimported files,
 including client entry points and server startup. Only TypeScript declaration files
