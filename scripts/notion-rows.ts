@@ -60,9 +60,9 @@ export function matchRows(header: string[], rows: string[][], pages: RowPage[]):
   });
   const claims = new Map<number, number>();
   for (const { full } of found) for (const i of full) claims.set(i, (claims.get(i) ?? 0) + 1);
-  // An excluded page no row even names could be any row without a page.
-  const named = new Set(found.flatMap((f) => f.candidates));
-  const loose = pages.some((p, i) => p.excluded && !named.has(i));
+  // An excluded page is unread, and its file name may name a different row than its own: it could be any row
+  // without a confirmed page, so while one is there no such row is trusted.
+  const loose = pages.some((p) => p.excluded);
   return found.map(({ candidates, full }) => {
     if (full.length === 1 && claims.get(full[0]!) === 1) return { page: full[0], candidates, ambiguous: false };
     return { candidates, ambiguous: candidates.length > 0 || loose };

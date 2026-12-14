@@ -1,4 +1,4 @@
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -38,11 +38,13 @@ beforeEach(() => {
   symlinkSync(join(input, SUB_DIR, `하위 페이지 4a2b3c4d5e6f40718293a4b5c6d7e8f4`, '그림.png'), join(input, P, '안쪽 링크.png'));
   mkdirSync(join(input, '__MACOSX', P), { recursive: true });
   writeFileSync(join(input, '__MACOSX', P, '._가짜 홈 1a2b3c4d5e6f40718293a4b5c6d7e8f1.md'), '\x00\x05\x16\x07 AppleDouble');
-  // A plan whose test failed before cleanup() would leave its temp dir: workers do not run the exit hook.
-  const temps = new Set(readdirSync(tmpdir()).filter((name) => name.startsWith('notion-zip-')));
+  // Plans make their temp dirs in this test's own TMPDIR, inside work: removed with it even when a test fails before
+  // cleanup() (workers do not run the exit hook), and never touching another run's temp dirs.
+  const tmp = process.env.TMPDIR;
+  process.env.TMPDIR = join(work, 'tmp'); mkdirSync(process.env.TMPDIR);
   return () => {
+    if (tmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = tmp;
     rmSync(work, { recursive: true, force: true });
-    for (const name of readdirSync(tmpdir())) if (name.startsWith('notion-zip-') && !temps.has(name)) rmSync(join(tmpdir(), name), { recursive: true, force: true });
   };
 });
 
@@ -390,8 +392,8 @@ describe('YG-115 Notion import: nested zips', () => {
     for (const source of [fixture, packed]) {
       const p = plan(source, { exclude: [OTHER, ROW] });
       expect(p.excluded).toEqual({ '제외 규칙': 2 });
-      // 첫 회의 matches an excluded page by title only: ambiguous, so --apply needs the explicit drop.
-      expect(p.ambiguousRows).toBe(1);
+      // The excluded row page is unread, so 첫 회의 and both CSV-only rows could be it: all ambiguous.
+      expect(p.ambiguousRows).toBe(3);
       expect(report(p)).not.toMatch(/첫 회의|diagram/);
       const me = await owner();
       await expect(run(p, me.token, join(work, `refused-${results.length}`))).rejects.toThrow('--drop-ambiguous-rows');
@@ -401,7 +403,8 @@ describe('YG-115 Notion import: nested zips', () => {
       const db = docs.find((d) => d.title === '회의록 DB')!;
       expect(docs.some((d) => d.title === '첫 회의')).toBe(false);
       expect(db.body).not.toMatch(/첫 회의|쉼표|완료/);
-      expect(db.body.split('\n').filter((line) => line.startsWith('| [')).length).toBe(2); // 둘째 회의, 제목 없음
+      expect(db.body.split('\n').filter((line) => line.startsWith('| [')).length).toBe(0);
+      expect(docs.some((d) => d.title === '둘째 회의')).toBe(false);
       const files = (await pool.query('SELECT f.mime FROM document_files f WHERE f.owner_id = $1', [me.id])).rows;
       expect(files.map((f) => f.mime).sort()).toEqual(['application/pdf', 'image/png']); // the row's diagram.png is not uploaded
       results.push(await shape(me.id));
@@ -440,17 +443,17 @@ describe('YG-115 Notion import: nested zips', () => {
     const shapes = [];
     for (const source of [flat, packed]) {
       const p = plan(source, { exclude: [id(1)] });
-      expect(p.ambiguousRows).toBe(4); // Alpha, both 쌍둥이, 어긋남
-      expect(report(p)).toContain('모호한 DB 행 4');
+      expect(p.ambiguousRows).toBe(5); // Alpha, both 쌍둥이, 어긋남, and the CSV-only row (it could be the unread Alpha)
+      expect(report(p)).toContain('모호한 DB 행 5');
       expect(report(p)).not.toMatch(/Alpha|쌍둥이|어긋남|BODY|STATE/);
       const me = await owner();
-      await expect(run(p, me.token, join(work, `rows-refused-${shapes.length}`))).rejects.toThrow('4개');
+      await expect(run(p, me.token, join(work, `rows-refused-${shapes.length}`))).rejects.toThrow('5개');
       expect(await documentsOf(me.id)).toEqual([]);
       await apply(p, { baseUrl: 'http://localhost', token: me.token, stateDir: join(work, `rows-${shapes.length}`), fetch: viaApp, dropAmbiguousRows: true });
       p.cleanup();
       const docs = await documentsOf(me.id);
       const text = docs.map((d) => `${d.title}\n${d.body}`).join('\n');
-      expect(text).not.toMatch(/ALPHA-BODY|EXCL-STATE|TWIN|DRIFT|2026-01-01|2026-04-01|2026-05-01/);
+      expect(text).not.toMatch(/ALPHA-BODY|EXCL-STATE|TWIN|DRIFT|CSVONLY|2026-01-01|2026-04-01|2026-05-01|2026-06-01/);
       const table = docs.find((d) => d.title === '행 DB')!.body;
       const line = (title: string, rest: string) => table.split('\n').find((l) => l.startsWith(`| [${title}](#document-`) && l.endsWith(rest));
       expect(line('Beta', `| 2026-01-02 | 진행 | ${url('Alpha', 1)} |`)).toBeTruthy();
@@ -460,11 +463,24 @@ describe('YG-115 Notion import: nested zips', () => {
         const target = line('같은 이름', `| 2026-03-0${k + 1} | S${k} |  |`)!.match(/#document-([^)]+)/)![1];
         expect(docs.find((d) => d.id === target)!.body).toContain(`SAME-BODY-${k}`);
       }
-      expect(docs.find((d) => d.title === 'CSV만 있는 행')!.body).toContain('CSVONLY-STATE');
-      expect(docs.filter((d) => d.title !== 'Notion 이관' && d.title !== P && d.title !== '행 DB').length).toBe(1 + 20 + 4 + 1);
+      expect(docs.filter((d) => d.title !== 'Notion 이관' && d.title !== P && d.title !== '행 DB').length).toBe(1 + 20 + 4);
       shapes.push(await shape(me.id));
     }
     expect(shapes[1]).toEqual(shapes[0]);
+  });
+
+  it('never opens a page or file its path excludes, in a folder', () => {
+    const other = join(input, P, `남의 공유 페이지 ${OTHER}.md`);
+    const secret = readdirSync(join(input, P), { recursive: true, encoding: 'utf8' }).find((f) => f.endsWith('secret.png'))!;
+    // Unreadable: any read of the excluded page or its attachment throws.
+    chmodSync(other, 0o000); chmodSync(join(input, P, secret), 0o000);
+    try {
+      for (const options of [{ exclude: [OTHER] }, { allowlist: [HOME] }]) {
+        const p = plan(input, options);
+        expect(report(p)).not.toMatch(/남의|secret\.png/);
+        p.cleanup();
+      }
+    } finally { chmodSync(other, 0o644); chmodSync(join(input, P, secret), 0o644); }
   });
 
   it('matchRows: a page ties to a row only on its title and every property', () => {
@@ -480,6 +496,9 @@ describe('YG-115 Notion import: nested zips', () => {
     expect(matchRows(header, [['A', '1']], [page('A', undefined, true)])[0]).toMatchObject({ ambiguous: true, candidates: [0] });
     expect(matchRows(header, [['C', '1']], [page('Z', undefined, true)])[0]!.ambiguous).toBe(true);
     expect(matchRows(header, [['C', '1']], [page('Z', '# Z\n')])[0]).toEqual({ candidates: [], ambiguous: false });
+    // An excluded page named "Row" by its file while its own row is "Row Alpha": the CSV-only "Row Alpha" is held back.
+    const alias = matchRows(header, [['Row', '1'], ['Row Alpha', 'DENY'], ['Safe', '2']], [page('Row', undefined, true), page('Safe', '# Safe\n\n상태: 2\n')]);
+    expect(alias.map((m) => [m.page, m.ambiguous])).toEqual([[undefined, true], [undefined, true], [1, false]]);
   });
 
   it('counts excluded roots the same whether they come as folders or inside a part zip', () => {

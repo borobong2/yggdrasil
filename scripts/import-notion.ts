@@ -164,6 +164,20 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
   // Oversized zip entries were never extracted: they exist for the report only. fileVerdict refuses them on size alone
   // (or on type) before anything is read, so their empty `abs` is never opened.
   for (const [rel, size] of oversized) if (!files.has(rel)) files.set(rel, { rel, abs: '', size });
+  const rules = new Set((options.exclude ?? []).map((v) => notionId(v) ?? v.normalize('NFC').trim()).filter(Boolean));
+  // Folders are also judged by name alone, for a page whose .md is not (yet) visible, e.g. still inside another
+  // part zip: a folder whose id or title is excluded, or, with an allowlist, whose first id is not allowlisted.
+  const allowed = options.allowlist && new Set(options.allowlist);
+  // Returns the excluded page's own path (its key) and why, for a path inside it.
+  const nameRule = (rel: string): { why: string; unit: string } | null => {
+    const parts = rel.split('/'); const leaf = parts.pop()!;
+    if (/\.(md|csv)$/i.test(leaf)) parts.push(leaf.replace(/(_all)?\.(md|csv)$/i, ''));
+    const folders = parts.map((name) => ({ id: name.match(HASH)?.[1]?.toLowerCase(), title: name.replace(HASH, '').normalize('NFC').trim() }));
+    const ruled = folders.findIndex((f) => f.id && rules.has(f.id) || rules.has(f.title));
+    if (ruled >= 0) return { why: '제외 규칙', unit: parts.slice(0, ruled + 1).join('/') };
+    const top = folders.findIndex((f) => f.id);
+    return allowed && top >= 0 && !allowed.has(folders[top]!.id!) ? { why: 'allowlist 밖', unit: parts.slice(0, top + 1).join('/') } : null;
+  };
   const titleIssues: Issue[] = [];
   const checkTitle = (node: Node) => {
     const raw = node.rawTitle.normalize('NFC').replace(/\s+/g, ' ').trim();
@@ -190,7 +204,8 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
       if (folder.children.length) nodes.set(sub, folder);
     }
     for (const node of nodes.values()) {
-      if (node.md?.abs) node.rawTitle = readFileSync(node.md.abs, 'utf8').replace(/^﻿/, '').match(/^# (.*)/)?.[1] ?? node.rawTitle;
+      // A page its path already excludes is never read, in a folder as inside a zip.
+      if (node.md?.abs && !nameRule(node.md.rel)) node.rawTitle = readFileSync(node.md.abs, 'utf8').replace(/^﻿/, '').match(/^# (.*)/)?.[1] ?? node.rawTitle;
       node.title = cleanTitle(node.rawTitle);
       checkTitle(node);
     }
@@ -202,21 +217,7 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
 
   // Exclusion: by rule (title or id), or everything outside the allowlisted top-level pages.
   const excluded = new Map<Node, string>();
-  const rules = new Set((options.exclude ?? []).map((v) => notionId(v) ?? v.normalize('NFC').trim()).filter(Boolean));
   const exclude = (node: Node, why: string) => { if (!excluded.has(node)) excluded.set(node, why); node.children.forEach((child) => exclude(child, why)); };
-  // Folders are also judged by name alone, for a page whose .md is not (yet) visible, e.g. still inside another
-  // part zip: a folder whose id or title is excluded, or, with an allowlist, whose first id is not allowlisted.
-  const allowed = options.allowlist && new Set(options.allowlist);
-  // Returns the excluded page's own path (its key) and why, for a path inside it.
-  const nameRule = (rel: string): { why: string; unit: string } | null => {
-    const parts = rel.split('/'); const leaf = parts.pop()!;
-    if (/\.(md|csv)$/i.test(leaf)) parts.push(leaf.replace(/(_all)?\.(md|csv)$/i, ''));
-    const folders = parts.map((name) => ({ id: name.match(HASH)?.[1]?.toLowerCase(), title: name.replace(HASH, '').normalize('NFC').trim() }));
-    const ruled = folders.findIndex((f) => f.id && rules.has(f.id) || rules.has(f.title));
-    if (ruled >= 0) return { why: '제외 규칙', unit: parts.slice(0, ruled + 1).join('/') };
-    const top = folders.findIndex((f) => f.id);
-    return allowed && top >= 0 && !allowed.has(folders[top]!.id!) ? { why: 'allowlist 밖', unit: parts.slice(0, top + 1).join('/') } : null;
-  };
   for (const node of all) if (!excluded.has(node) && (node.hash && rules.has(node.hash) || rules.has(node.rawTitle.normalize('NFC').trim()) || rules.has(node.title))) exclude(node, '제외 규칙');
   // The same name rule that decides which zip entries are extracted, so a folder and a part zip give the same result.
   for (const node of all) {
