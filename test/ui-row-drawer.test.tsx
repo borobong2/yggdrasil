@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { DocumentsWorkspace } from '../src/client/DocumentsWorkspace';
 import { PublicShare } from '../src/client/PublicShare';
+import { notifyDatabaseChanged } from '../src/client/database-api';
 import type { Database } from '../src/contracts/databases';
 import type { Document, SharedDocument } from '../src/contracts/items';
 
@@ -20,7 +21,7 @@ const patches = (fetcher: ReturnType<typeof vi.fn>) => fetcher.mock.calls.filter
 beforeEach(() => { history.replaceState(null, '', '/'); localStorage.clear(); HTMLElement.prototype.hidePopover = () => {}; });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-function server(options: { failSave?: () => boolean; gone?: () => boolean; withTable?: boolean; upload?: Promise<void> } = {}) {
+function server(options: { failSave?: () => boolean; gone?: () => boolean; withTable?: boolean; upload?: Promise<void>; holdValues?: () => Promise<void> | undefined } = {}) {
   const values: Record<string, Record<string, unknown>> = { [rowA]: { 'p-note': 'A note' }, [rowB]: {} };
   const table = (): Database => ({ id: database, documentId: host, title: '작업',
     properties: [{ id: 'p-note', name: '메모', type: 'text', options: [], position: 0 }, { id: 'p-ok', name: '확인', type: 'checkbox', options: [], position: 1 }],
@@ -39,6 +40,7 @@ function server(options: { failSave?: () => boolean; gone?: () => boolean; withT
     if (path === `/api/documents/${fresh}`) return json(documents.find((d) => d.id === fresh));
     if (init?.method === 'PATCH' && options.failSave?.()) return json({}, 500);
     if (init?.method === 'PATCH' && path.startsWith('/api/databases/')) {
+      await options.holdValues?.();
       const target = path.split('/')[5]!;
       values[target] = { ...values[target], ...JSON.parse(String(init.body)).values };
       return json(table().rows.find((row) => row.id === target));
@@ -174,6 +176,9 @@ it('does not switch rows while a property edit fails to save', async () => {
   go(`#document-${host}/row-${rowB}`);
   await within(drawer()).findByText('저장 실패 · 다시 시도');
   expect((within(drawer()).getByLabelText('메모') as HTMLInputElement).value).toBe('Unsaved');
+  act(() => notifyDatabaseChanged(database)); // a reload of the table (server still has the old value) keeps the draft
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect((within(drawer()).getByLabelText('메모') as HTMLInputElement).value).toBe('Unsaved');
   fail = false;
   fireEvent.click(within(drawer()).getByText('저장 실패 · 다시 시도'));
   await within(drawer()).findByText('저장됨');
@@ -242,4 +247,25 @@ it('saves a file reference with its row when the panel closes before the upload 
   finish();
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(patches(fetcher)).toHaveLength(1); // the finished upload writes nothing more
+});
+
+it('sends one property save at a time, so a slow answer never lands after a newer edit', async () => {
+  let release!: () => void;
+  let held: Promise<void> | undefined = new Promise<void>((resolve) => { release = resolve; });
+  const fetcher = server({ withTable: true, holdValues: () => { const wait = held; held = undefined; return wait; } }); vi.stubGlobal('fetch', fetcher);
+  history.replaceState(null, '', `#document-${host}/row-${rowA}`);
+  render(<DocumentsWorkspace token="" />);
+  const note = () => within(screen.getByLabelText('속성')).getByLabelText('메모') as HTMLInputElement;
+  await screen.findByLabelText('속성');
+  fireEvent.change(note(), { target: { value: 'first' } }); fireEvent.blur(note());
+  await waitFor(() => expect(valuePatches(fetcher)).toHaveLength(1), { timeout: 2000 }); // in flight, held
+  fireEvent.change(note(), { target: { value: 'second' } }); fireEvent.blur(note());
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  expect(valuePatches(fetcher)).toHaveLength(1); // the newer edit waits for the older answer
+  expect(note().value).toBe('second');
+  release();
+  await waitFor(() => expect(valuePatches(fetcher)).toEqual([[rowA, { values: { 'p-note': 'first' } }], [rowA, { values: { 'p-note': 'second' } }]]), { timeout: 2000 });
+  await within(drawer()).findByText('저장됨');
+  await waitFor(() => expect(within(screen.getByRole('table', { name: '작업' })).getAllByText('second')).toHaveLength(1));
+  expect(note().value).toBe('second');
 });
