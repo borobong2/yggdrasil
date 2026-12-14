@@ -6,6 +6,7 @@ import type { Block } from './blocks.js';
 import { SharedFiles } from './files.js';
 import { buildHtmlPreview } from './html-document.js';
 import { DatabaseTable } from './DatabaseTable.js';
+import { RowProperties } from './RowProperties.js';
 
 /** The anonymous view behind `/s/:token[/:docId]`. Plain links and full page loads: nothing here can write. */
 export function PublicShare() {
@@ -27,6 +28,7 @@ export function PublicShare() {
     </nav>}
     {page.icon && <p aria-hidden className="mb-2 text-[44px] leading-none">{page.icon}</p>}
     <h1 className="text-[30px] font-bold leading-10 tracking-tight md:text-[36px] md:leading-[44px]">{page.title}</h1>
+    {page.databaseId && <RowProperties databaseId={page.databaseId} rowId={page.id} auth={{ shareToken: token }} />}
     <div className="mt-4">
       {page.format === 'html'
         ? <iframe title="HTML 문서 읽기" sandbox="" srcDoc={buildHtmlPreview(page.body)} className="block h-[75dvh] min-h-96 w-full rounded-md border border-line bg-surface" />
@@ -51,7 +53,8 @@ function Content({ b, number, token }: { b: Block; number: number; token: string
   switch (b.type) {
     case 'divider': return <hr className="my-3 w-full border-line-strong" />;
     case 'table': return <div className="min-w-0 flex-1 whitespace-normal"><Table text={b.text} /></div>;
-    case 'database': return <div className="min-w-0 flex-1 whitespace-normal"><DatabaseTable databaseId={b.text} shareToken={token} /></div>;
+    // A row opens as its own read-only page inside the link; the server refuses anything outside it.
+    case 'database': return <div className="min-w-0 flex-1 whitespace-normal"><DatabaseTable databaseId={b.text} shareToken={token} onOpenRow={(rowId) => { location.href = `/s/${token}/${rowId}`; }} /></div>;
     case 'code': return <pre className="min-w-0 flex-1 overflow-x-auto rounded-md bg-sunken px-4 py-3">{b.text}</pre>;
     case 'quote': return <blockquote className="min-w-0 flex-1 border-l-[3px] border-ink/70 pl-3"><Inline text={b.text} /></blockquote>;
     case 'callout': return <div className="min-w-0 flex-1 rounded-md bg-sunken px-4 py-3"><Inline text={b.text} /></div>;

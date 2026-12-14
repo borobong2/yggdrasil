@@ -5,6 +5,9 @@ import type { Document, DocumentFormat, Issue } from '../contracts/items.js';
 import { BlockEditor } from './BlockEditor.js';
 import { HtmlDocument } from './HtmlDocument.js';
 import { RowDrawer } from './RowDrawer.js';
+import { RowProperties } from './RowProperties.js';
+import { notifyDatabaseChanged } from './database-api.js';
+import type { DatabaseContext } from './BlockEditor.js';
 import { statusLabels } from './format.js';
 import { FileToken, reportUpload, startUpload, useUploadFailure } from './files.js';
 
@@ -27,8 +30,6 @@ const expandedKey = 'yggdrasil-docs-expanded';
 const wideKey = 'yggdrasil-docs-wide';
 // `#document-<page>` opens a page; `/row-<id>` adds one of its database rows in the side panel.
 const route = () => location.hash.match(/^#document-([0-9a-f-]{36})(?:\/row-([0-9a-f-]{36}))?$/);
-// ponytail: replaced by the table's change notice once the database client lands.
-const afterRowValues = (_databaseId: string) => {};
 const hashId = () => route()?.[1] ?? null;
 const hashRow = () => route()?.[2] ?? null;
 const hashFor = (id: string | null, row: string | null = null) => id ? `#document-${id}${row ? `/row-${row}` : ''}` : '#/documents';
@@ -122,7 +123,7 @@ export function DocumentsWorkspace({ token }: Props) {
         pending.current.set(job.key, { ...job, changes: { ...job.changes, ...newer?.changes } });
         setStatus('error'); return false;
       }
-      if (job.databaseId) afterRowValues(job.databaseId);
+      if (job.databaseId) notifyDatabaseChanged(job.databaseId); // the table shows what the panel saved
       else {
         const saved: Document = await response.json();
         setDocuments((all) => all.map((d) => d.id === saved.id ? { ...d, updatedAt: saved.updatedAt } : d));
@@ -300,6 +301,11 @@ export function DocumentsWorkspace({ token }: Props) {
   }
 
   const openRowDoc = rowId ? documents.find((d) => d.id === rowId && d.parentId === selectedId && d.databaseId) ?? null : null;
+  // Tables on the page open rows here and take titles from (and save them through) this workspace.
+  const titles = Object.fromEntries(documents.filter((d) => d.databaseId).map((d) => [d.id, d.title || untitled]));
+  const pageDatabases: DatabaseContext | undefined = selected ? { documentId: selected.id, headers, onOpenRow: (id, trigger) => void openRow(id, trigger), openRowId: rowId, onEditTitle: (id, title) => edit(id, { title }), titles } : undefined;
+  // A database inside the open row: its rows open with that row promoted to the page.
+  const rowDatabases: DatabaseContext | undefined = openRowDoc ? { documentId: openRowDoc.id, headers, onOpenRow: (id) => void open(openRowDoc.id, id), onEditTitle: (id, title) => edit(id, { title }), titles } : undefined;
   const saveStatus = status === 'error' ? <button type="button" className="underline text-danger" onClick={() => void flush()}>{statusText.error}</button> : statusText[status];
   const pages = documents.filter((d) => !d.databaseId); // database rows live in their table, not the page list
   const recent = [...pages].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 4);
@@ -381,7 +387,7 @@ export function DocumentsWorkspace({ token }: Props) {
             <div className="mt-4 md:ml-0">
               {selected.format === 'html'
                 ? <HtmlDocument key={selected.id} body={selected.body} onChange={body => edit(selected.id, { body })} />
-                : <FileToken value={token}><BlockEditor key={selected.id} initial={selected.body} issues={issues} onChange={(body) => edit(selected.id, { body })} onMention={(issueId) => void mention(issueId)} onUpload={(file) => startUpload(selected.id, file, headers)} database={{ documentId: selected.id, headers }} /></FileToken>}
+                : <FileToken value={token}><BlockEditor key={selected.id} initial={selected.body} issues={issues} onChange={(body) => edit(selected.id, { body })} onMention={(issueId) => void mention(issueId)} onUpload={(file) => startUpload(selected.id, file, headers)} database={pageDatabases} /></FileToken>}
             </div>
             {children(selected.id).length > 0 && <ul aria-label="하위 페이지" className="mb-6 space-y-0.5">{children(selected.id).map((doc) => <li key={doc.id}>
               <button type="button" className="flex items-center gap-2 rounded-md px-1 py-1 text-[15px] underline decoration-line-strong underline-offset-4 hover:bg-sunken" onClick={() => void open(doc.id)}>
@@ -400,6 +406,9 @@ export function DocumentsWorkspace({ token }: Props) {
     </div>
     {selected && rowId && !loading && <RowDrawer row={openRowDoc} full={full} token={token} issues={issues} status={saveStatus}
       onEdit={(changes) => openRowDoc && edit(openRowDoc.id, changes)} onMention={(issueId) => openRowDoc && void mention(issueId, openRowDoc.id)} onUpload={(file) => startUpload(openRowDoc!.id, file, headers)}
-      onClose={() => void closeRow()} onToggleFull={() => setFull(!full)} />}
+      database={rowDatabases} onClose={() => void closeRow()} onToggleFull={() => setFull(!full)}
+      properties={openRowDoc?.databaseId && <RowProperties key={openRowDoc.id} databaseId={openRowDoc.databaseId} rowId={openRowDoc.id} auth={{ headers }}
+        onChange={(propertyId, value) => editValues(openRowDoc.databaseId!, openRowDoc.id, { [propertyId]: value })}
+        isPending={(propertyId) => valuePending(openRowDoc.id, propertyId)} onGone={() => void closeRow()} />} />}
   </section>;
 }

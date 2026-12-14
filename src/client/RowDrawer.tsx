@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { Maximize2, Minimize2, X } from 'lucide-react';
 import type { Document, Issue } from '../contracts/items.js';
-import { BlockEditor } from './BlockEditor.js';
+import { BlockEditor, type DatabaseContext } from './BlockEditor.js';
 import { HtmlDocument } from './HtmlDocument.js';
 import { FileToken, type Upload } from './files.js';
 
@@ -14,6 +14,7 @@ type Props = {
   issues: Issue[];
   status: ReactNode;
   properties?: ReactNode;
+  database?: DatabaseContext;
   onEdit: (changes: Partial<Pick<Document, 'title' | 'body'>>) => void;
   onMention: (issueId: string) => void;
   onUpload: (file: File) => Upload;
@@ -25,7 +26,7 @@ type Props = {
  * A database row's document beside its table (or over the whole content area when `full`). It owns no saving:
  * every edit goes through the workspace's one save queue, the same one the host page uses.
  */
-export function RowDrawer({ row, full, token, issues, status, properties, onEdit, onMention, onUpload, onClose, onToggleFull }: Props) {
+export function RowDrawer({ row, full, token, issues, status, properties, database, onEdit, onMention, onUpload, onClose, onToggleFull }: Props) {
   const panel = useRef<HTMLElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -70,7 +71,7 @@ export function RowDrawer({ row, full, token, issues, status, properties, onEdit
           <div className="mt-4">
             {row.format === 'html'
               ? <HtmlDocument key={row.id} body={row.body} onChange={(body) => onEdit({ body })} />
-              : <FileToken value={token}><BlockEditor key={row.id} initial={row.body} issues={issues} onChange={(body) => onEdit({ body })} onMention={onMention} onUpload={onUpload} /></FileToken>}
+              : <FileToken value={token}><BlockEditor key={row.id} initial={row.body} issues={issues} onChange={(body) => onEdit({ body })} onMention={onMention} onUpload={onUpload} database={database} /></FileToken>}
           </div>
         </div>}
     </div>

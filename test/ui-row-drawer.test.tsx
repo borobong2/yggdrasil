@@ -2,7 +2,9 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { DocumentsWorkspace } from '../src/client/DocumentsWorkspace';
-import type { Document } from '../src/contracts/items';
+import { PublicShare } from '../src/client/PublicShare';
+import type { Database } from '../src/contracts/databases';
+import type { Document, SharedDocument } from '../src/contracts/items';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const database = '11111111-1111-4111-8111-111111111111';
@@ -11,19 +13,36 @@ const rowA = '33333333-3333-4333-8333-333333333333';
 const rowB = '44444444-4444-4444-8444-444444444444';
 const other = '55555555-5555-4555-8555-555555555555';
 const plain = '66666666-6666-4666-8666-666666666666';
+const fresh = '77777777-7777-4777-8777-777777777777';
 const doc = (changes: Partial<Document>): Document => ({ id: host, title: 'Host', body: 'Host body', format: 'markdown', parentId: null, position: 0, archivedAt: null, icon: null, shareToken: null, databaseId: null, createdAt: '2026-12-01Z', updatedAt: '2026-12-01Z', ...changes });
 const patches = (fetcher: ReturnType<typeof vi.fn>) => fetcher.mock.calls.filter(([, init]) => init?.method === 'PATCH').map(([path, init]) => [String(path).split('/')[3], JSON.parse(String(init.body))]);
 
 beforeEach(() => { history.replaceState(null, '', '/'); localStorage.clear(); HTMLElement.prototype.hidePopover = () => {}; });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-function server(options: { failSave?: () => boolean } = {}) {
-  let documents = [doc({}), doc({ id: rowA, title: 'Same', body: 'A body', parentId: host, databaseId: database }), doc({ id: rowB, title: 'Same', body: 'B body', parentId: host, databaseId: database, position: 1 }), doc({ id: other, title: 'Other', position: 1 }), doc({ id: plain, title: 'Plain child', parentId: host, position: 2 })];
+function server(options: { failSave?: () => boolean; gone?: () => boolean; withTable?: boolean } = {}) {
+  const values: Record<string, Record<string, unknown>> = { [rowA]: { 'p-note': 'A note' }, [rowB]: {} };
+  const table = (): Database => ({ id: database, documentId: host, title: '작업',
+    properties: [{ id: 'p-note', name: '메모', type: 'text', options: [], position: 0 }, { id: 'p-ok', name: '확인', type: 'checkbox', options: [], position: 1 }],
+    rows: documents.filter((d) => d.databaseId && !(options.gone?.() && d.id === rowA)).map((d) => ({ id: d.id, title: d.title, icon: null, position: d.position, values: values[d.id] as Database['rows'][number]['values'], archivedAt: null, updatedAt: d.updatedAt })) });
+  let documents = [doc(options.withTable ? { body: `Intro\n\n\`\`\`database\n${database}\n\`\`\`` } : {}), doc({ id: rowA, title: 'Same', body: 'A body', parentId: host, databaseId: database }), doc({ id: rowB, title: 'Same', body: 'B body', parentId: host, databaseId: database, position: 1 }), doc({ id: other, title: 'Other', position: 1 }), doc({ id: plain, title: 'Plain child', parentId: host, position: 2 })];
   return vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/issues') return json([]);
     if (path.endsWith('/issue-links')) return json([]);
+    if (path.startsWith(`/api/databases/${database}`) && !init?.method) return json(table());
+    if (path === `/api/databases/${database}/rows` && init?.method === 'POST') {
+      const created = doc({ id: fresh, title: '제목 없음', body: 'Fresh body', parentId: host, databaseId: database, position: 9 });
+      documents.push(created); values[fresh] = {};
+      return json(table().rows.find((row) => row.id === fresh), 201);
+    }
+    if (path === `/api/documents/${fresh}`) return json(documents.find((d) => d.id === fresh));
+    if (init?.method === 'PATCH' && options.failSave?.()) return json({}, 500);
+    if (init?.method === 'PATCH' && path.startsWith('/api/databases/')) {
+      const target = path.split('/')[5]!;
+      values[target] = { ...values[target], ...JSON.parse(String(init.body)).values };
+      return json(table().rows.find((row) => row.id === target));
+    }
     if (init?.method === 'PATCH') {
-      if (options.failSave?.()) return json({}, 500);
       const target = path.split('/')[3];
       documents = documents.map((d) => d.id === target ? { ...d, ...JSON.parse(String(init.body)) } : d);
       return json(documents.find((d) => d.id === target));
@@ -103,4 +122,106 @@ it('closes the panel when another page is opened', async () => {
   fireEvent.click(within(screen.getByLabelText('페이지 트리')).getByText('Other'));
   await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
   expect(location.hash).toBe(`#document-${other}`);
+});
+
+const tableOf = async () => within(await screen.findByRole('table', { name: '작업' }));
+const valuePatches = (fetcher: ReturnType<typeof vi.fn>) => fetcher.mock.calls.filter(([path, init]) => init?.method === 'PATCH' && String(path).startsWith('/api/databases/')).map(([path, init]) => [String(path).split('/')[5], JSON.parse(String(init.body))]);
+
+it('opens a row from the table, keeps the table, marks the row and returns focus to its open button', async () => {
+  vi.stubGlobal('fetch', server({ withTable: true }));
+  history.replaceState(null, '', `#document-${host}`);
+  render(<DocumentsWorkspace token="" />);
+  const table = await tableOf();
+  const button = (await table.findAllByLabelText('Same 열기'))[1]!;
+  fireEvent.click(button);
+  await waitFor(() => expect(location.hash).toBe(`#document-${host}/row-${rowB}`));
+  await waitFor(() => expect(rowTitle().value).toBe('Same'));
+  expect(within(drawer()).getByText('B body')).toBeTruthy();
+  expect(screen.getByRole('table', { name: '작업' })).toBeTruthy(); // the table stays mounted beside the panel
+  expect(button.closest('tr')!.getAttribute('aria-current')).toBe('true');
+
+  fireEvent.change(rowTitle(), { target: { value: 'B renamed' } });
+  expect(within(screen.getByRole('table', { name: '작업' })).getByText('B renamed')).toBeTruthy(); // one title source
+
+  fireEvent.click(within(drawer()).getByLabelText('행 문서 닫기'));
+  await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
+  await waitFor(() => expect(document.activeElement?.getAttribute('data-open-row')).toBe(rowB));
+});
+
+it('saves property edits through the page queue and lets the table show them', async () => {
+  const fetcher = server({ withTable: true }); vi.stubGlobal('fetch', fetcher);
+  history.replaceState(null, '', `#document-${host}/row-${rowA}`);
+  render(<DocumentsWorkspace token="" />);
+  const properties = within(await screen.findByLabelText('속성'));
+  const note = properties.getByLabelText('메모') as HTMLInputElement;
+  expect(note.value).toBe('A note');
+  expect(document.activeElement).not.toBe(note); // the panel does not jump into a field
+  fireEvent.change(note, { target: { value: 'New note' } }); fireEvent.blur(note);
+  fireEvent.click(properties.getByLabelText('확인'));
+  await within(drawer()).findByText('저장됨');
+  expect(valuePatches(fetcher)).toEqual([[rowA, { values: { 'p-note': 'New note', 'p-ok': true } }]]);
+  await waitFor(() => expect((within(screen.getByRole('table', { name: '작업' })).getAllByLabelText('확인')[0] as HTMLInputElement).checked).toBe(true));
+});
+
+it('does not switch rows while a property edit fails to save', async () => {
+  let fail = true;
+  const fetcher = server({ failSave: () => fail }); vi.stubGlobal('fetch', fetcher);
+  history.replaceState(null, '', `#document-${host}/row-${rowA}`);
+  render(<DocumentsWorkspace token="" />);
+  const note = await screen.findByLabelText('메모') as HTMLInputElement;
+  fireEvent.change(note, { target: { value: 'Unsaved' } }); fireEvent.blur(note);
+  go(`#document-${host}/row-${rowB}`);
+  await within(drawer()).findByText('저장 실패 · 다시 시도');
+  expect((within(drawer()).getByLabelText('메모') as HTMLInputElement).value).toBe('Unsaved');
+  fail = false;
+  fireEvent.click(within(drawer()).getByText('저장 실패 · 다시 시도'));
+  await within(drawer()).findByText('저장됨');
+  expect(valuePatches(fetcher).at(-1)).toEqual([rowA, { values: { 'p-note': 'Unsaved' } }]);
+});
+
+it('closes the panel when its row is deleted from the table', async () => {
+  let gone = false;
+  vi.stubGlobal('fetch', server({ withTable: true, gone: () => gone }));
+  history.replaceState(null, '', `#document-${host}/row-${rowA}`);
+  render(<DocumentsWorkspace token="" />);
+  await screen.findByLabelText('메모');
+  gone = true;
+  fireEvent.click((await (await tableOf()).findAllByLabelText('Same 행 삭제'))[0]!);
+  await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
+});
+
+it('opens a row added after the page loaded by reading it once', async () => {
+  const fetcher = server({ withTable: true }); vi.stubGlobal('fetch', fetcher);
+  history.replaceState(null, '', `#document-${host}`);
+  render(<DocumentsWorkspace token="" />);
+  await tableOf(); fireEvent.click(screen.getByText('새 행'));
+  fireEvent.keyDown(await (await tableOf()).findByLabelText('제목'), { key: 'Escape' }); // the new row starts in title editing
+  expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull(); // that Escape belongs to the cell
+  fireEvent.click(await (await tableOf()).findByLabelText('제목 없음 열기'));
+  await waitFor(() => expect(within(drawer()).getByText('Fresh body')).toBeTruthy());
+  expect(fetcher.mock.calls.filter(([path]) => path === `/api/documents/${fresh}`)).toHaveLength(1);
+});
+
+it('shows rows read only on a public link: open buttons on the table, values without inputs on the row page', async () => {
+  const token = 'T'.repeat(32);
+  const data: Database = { id: database, documentId: host, title: '작업', properties: [{ id: 'p-note', name: '메모', type: 'text', options: [], position: 0 }, { id: 'p-ok', name: '확인', type: 'checkbox', options: [], position: 1 }],
+    rows: [{ id: rowA, title: 'Same', icon: null, position: 0, values: { 'p-note': 'A note', 'p-ok': true }, archivedAt: null, updatedAt: '2026-12-01Z' }] };
+  const page = (changes: Partial<SharedDocument>): SharedDocument => ({ id: host, rootId: host, title: 'Host', icon: null, format: 'markdown', databaseId: null, body: `\`\`\`database\n${database}\n\`\`\``, path: [], children: [], ...changes });
+  const fetcher = vi.fn(async (path: string, _init?: RequestInit) => json(path.includes('/databases/') ? data : path.endsWith(rowA) ? page({ id: rowA, title: 'Same', body: 'Row body', databaseId: database, path: [{ id: host, title: 'Host', icon: null }] }) : page({})));
+  vi.stubGlobal('fetch', fetcher);
+
+  history.replaceState(null, '', `/s/${token}`);
+  const { unmount } = render(<PublicShare />);
+  expect(await screen.findByLabelText('Same 열기')).toBeTruthy();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  unmount();
+
+  history.replaceState(null, '', `/s/${token}/${rowA}`);
+  render(<PublicShare />);
+  const properties = within(await screen.findByLabelText('속성'));
+  expect(properties.getByText('A note')).toBeTruthy();
+  expect((properties.getByLabelText('확인') as HTMLInputElement).disabled).toBe(true);
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(fetcher).toHaveBeenCalledWith(`/api/share/${token}/databases/${database}`, {});
+  expect(fetcher.mock.calls.every(([, init]) => !init?.method)).toBe(true); // nothing but reads
 });
