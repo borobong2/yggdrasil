@@ -15,9 +15,9 @@ import { join, posix, resolve as resolvePath, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { optionColors, type PropertyOption, type PropertyType, type PropertyValue, type StatusGroup } from '../src/contracts/databases.js';
-import { apply as applyPages, cleanTitle, maskIds, notionId, parseCsv, plan, type Node, type Plan, readList, report as pageReport } from './import-notion.js';
+import { apply as applyPages, cleanTitle, maskIds, parseCsv, plan, type Node, type Plan, readList, report as pageReport } from './import-notion.js';
 import { own } from './notion-io.js';
-import { matchRows, rowKey } from './notion-rows.js';
+import { matchRows } from './notion-rows.js';
 
 type Entry = NonNullable<ReturnType<Plan['databases']['file']>>;
 type Column = { name: string; type: PropertyType; options: PropertyOption[] };
@@ -31,7 +31,6 @@ const norm = (value: string) => value.normalize('NFC').replace(/\s+/g, ' ').trim
 const inside = (root: string, path: string) => path === root || path.startsWith(root + sep);
 // Same as scripts/import-notion.ts: code spans and fenced blocks first (left alone), else a markdown link or image.
 const LINK = /(`+)[\s\S]*?\1|(!?)\[((?:[^\]\\\n]|\\.)*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)(\s+"[^"\n]*")?\)/g;
-const IDS = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}/gi;
 
 // ---- property types: inferred from every value in the column -------------------------------------------------------
 const STATUS: Record<string, StatusGroup> = { '시작 전': 'todo', 'Not started': 'todo', '진행 중': 'doing', 'In progress': 'doing', '완료': 'done', 'Done': 'done' };
@@ -135,25 +134,15 @@ export function planDatabases(p: Plan) {
     const texts = pages.map((pg) => (unread(pg) ? undefined : read(pg.md!)));
     const matches = matchRows(header, data, pages.map((pg, i) => ({ fileTitle: fileTitle(pg), text: texts[i], excluded: unread(pg) })));
 
-    // The original identifier first: a column whose every cell holds exactly one id, each a different row page's own id
-    // whose file title is the row's title. Any row the content match ties elsewhere voids the column (it is then a
-    // relation, not the row's own id).
-    const pageById = new Map(pages.flatMap((pg, i) => (pg.hash ? [[pg.hash, i] as const] : [])));
-    const idColumns = header.slice(1).map((_, j) => {
-      const found = data.map((r) => { const ids = [...new Set((r[j + 1] ?? '').match(IDS)?.map((v) => notionId(v)!) ?? [])]; return ids.length === 1 ? pageById.get(ids[0]!) : undefined; });
-      const ok = found.every((i, k) => i !== undefined && !unread(pages[i]!) && rowKey(fileTitle(pages[i]!)) === rowKey(data[k]![0] ?? '') && (matches[k]!.page === undefined || matches[k]!.page === i))
-        && new Set(found).size === found.length;
-      return ok ? found as number[] : undefined;
-    }).filter(Boolean);
-    const byId = idColumns.length === 1 ? idColumns[0] : undefined;
-
+    // A row's page is found by its title and every property only (matchRows, fail-closed); the page's own file id is
+    // then the row's key. No cell decides which page a row is, not even one holding page ids or URLs: that may be a
+    // relation, and is kept as a value only.
     const rows: Row[] = []; const bound = new Set<number>(); const seen = new Map<string, number>();
-    let viaId = 0; let viaContent = 0; let csvOnly = 0;
+    let viaContent = 0; let csvOnly = 0;
     for (const i of order) {
       const cells = data[i]!; const m = matches[i]!;
-      let page = byId?.[i];
-      if (page !== undefined) viaId++;
-      else if (m.page !== undefined) { page = m.page; viaContent++; }
+      let page: number | undefined;
+      if (m.page !== undefined) { page = m.page; viaContent++; }
       else if (m.ambiguous) { block(m.candidates.length ? '같은 제목 페이지 중 속성까지 같은 하나로 확정 못 함' : '읽지 않은(제외된) 행 페이지가 있어 확정 못 함'); continue; }
       else csvOnly++;
       if (page !== undefined && bound.has(page)) { block('한 페이지에 두 행이 연결됨'); continue; }
@@ -227,7 +216,7 @@ export function planDatabases(p: Plan) {
     const byExt = (keys: Iterable<string>) => [...keys].reduce<Record<string, number>>((n, k) => { const e = posix.extname(k).toLowerCase() || '확장자 없음'; return { ...n, [e]: (n[e] ?? 0) + 1 }; }, {});
     return {
       node, title: cleanTitle(node.title), columns, rows, blocked, render, uploads,
-      stats: { csvRows: data.length, hasAll: !!all, hasView: !!view, reordered, viaId, viaContent, csvOnly, notRows, excludedPages, others, broken, unreferenced, titleCut,
+      stats: { csvRows: data.length, hasAll: !!all, hasView: !!view, reordered, viaContent, csvOnly, notRows, excludedPages, others, broken, unreferenced, titleCut,
         unsupported: byExt([...unsupported.keys()]), rejected: [...rejected.values()].reduce<Record<string, number>>((n, why) => ({ ...n, [why]: (n[why] ?? 0) + 1 }), {}) }
     };
   }
@@ -243,7 +232,7 @@ export function report(d: DbPlan): string {
     const s = db.stats;
     lines.push(
       `- DB "${db.title}" [${db.node.hash ?? 'id 없음'}]: 행 ${s.csvRows} (${s.hasAll && s.hasView ? `CSV·_all.csv 같은 행${s.reordered ? ', 순서만 다름' : ''}` : s.hasAll ? '_all.csv 만' : 'CSV 만'})`,
-      `  - 행 페이지 연결 ${s.viaId + s.viaContent} (원본 id ${s.viaId}, 제목+속성 ${s.viaContent}), 페이지 없는 행 ${s.csvOnly}`,
+      `  - 행 페이지 연결 ${s.viaContent} (제목+속성 전체 일치만, 행 키는 그 페이지 파일의 id), 페이지 없는 행 ${s.csvOnly}`,
       `  - 속성 ${db.columns.length}: ${db.columns.map((c) => `${c.name} ${c.type}${c.options.length ? `(${c.options.length})` : ''}`).join(', ') || '없음'}`,
       `  - 행이 아닌 페이지(템플릿 등) ${s.notRows}: 행으로 만들지 않음. 제외된 행 페이지 ${s.excludedPages}, 행 아래 하위 페이지·폴더 ${s.others}: 가져오지 않음`,
       `  - 올릴 첨부 ${db.uploads.size}, 미지원 형식 ${Object.values(s.unsupported).reduce((a, b) => a + b, 0)}${Object.keys(s.unsupported).length ? ` (${counts(s.unsupported)}: 만들지 않고 링크 원문 유지, 실패 아님)` : ''}, 거부 첨부 ${Object.values(s.rejected).reduce((a, b) => a + b, 0)}${Object.keys(s.rejected).length ? ` (${counts(s.rejected)})` : ''}, 깨진·밖 링크 ${s.broken} (원문 유지)`,

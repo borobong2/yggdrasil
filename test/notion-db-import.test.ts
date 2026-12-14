@@ -86,6 +86,13 @@ async function dbShape(ownerId: string) {
   };
 }
 
+/** The fixture's row n is dated 2025-01-06 plus 3n days, and its page's body says "행 n 본문입니다." */
+const dayOf = (n: number) => new Date(Date.UTC(2025, 0, 6 + n * 3)).toISOString().slice(0, 10);
+/** Per row document, the n of the page body it got ⇒ the start date its row carries (in the database, by SQL). */
+const bodyDates = (s: Awaited<ReturnType<typeof dbShape>>) => Object.fromEntries(s.rows.map((r) => [
+  Number(s.byId.get(r.document_id)!.body.match(/^행 (\d+) 본문입니다\.$/m)![1]), (s.readable(r.values)['날짜'] as { start: string }).start
+]));
+
 describe('YG-127 Notion DB import: plan', () => {
   it('reads the pilot-shaped export: 44 rows tied to their pages, a template that is no row, 5 PNG by link, MP4 reported', () => {
     for (const allowlist of [undefined, [ROOT]]) {
@@ -93,7 +100,7 @@ describe('YG-127 Notion DB import: plan', () => {
       expect(p.undecidable).toBe(0);
       expect(d.dbs).toHaveLength(1);
       const db = d.dbs[0]!;
-      expect(db.stats).toMatchObject({ csvRows: 44, hasAll: true, hasView: true, reordered: true, viaContent: 44, viaId: 0, csvOnly: 0, notRows: 1, unreferenced: 0, unsupported: { '.mp4': 2 }, rejected: {} });
+      expect(db.stats).toMatchObject({ csvRows: 44, hasAll: true, hasView: true, reordered: true, viaContent: 44, csvOnly: 0, notRows: 1, unreferenced: 0, unsupported: { '.mp4': 2 }, rejected: {} });
       expect(db.blocked).toEqual({});
       expect(db.rows).toHaveLength(44);
       expect(new Set(db.rows.map((r) => r.title)).size).toBe(41);
@@ -111,7 +118,7 @@ describe('YG-127 Notion DB import: plan', () => {
       expect(seen.filter(([, rel]) => rel.startsWith(`${DIR}/`) && rel.slice(DIR.length + 1).includes('/') && !/\.png$/.test(rel))).toEqual([]);
       expect(seen.filter(([, rel]) => rel.endsWith('.mp4'))).toEqual([]);
       const text = report(d);
-      expect(text).toContain('행 페이지 연결 44 (원본 id 0, 제목+속성 44)');
+      expect(text).toContain('행 페이지 연결 44 (제목+속성 전체 일치만');
       expect(text).toContain('행이 아닌 페이지(템플릿 등) 1');
       expect(text).toContain('미지원 형식 2 (.mp4 2');
       expect(text).toContain('차단 0');
@@ -135,36 +142,48 @@ describe('YG-127 Notion DB import: plan', () => {
     expect(inferColumn('x', ['a', 'b']).type).toBe('text');
   });
 
-  it('ties rows by an id column when every row has its own page id there, and drops a column of relations', () => {
+  it('never takes a row\'s page from a cell: a column of page URLs is a value, rows go by title and every property', async () => {
     const csvs = [ALL_CSV, VIEW_CSV].map((rel) => join(input, rel));
-    const withColumn = (cell: (title: string, date: string, i: number) => string) => {
-      // The page lists each property, so the id column goes into its property block too.
-      const ids = new Map<string, string>();
+    const pageOf = new Map(readdirSync(join(input, DIR)).filter((n) => n.endsWith('.md')).map((n) => [readFileSync(join(input, DIR, n), 'utf8').match(/^날짜: (.*)$/m)?.[1], n.match(/([0-9a-f]{32})\.md$/)![1]!]));
+    const same = [40, 41, 42, 43].map(rowId);
+    // A relation column: each unique row points at its own page, the four same-title rows at one another in a ring.
+    const relation = (date: string) => { const own = pageOf.get(date)!; const i = same.indexOf(own); return `https://www.notion.so/x-${i < 0 ? own : same[(i + 1) % 4]}`; };
+    const withColumn = () => {
       for (const file of csvs) {
         const [header, ...rows] = parseCsv(readFileSync(file, 'utf8'));
         const date = header!.indexOf('날짜');
-        rows.forEach((r) => ids.set(r[date]!, cell(r[0]!, r[date]!, 0)));
-        writeFileSync(file, [[...header!, '원본'], ...rows.map((r) => [...r, ids.get(r[date]!)!])].map((r) => r.map((c) => `"${c.replaceAll('"', '""')}"`).join(',')).join('\n'));
+        writeFileSync(file, [[...header!, '관계'], ...rows.map((r) => [...r, relation(r[date]!)])].map((r) => r.map((c) => `"${c.replaceAll('"', '""')}"`).join(',')).join('\n'));
       }
       for (const name of readdirSync(join(input, DIR)).filter((n) => n.endsWith('.md'))) {
         const file = join(input, DIR, name); const text = readFileSync(file, 'utf8');
         const date = text.match(/^날짜: (.*)$/m)?.[1];
-        if (date) writeFileSync(file, text.replace(/^분류: .*$/m, (line) => `${line}\n원본: ${ids.get(date)}`));
+        if (date) writeFileSync(file, text.replace(/^분류: .*$/m, (line) => `${line}\n관계: ${relation(date)}`));
       }
     };
-    // Each row's own page, as a Notion URL.
-    const pageOf = new Map(readdirSync(join(input, DIR)).filter((n) => n.endsWith('.md')).map((n) => [readFileSync(join(input, DIR, n), 'utf8').match(/^날짜: (.*)$/m)?.[1], n.match(/([0-9a-f]{32})\.md$/)![1]!]));
-    withColumn((title, date) => `https://www.notion.so/${encodeURIComponent(title)}-${pageOf.get(date)}`);
-    let p = plan(input); let d = planDatabases(p);
-    expect(d.dbs[0]!.stats).toMatchObject({ viaId: 44, viaContent: 0 });
-    p.cleanup();
-    // The same column with the four same-title rows pointing at each other: a relation, not their own ids.
-    cpSync(FIXTURE, input, { recursive: true, force: true });
-    const same = [40, 41, 42, 43].map(rowId);
-    withColumn((title, date) => { const own = pageOf.get(date)!; const i = same.indexOf(own); return `https://www.notion.so/x-${i < 0 ? own : same[(i + 1) % 4]}`; });
-    p = plan(input); d = planDatabases(p);
-    expect(d.dbs[0]!.stats).toMatchObject({ viaId: 0, viaContent: 44 });
+    // The four same-title pages write their date another way: their properties no longer match their rows.
+    const respell = () => {
+      for (const n of [40, 41, 42, 43]) {
+        const file = join(input, DIR, readdirSync(join(input, DIR)).find((f) => f.endsWith(`${rowId(n)}.md`))!);
+        writeFileSync(file, readFileSync(file, 'utf8').replace(/^날짜: (\d+)년 (\d+)월 (\d+)일/m, (_, y, m, d) => `날짜: ${y}년 ${m.padStart(2, '0')}월 ${d.padStart(2, '0')}일`));
+      }
+    };
+    withColumn();
+    let p = plan(input, { allowlist: [ROOT] }); let d = planDatabases(p);
+    expect(d.dbs[0]!.stats).toMatchObject({ viaContent: 44, csvOnly: 0 });
     expect(d.blocked).toBe(0);
+    const me = await owner();
+    await importAll(p, d, me.token);
+    // In the database: each of the four same-title rows has its own page's body, by its date; the ring stays a value.
+    const s = await dbShape(me.id);
+    expect(bodyDates(s)).toEqual(Object.fromEntries([...Array(44).keys()].map((n) => [n, dayOf(n)])));
+    p.cleanup();
+    // Their dates spelled otherwise: those four cannot be tied by content, and the ring does not tie them either.
+    cpSync(FIXTURE, input, { recursive: true, force: true }); withColumn(); respell();
+    p = plan(input, { allowlist: [ROOT] }); d = planDatabases(p);
+    expect(d.dbs[0]!.blocked).toEqual({ '같은 제목 페이지 중 속성까지 같은 하나로 확정 못 함': 4 });
+    const other = await owner();
+    await expect(importAll(p, d, other.token, join(work, 'state-2'))).rejects.toThrow();
+    expect((await dbShape(other.id)).dbs).toEqual([]);
     p.cleanup();
   });
 
@@ -231,6 +250,8 @@ describe('YG-127 Notion DB import: apply', () => {
       expect(doc.body).toMatch(new RegExp(`^행 ${n} 본문입니다\\.\\n\\n\\| 단계 \\| 내용 \\|\\n\\| --- \\| --- \\|\\n\\| 준비 \\| 자료 수집 ${n}<br>초안 작성 \\|`));
       expect(doc.body).not.toMatch(/^(상태|날짜|메모): /m);
     }
+    // Each row document's body is its own page's (행 n), the page whose date the row carries.
+    expect(bodyDates(s)).toEqual(Object.fromEntries([...Array(44).keys()].map((n) => [n, dayOf(n)])));
     expect([...new Set(s.rows.map((r) => s.readable(r.values)['메모']).filter((m) => typeof m === 'string' && m.includes('\n')))]).toHaveLength(8);
     expect(s.rows.map((r) => s.readable(r.values)['상태'])).toEqual(expect.arrayContaining(['시작 전']));
     expect(s.rows.filter((r) => s.readable(r.values)['상태'] === '완료')).toHaveLength(43);
