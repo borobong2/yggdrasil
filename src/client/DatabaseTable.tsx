@@ -77,7 +77,7 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
     drafts.current.set(key, draft);
     setDb((current) => current && withDrafts(current, new Map([[key, draft]])));
     const request = () => col === 'title' ? send('PATCH', `/api/documents/${rowId}`, owner, { title: value }) : updateRowValues(databaseId, rowId, { [col]: value }, owner);
-    const run = (chains.current.get(key) ?? Promise.resolve()).then(() => drafts.current.get(key) === draft ? request() : undefined);
+    const run = (chains.current.get(key) ?? Promise.resolve()).catch(() => {}).then(() => drafts.current.get(key) === draft ? request() : undefined).catch(() => null);
     chains.current.set(key, run);
     void run.then((saved) => {
       if (chains.current.get(key) === run) chains.current.delete(key);

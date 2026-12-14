@@ -10,11 +10,21 @@ export async function loadDatabase(id: string, auth: Auth, archived = false): Pr
   return response?.ok ? response.json() : null;
 }
 
-/** Merge: only the keys sent change, `null` empties one. Notifies the tables showing this database. */
-export async function updateRowValues(dbId: string, rowId: string, values: Record<string, PropertyValue | null>, auth: { headers: HeadersInit }): Promise<DatabaseRow | null> {
-  const response = await send<DatabaseRow>('PATCH', `/api/databases/${dbId}/rows/${rowId}`, auth, { values });
-  if (response) notifyDatabaseChanged(dbId);
-  return response;
+const rowChains = new Map<string, Promise<unknown>>();
+/**
+ * Merge: only the keys sent change, `null` empties one. Notifies the tables showing this database.
+ * Calls for one row go out one at a time, in call order, whoever makes them (table or row panel): a slow earlier
+ * request can never land after a newer one.
+ */
+export function updateRowValues(dbId: string, rowId: string, values: Record<string, PropertyValue | null>, auth: { headers: HeadersInit }): Promise<DatabaseRow | null> {
+  const key = `${dbId}:${rowId}`;
+  const run = (rowChains.get(key) ?? Promise.resolve()).catch(() => {}).then(() => send<DatabaseRow>('PATCH', `/api/databases/${dbId}/rows/${rowId}`, auth, { values }));
+  rowChains.set(key, run);
+  return run.then((response) => {
+    if (rowChains.get(key) === run) rowChains.delete(key);
+    if (response) notifyDatabaseChanged(dbId);
+    return response;
+  }, () => { if (rowChains.get(key) === run) rowChains.delete(key); return null; });
 }
 
 /** Owner-only JSON request; null on any failure. */

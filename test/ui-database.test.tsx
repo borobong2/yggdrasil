@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { DatabaseTable } from '../src/client/DatabaseTable';
-import { notifyDatabaseChanged } from '../src/client/database-api';
+import { notifyDatabaseChanged, updateRowValues } from '../src/client/database-api';
 import { BlockEditor } from '../src/client/BlockEditor';
 import { parseMarkdown, serializeMarkdown } from '../src/client/blocks';
 import type { Database } from '../src/contracts/databases';
@@ -268,4 +268,26 @@ it('opens the row with Ctrl/Cmd+Enter from any cell, the checkbox included', asy
   fireEvent.keyDown(screen.getAllByRole('checkbox', { name: '확인' })[1]!, { key: 'Enter', ctrlKey: true });
   expect(onOpenRow).toHaveBeenCalledWith(rowB, screen.getAllByRole('button', { name: '같은 제목 열기' })[1]);
   expect(document.querySelector(`table[data-database="${dbId}"]`)).toBeTruthy();
+});
+
+it('sends value updates for one row in call order, whichever component calls', async () => {
+  const sent: string[] = [];
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  vi.stubGlobal('fetch', vi.fn(async (_path: string, init: RequestInit) => {
+    const value = JSON.parse(init.body as string).values.n;
+    sent.push(`start ${value}`);
+    if (value === 'table') await held;
+    sent.push(`end ${value}`);
+    return json({ id: rowA });
+  }));
+  const fromTable = updateRowValues(dbId, rowA, { n: 'table' }, { headers });
+  const fromPanel = updateRowValues(dbId, rowA, { n: 'panel' }, { headers });
+  const otherRow = updateRowValues(dbId, rowB, { n: 'other' }, { headers });
+  await otherRow;
+  expect(sent).toEqual(['start table', 'start other', 'end other']); // other rows do not wait
+  release();
+  expect(await fromPanel).toEqual({ id: rowA });
+  await fromTable;
+  expect(sent).toEqual(['start table', 'start other', 'end other', 'end table', 'start panel', 'end panel']);
 });
