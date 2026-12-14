@@ -46,6 +46,8 @@ export function DocumentsWorkspace({ token }: Props) {
   const rowPushed = useRef(false); // the open row added a history entry, so closing goes back over it
   const rowTrigger = useRef<HTMLElement | null>(null);
   const shownRow = useRef<string | null>(null);
+  const shown = useRef({ id: selectedId, row: rowId });
+  shown.current = { id: selectedId, row: rowId };
   const [links, setLinks] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(() => { try { return new Set(JSON.parse(localStorage.getItem(expandedKey) ?? '[]')); } catch { return new Set(); } });
   // YG-47: editor keeps a ~800px reading measure; 전체 폭 lets it use the whole area (remembered per browser).
@@ -93,7 +95,12 @@ export function DocumentsWorkspace({ token }: Props) {
       if (!hashRow()) rowPushed.current = false;
       if (!visualRoute() && !hashId() && target !== '#/documents') return;
       // Do not reload server documents over unsaved local edits when crossing the visual view.
-      if (!await flush() || location.hash !== target) return;
+      if (!await flush()) {
+        // Back/forward already moved the URL; put it back to what is on screen, which stays open with its edits.
+        if (location.hash === target) history.replaceState(null, '', hashFor(shown.current.id, shown.current.row));
+        return;
+      }
+      if (location.hash !== target) return;
       setShowVisuals(visualRoute());
       const id = hashId(); if (id || target === '#/documents') await open(id, hashRow());
     };
@@ -123,6 +130,13 @@ export function DocumentsWorkspace({ token }: Props) {
       const { path, body } = saveRequest(job);
       const response = await fetch(path, { method: 'PATCH', headers: { ...headers, ...json }, body }).catch(() => null);
       sending.current = null;
+      if (job.databaseId && response && response.status >= 400 && response.status < 500) {
+        // The row was deleted (or the value no longer fits its property) meanwhile: a retry cannot succeed, so do not let it block leaving.
+        setError('행이 삭제되었거나 속성이 바뀌어 일부 속성 값을 저장하지 못했습니다.');
+        notifyDatabaseChanged(job.databaseId);
+        if (!pending.current.size) setStatus('idle');
+        return true;
+      }
       if (!response?.ok) {
         const newer = pending.current.get(job.key);
         pending.current.set(job.key, { ...job, changes: { ...job.changes, ...newer?.changes } });
@@ -176,7 +190,6 @@ export function DocumentsWorkspace({ token }: Props) {
   async function openRow(id: string, trigger?: HTMLElement) {
     commitDraft();
     const seq = ++rowSeq.current;
-    if (trigger) rowTrigger.current = trigger;
     if (!await flush() || seq !== rowSeq.current) return;
     // A row added after the page list loaded: read it once. Never replace a copy we hold: it may carry unsaved edits.
     if (!documents.some((d) => d.id === id)) {
@@ -188,6 +201,7 @@ export function DocumentsWorkspace({ token }: Props) {
     }
     const host = hashId();
     if (!host) return;
+    if (trigger) rowTrigger.current = trigger; // only now: a refused switch keeps focus returning to the open row's button
     // One history entry for the panel: Back closes it, switching rows replaces it.
     if (hashRow()) location.replace(hashFor(host, id));
     else { rowPushed.current = true; location.hash = hashFor(host, id); }

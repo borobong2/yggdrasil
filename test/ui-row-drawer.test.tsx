@@ -280,3 +280,47 @@ it.each([['Back to the page', `#document-${host}`], ['another app tab', '#/board
   go(hash);
   await waitFor(() => expect(valuePatches(fetcher)).toEqual([[rowA, { values: { 'p-note': 'Typed, never blurred' } }]]), { timeout: 2000 });
 });
+
+it('closes the panel when its row is deleted while a property save is on the way', async () => {
+  let release!: () => void;
+  let gone = false;
+  let held: Promise<void> | undefined = new Promise<void>((resolve) => { release = resolve; });
+  const base = server({ withTable: true, gone: () => gone, holdValues: () => { const wait = held; held = undefined; return wait; } });
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
+    const response = await base(path, init);
+    return gone && init?.method === 'PATCH' && path.startsWith('/api/databases/') ? json({ error: 'Archived row' }, 400) : response;
+  });
+  vi.stubGlobal('fetch', fetcher);
+  history.replaceState(null, '', `#document-${host}/row-${rowA}`);
+  render(<DocumentsWorkspace token="" />);
+  fireEvent.click(within(await screen.findByLabelText('속성')).getByLabelText('확인'));
+  await waitFor(() => expect(valuePatches(fetcher)).toHaveLength(1), { timeout: 2000 });
+  gone = true;
+  fireEvent.click((await (await tableOf()).findAllByLabelText('Same 행 삭제'))[0]!);
+  release();
+  await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
+  expect(location.hash).toBe(`#document-${host}`);
+  expect(screen.getByRole('alert').textContent).toContain('일부 속성 값을 저장하지 못했습니다');
+});
+
+it('returns focus to the open row, not a refused target, and puts the URL back when Back cannot save', async () => {
+  let fail = false;
+  vi.stubGlobal('fetch', server({ withTable: true, failSave: () => fail }));
+  history.replaceState(null, '', `#document-${host}`);
+  render(<DocumentsWorkspace token="" />);
+  const [openA, openB] = await (await tableOf()).findAllByLabelText('Same 열기');
+  fireEvent.click(openA!);
+  await waitFor(() => expect(location.hash).toBe(`#document-${host}/row-${rowA}`));
+  await waitFor(() => expect(rowTitle().value).toBe('Same'));
+  fail = true;
+  fireEvent.change(rowTitle(), { target: { value: 'A edit' } });
+  fireEvent.click(openB!);
+  await within(drawer()).findByText('저장 실패 · 다시 시도');
+  go(`#document-${host}`); // Back while the save still fails
+  await waitFor(() => expect(location.hash).toBe(`#document-${host}/row-${rowA}`));
+  expect(rowTitle().value).toBe('A edit');
+  fail = false;
+  fireEvent.click(within(drawer()).getByLabelText('행 문서 닫기'));
+  await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
+  await waitFor(() => expect(document.activeElement?.getAttribute('data-open-row')).toBe(rowA));
+});
