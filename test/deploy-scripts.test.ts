@@ -253,28 +253,15 @@ it('smoke.sh passes against the real app and fails when the documents table is r
   expect(failed.stdout).not.toContain('smoke.supabase.co');
 }, 60_000);
 
-it('smoke.sh fails on an empty anon key, and SMOKE_SHARE_TOKEN adds a real shared-page read without logging the token', async () => {
+it('smoke.sh fails on an empty anon key', async () => {
   const anon = process.env.SUPABASE_ANON_KEY;
   delete process.env.SUPABASE_ANON_KEY;
-  const noKey = await run('bash', [smoke, base]).catch((error) => error);
-  expect(noKey.code).toBe(1);
-  expect(noKey.stdout).toContain('FAIL config');
-  process.env.SUPABASE_ANON_KEY = 'anon-smoke';
-  const owner = crypto.randomUUID();
-  const token = crypto.randomUUID().replaceAll('-', '');
-  await pool.query('INSERT INTO app_owners (owner_id) VALUES ($1)', [owner]);
-  await pool.query("INSERT INTO documents (id, owner_id, title, share_token) VALUES ($1, $2, 'smoke page', $3)", [crypto.randomUUID(), owner, token]);
   try {
-    const shared = await run('bash', [smoke, base], { env: { ...process.env, SMOKE_SHARE_TOKEN: token } });
-    expect(shared.stdout).toContain('smoke: ok   db-share-page (/api/share/<token>) status=200');
-    expect(shared.stdout).not.toContain(token);
-    const missing = await run('bash', [smoke, base], { env: { ...process.env, SMOKE_SHARE_TOKEN: 'f'.repeat(32) } }).catch((error) => error);
-    expect(missing.code).toBe(1);
-    expect(missing.stdout).toContain('FAIL db-share-page');
+    const noKey = await run('bash', [smoke, base]).catch((error) => error);
+    expect(noKey.code).toBe(1);
+    expect(noKey.stdout).toContain('FAIL config');
   } finally {
     if (anon === undefined) delete process.env.SUPABASE_ANON_KEY; else process.env.SUPABASE_ANON_KEY = anon;
-    await pool.query('DELETE FROM documents WHERE owner_id = $1', [owner]);
-    await pool.query('DELETE FROM app_owners WHERE owner_id = $1', [owner]);
   }
 });
 

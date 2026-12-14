@@ -96,7 +96,4 @@ jobs:
           docker push "$IMAGE"
       - name: Backup → candidate → smoke → promote (auto-rollback)
         id: release
-        env:
-          # Optional production-environment secret: token of a page shared only for smoke tests (real DB read → 200).
-          SMOKE_SHARE_TOKEN: ${{ secrets.SMOKE_SHARE_TOKEN }}
         run: scripts/ci/deploy-cloud-run.sh release

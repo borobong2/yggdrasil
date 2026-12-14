@@ -9,7 +9,8 @@ import { Pool } from 'pg';
 import { expect, it } from 'vitest';
 
 // scripts/backup/restore-db.sh (runbook docs/deploy/cicd.md §8) against a scratch database on the test server:
-// a backup restores even after objects were created since, and a broken dump changes nothing.
+// a backup restores even after objects were created since; an incomplete dump, a dump that fails half-way and
+// objects outside the app schemas that depend on app objects all stop the restore with the database unchanged.
 const run = promisify(execFile);
 const PATH = ['/opt/homebrew/opt/libpq/bin', '/usr/local/opt/libpq/bin', process.env.PATH].join(':');
 const hasTools = ['pg_dump', 'pg_restore', 'psql'].every((tool) => spawnSync(tool, ['--version'], { env: { ...process.env, PATH } }).status === 0);
@@ -35,12 +36,35 @@ it.skipIf(!hasTools && !process.env.CI)('restore-db.sh replaces app data with th
     // After the backup: a new table, a new column and a new row (the case where `pg_restore --clean` fails).
     await db.query('CREATE TABLE post_backup_feature (id int); ALTER TABLE app_owners ADD COLUMN post_backup int');
     await db.query('INSERT INTO app_owners (owner_id) VALUES ($1)', [crypto.randomUUID()]);
+    const acl = await one(`SELECT nspacl::text AS acl FROM pg_namespace WHERE nspname = 'public'`);
     const restored = await run('bash', [resolve('scripts/backup/restore-db.sh'), dump], { env });
     expect(restored.stdout).toMatch(/restore: ok backup\.dump — public tables: \d+, migrations: \d+/);
     expect(await one(`SELECT to_regclass('public.post_backup_feature') IS NULL AS gone`)).toEqual({ gone: true });
     expect(await one(`SELECT count(*)::int AS n FROM information_schema.columns WHERE table_name = 'app_owners' AND column_name = 'post_backup'`)).toEqual({ n: 0 });
     expect((await db.query('SELECT owner_id FROM app_owners')).rows).toEqual([{ owner_id: marker }]);
     expect(await one('SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations')).toEqual({ n: migrations });
+    expect(await one(`SELECT nspacl::text AS acl FROM pg_namespace WHERE nspname = 'public'`)).toEqual(acl); // schema grants kept
+
+    const restore = (file: string) => run('bash', [resolve('scripts/backup/restore-db.sh'), file], { env }).catch((error) => error);
+
+    // A public-only dump (no migration history) is refused before anything is touched.
+    const publicOnly = join(dir, 'public-only.dump');
+    await run('pg_dump', ['--format=custom', '--no-owner', '--no-privileges', '--schema=public', `--dbname=${url}`, `--file=${publicOnly}`], { env });
+    await db.query('CREATE TABLE keep_me (id int)');
+    const incomplete = await restore(publicOnly);
+    expect(incomplete.code).toBe(1);
+    expect(incomplete.stderr).toContain('has no drizzle migration history');
+    expect(incomplete.stdout).not.toContain('restore: ok');
+    expect(await one(`SELECT to_regclass('public.keep_me') IS NOT NULL AS kept, to_regclass('drizzle.__drizzle_migrations') IS NOT NULL AS history`)).toEqual({ kept: true, history: true });
+
+    // A view in another schema that reads an app table: CASCADE would delete it, so the restore aborts and names it.
+    await db.query('CREATE SCHEMA outside_app; CREATE VIEW outside_app.owner_view AS SELECT owner_id FROM public.app_owners');
+    const dependent = await restore(dump);
+    expect(dependent.code).toBe(1);
+    expect(dependent.stderr).toContain('objects outside public/drizzle depend on app objects and would be removed: relation outside_app.owner_view');
+    expect(dependent.stderr).toContain('restore: FAIL restore rolled back — database unchanged');
+    expect(await one(`SELECT to_regclass('outside_app.owner_view') IS NOT NULL AS view, to_regclass('public.keep_me') IS NOT NULL AS kept`)).toEqual({ view: true, kept: true });
+    await db.query('DROP SCHEMA outside_app CASCADE');
 
     // A dump that fails half-way through (bad row in the uncompressed data, after the schemas were dropped):
     // the single transaction rolls back and the database stays exactly as it was.
@@ -49,8 +73,7 @@ it.skipIf(!hasTools && !process.env.CI)('restore-db.sh replaces app data with th
     expect(at).toBeGreaterThan(0);
     bytes.write('z'.repeat(marker.length), at);
     writeFileSync(join(dir, 'broken.dump'), bytes);
-    await db.query('CREATE TABLE keep_me (id int)');
-    const broken = await run('bash', [resolve('scripts/backup/restore-db.sh'), join(dir, 'broken.dump')], { env }).catch((error) => error);
+    const broken = await restore(join(dir, 'broken.dump'));
     expect(broken.code).toBe(1);
     expect(broken.stderr).toContain('restore: FAIL restore rolled back — database unchanged');
     expect(await one(`SELECT to_regclass('public.keep_me') IS NOT NULL AS kept`)).toEqual({ kept: true });
