@@ -27,7 +27,7 @@ export const completedAtInput = day.refine((value) => dateOnly.test(value) ? val
 export const todoFields = {
   epic: todoName.describe("Group inside the area; defaults to '일반'. If that name is in several projects/milestones of the area, pass project (and milestone) or the call fails."),
   project: todoName.describe('YG-112: project (in the area) that holds the epic. Must already exist; a missing epic is created in it. Without it an epic is matched by name in the whole area (on update: the todo\'s current goal), and a new one is 미배정. On update, project/milestone without epic or area only confirm the current place (else an error): pass epic to move.'),
-  milestone: todoName.describe('YG-112: milestone (in project) that holds the epic. Must already exist; needs project (on update, defaults to the current one).'),
+  milestone: todoName.describe('YG-112: milestone (in project) that holds the epic. Must already exist; needs project whenever epic or area is given (alone on update it only confirms the current place).'),
   title: todoName,
   status: z.enum(['backlog', 'todo', 'doing', 'done']),
   priority: z.enum(['p1', 'p2', 'p3', 'p4']),
