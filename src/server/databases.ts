@@ -1,5 +1,6 @@
 import { and, asc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import { cleanView, maxFilters, maxSorts } from '../contracts/database-view.js';
 import { type Database, type DatabaseProperty, type DatabaseRow, defaultStatusOptions, optionColors, type PropertyOption, type PropertyType, propertyTypes, type PropertyValue } from '../contracts/databases.js';
 import { getDb } from './db.js';
 import { createDocument, DocumentValidationError, getDocument } from './documents.js';
@@ -40,14 +41,27 @@ export async function getDatabase(ownerId: string, id: string, archived = false)
   const rows = await db.select({ row: databaseRows, doc: documents }).from(databaseRows).innerJoin(documents, eq(databaseRows.documentId, documents.id))
     .where(and(eq(databaseRows.databaseId, id), eq(documents.ownerId, ownerId), archived ? isNotNull(documents.archivedAt) : isNull(documents.archivedAt)))
     .orderBy(asc(databaseRows.position), asc(documents.createdAt), asc(documents.id));
-  return { id, documentId: base.documentId, title: base.title, properties, rows: rows.map(({ row, doc }) => rowOf(row, doc)) };
+  return { id, documentId: base.documentId, title: base.title, properties, rows: rows.map(({ row, doc }) => rowOf(row, doc)), view: cleanView(base.view, properties) };
 }
 
-export async function renameDatabase(ownerId: string, id: string, title: unknown): Promise<Database> {
-  const parsed = z.string().trim().max(200).safeParse(title);
-  if (!parsed.success) throw new DocumentValidationError('Invalid database');
+const key = z.string().min(1).max(64);
+const viewShape = z.object({
+  sorts: z.array(z.object({ property: key, direction: z.enum(['asc', 'desc']) }).strict()).max(maxSorts),
+  filters: z.array(z.object({ property: key, operator: z.string().max(32), value: z.union([z.string().max(2000), z.number().finite()]).optional() }).strict()).max(maxFilters),
+  groupBy: key.nullable(),
+  hidden: z.array(key).max(200)
+}).strict();
+
+/** `title` and/or `view`. A whole view replaces the saved one (last write wins); references that do not fit the
+ *  properties are dropped, a malformed view is refused. */
+export async function updateDatabase(ownerId: string, id: string, input: Record<string, unknown>): Promise<Database> {
+  const parsed = z.object({ title: z.string().trim().max(200).optional(), view: viewShape.optional() }).safeParse(input);
+  if (!parsed.success || (parsed.data.title === undefined && !parsed.data.view)) throw new DocumentValidationError(parsed.success || parsed.error.issues[0]?.path[0] !== 'view' ? 'Invalid database' : 'Invalid view');
   await databaseRow(ownerId, id);
-  await db.update(databases).set({ title: parsed.data }).where(and(eq(databases.id, id), eq(databases.ownerId, ownerId)));
+  const { title, view } = parsed.data;
+  const properties = view ? (await db.select().from(databaseProperties).where(eq(databaseProperties.databaseId, id))).map(property) : [];
+  await db.update(databases).set({ ...(title !== undefined && { title }), ...(view && { view: cleanView(view, properties) }) })
+    .where(and(eq(databases.id, id), eq(databases.ownerId, ownerId)));
   return getDatabase(ownerId, id);
 }
 

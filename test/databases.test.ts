@@ -3,6 +3,7 @@ import pg from 'pg';
 import { app } from '../src/server/app.js';
 import { issuePat, revokePat } from '../src/server/pats.js';
 import type { Database, DatabaseProperty, DatabaseRow } from '../src/contracts/databases.js';
+import type { DatabaseView } from '../src/contracts/database-view.js';
 import type { Document, SharedDocument } from '../src/contracts/items.js';
 
 const headers = { authorization: 'Bearer test-owner-token', 'content-type': 'application/json' };
@@ -235,5 +236,75 @@ describe('document databases', () => {
       const counts = (await pool.query('SELECT id, document_id FROM databases WHERE id = ANY($1)', [[id, both]])).rows;
       expect(counts.map((c) => [c.id, c.document_id]).sort()).toEqual([[id, host.id], [both, host.id]].sort());
     } finally { await pool.end(); }
+  });
+
+  it('saves one view per database; reads clean it against the properties without touching data or the stored copy', async () => {
+    const { db } = await newDatabase();
+    expect(db.view).toEqual({ sorts: [], filters: [], groupBy: null, hidden: [] });
+    const status = await prop(db.id, { name: '상태', type: 'status' });
+    const note = await prop(db.id, { name: '메모', type: 'text' });
+    const pts = await prop(db.id, { name: '점수', type: 'number' });
+    const a = await row(db.id, { title: 'A', values: { [status.id]: status.options[0]!.id, [note.id]: 'x', [pts.id]: 1 } });
+    const b = await row(db.id, { title: 'B' });
+    const before = await read(db.id);
+    const view: DatabaseView = { sorts: [{ property: 'title', direction: 'desc' }, { property: pts.id, direction: 'asc' }],
+      filters: [{ property: note.id, operator: 'contains', value: 'x' }, { property: status.id, operator: 'is', value: status.options[0]!.id }, { property: pts.id, operator: 'gt', value: 0 }],
+      groupBy: status.id, hidden: [pts.id] };
+    expect((await ok<Database>(send('PATCH', `/api/databases/${db.id}`, { view }))).view).toEqual(view);
+    // Not a filter on the data: every row and value comes back as before, the title untouched.
+    const after = await read(db.id);
+    expect(after).toEqual({ ...before, view });
+    expect(after.rows.map((r) => r.id)).toEqual([a.id, b.id]);
+    // Stale references (a retyped or deleted property, a dropped option, a non-groupable key) and unknown keys are
+    // dropped silently on save and on read.
+    const dirty = { ...view, filters: [...view.filters, { property: 'gone', operator: 'contains', value: 'x' }, { property: note.id, operator: 'gt', value: 1 }], sorts: [...view.sorts, { property: 'gone', direction: 'asc' }], groupBy: note.id, hidden: [pts.id, 'gone'] };
+    expect((await ok<Database>(send('PATCH', `/api/databases/${db.id}`, { view: dirty }))).view).toEqual({ ...view, groupBy: null });
+    await ok(send('PATCH', `/api/databases/${db.id}`, { view }));
+    await ok(send('PATCH', `/api/databases/${db.id}/properties/${pts.id}`, { type: 'text' })); // gt no longer fits; sorting and hiding still do
+    await ok(send('DELETE', `/api/databases/${db.id}/properties/${note.id}`));
+    expect((await read(db.id)).view).toEqual({ sorts: view.sorts, filters: [view.filters[1]], groupBy: status.id, hidden: [pts.id] });
+    await ok(send('PATCH', `/api/databases/${db.id}/properties/${status.id}`, { options: [status.options[1]] })); // its option is gone: the filter waits for a value
+    expect((await read(db.id)).view.filters).toEqual([{ property: status.id, operator: 'is' }]);
+    const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+    try { // the stored copy is not rewritten by a read
+      const stored = (await pool.query('SELECT view FROM databases WHERE id = $1', [db.id])).rows[0].view;
+      expect(stored.filters).toHaveLength(3);
+    } finally { await pool.end(); }
+    // Title and view are independent fields of the same PATCH.
+    expect(await ok<Database>(send('PATCH', `/api/databases/${db.id}`, { title: 'Renamed' }))).toMatchObject({ title: 'Renamed', view: { groupBy: status.id } });
+  });
+
+  it('refuses a malformed view; last write wins; only the owner (session or PAT) can change it, a share link only reads it', async () => {
+    const { host, db } = await newDatabase();
+    const p = await prop(db.id, { name: 'n', type: 'number' });
+    for (const bad of [{ sorts: [] }, { sorts: 'x', filters: [], groupBy: null, hidden: [] }, { sorts: [], filters: [], groupBy: null, hidden: [], extra: 1 },
+      { sorts: Array.from({ length: 4 }, () => ({ property: 'title', direction: 'asc' })), filters: [], groupBy: null, hidden: [] },
+      { sorts: [], filters: [{ property: p.id, operator: 'eq', value: { x: 1 } }], groupBy: null, hidden: [] }]) {
+      const response = await send('PATCH', `/api/databases/${db.id}`, { view: bad });
+      expect(response.status, JSON.stringify(bad)).toBe(400);
+      expect(await response.json()).toEqual({ error: 'Invalid view' });
+    }
+    expect((await send('PATCH', `/api/databases/${db.id}`, {})).status).toBe(400);
+    const one: DatabaseView = { sorts: [{ property: p.id, direction: 'asc' }], filters: [], groupBy: null, hidden: [] };
+    const two: DatabaseView = { sorts: [], filters: [{ property: p.id, operator: 'lte', value: 3 }], groupBy: null, hidden: [p.id] };
+    await Promise.all([send('PATCH', `/api/databases/${db.id}`, { view: one }), send('PATCH', `/api/databases/${db.id}`, { view: two })]);
+    expect([one, two]).toContainEqual((await read(db.id)).view); // whole views replace each other, never merge
+    await ok(send('PATCH', `/api/databases/${db.id}`, { view: two }));
+    expect((await read(db.id)).view).toEqual(two);
+
+    const pat = await issuePat('00000000-0000-4000-8000-000000000001', 'view pat test');
+    const otherPat = await issuePat('00000000-0000-4000-8000-000000000002', 'view pat test');
+    const as = (token: string) => ({ authorization: `Bearer ${token}`, 'content-type': 'application/json' });
+    expect((await ok<Database>(send('PATCH', `/api/databases/${db.id}`, { view: one }, as(pat.token)))).view).toEqual(one);
+    expect((await send('PATCH', `/api/databases/${db.id}`, { view: two }, as(otherPat.token))).status).toBe(404);
+    expect((await send('PATCH', `/api/databases/${db.id}`, { view: two }, other)).status).toBe(404);
+    expect((await app.request(`/api/databases/${db.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ view: two }) })).status).toBe(401);
+    const token = (await ok<Document>(send('POST', `/api/documents/${host.id}/share`))).shareToken!;
+    expect((await ok<Database>(app.request(`/api/share/${token}/databases/${db.id}`))).view).toEqual(one);
+    expect((await app.request(`/api/share/${token}/databases/${db.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ view: two }) })).status).toBe(404);
+    expect((await app.request(`/api/databases/${db.id}`, { method: 'PATCH', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ view: two }) })).status).toBe(401);
+    expect((await read(db.id)).view).toEqual(one);
+    await revokePat('00000000-0000-4000-8000-000000000001', pat.id);
+    await revokePat('00000000-0000-4000-8000-000000000002', otherPat.id);
   });
 });

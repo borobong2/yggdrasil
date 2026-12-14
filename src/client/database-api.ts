@@ -1,3 +1,4 @@
+import type { DatabaseView } from '../contracts/database-view.js';
 import type { Database, DatabaseRow, PropertyValue } from '../contracts/databases.js';
 
 /** Owner requests send headers; a share token reads the public, read-only API. */
@@ -113,3 +114,35 @@ export function withUnsaved(db: Database): Database {
     return { ...next, values };
   }, row)) };
 }
+
+// The view being saved, per database: shown instead of the server's copy from the change until a load after it lands.
+// One PATCH at a time and only the latest view goes out (last write wins); status listeners hear every change.
+const views = new Map<string, { view: DatabaseView; done: boolean }>();
+const viewChains = new Map<string, Promise<unknown>>();
+
+/** Saves the whole view. Resolves false when it failed: the view then falls back to the server's. */
+export function saveView(dbId: string, view: DatabaseView, auth: { headers: HeadersInit }): Promise<boolean> {
+  const entry = { view, done: false };
+  views.set(dbId, entry);
+  cellsChanged(dbId);
+  const run = (viewChains.get(dbId) ?? Promise.resolve()).catch(() => {}).then(async () => {
+    if (views.get(dbId) !== entry) return true; // superseded before it went out
+    return (await send('PATCH', `/api/databases/${dbId}`, auth, { view })) !== null;
+  }).catch(() => false);
+  viewChains.set(dbId, run);
+  return run.then((saved) => {
+    if (viewChains.get(dbId) === run) viewChains.delete(dbId);
+    if (views.get(dbId) !== entry) return saved;
+    if (saved) entry.done = true; else views.delete(dbId);
+    cellsChanged(dbId);
+    notifyDatabaseChanged(dbId);
+    return saved;
+  });
+}
+
+/** The view to show over the server's, while one is being saved or until a fresh load has it. */
+export const localView = (dbId: string): DatabaseView | undefined => views.get(dbId)?.view;
+/** Call before loading the database, and pass the result to viewLoaded once the load is in: a load that started
+ *  after the save landed carries it (or a newer one), so the local copy goes; an earlier load keeps it. */
+export const viewMark = (dbId: string): object | undefined => views.get(dbId)?.done ? views.get(dbId) : undefined;
+export function viewLoaded(dbId: string, mark: object | undefined): void { if (mark && views.get(dbId) === mark) views.delete(dbId); }
