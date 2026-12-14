@@ -179,10 +179,16 @@ scripts/ci/smoke.sh "<서비스 URL>"; rm /tmp/restore.dump; unset DATABASE_URL
 1. **DB에 붙기 전 덤프 검사**: `public` 테이블과 비어 있지 않은 `drizzle.__drizzle_migrations`가 둘 다 있어야 한다. `public`만 담긴 덤프 같은 불완전한 백업은 여기서 거부한다. 덤프의 마이그레이션 수가 지금 DB보다 적은 것은 허용한다. 잘못된 마이그레이션을 되돌리는 것이 복원의 주된 이유이기 때문이다.
 2. 이후는 **한 트랜잭션**(`psql --single-transaction`, `ON_ERROR_STOP`)이다. 어느 단계든 실패하면 전부 롤백된다.
    - **범위 판정(지우기 전)**: 지울 객체에서 출발해 CASCADE와 같은 방식으로 `pg_depend`를 끝까지 따라간다. 닿는 객체가 앱 소유가 아니면 그 목록을 출력하고 중단한다(`objects outside public/drizzle depend on app objects and would be removed: …`). 앱 소유란 `public`/`drizzle` 안에 있거나, 앱 객체에만 딸린 객체(toast, 앱 뷰의 rule 등)를 말한다. 다른 스키마의 뷰·FK·컬럼 기본값·트리거, 확장이 여기에 걸린다. 객체 종류를 하나씩 나열하지 않으므로 새 종류의 의존도 같은 판정을 받는다. 걸린 의존성은 운영자가 의도적으로 정리한 뒤 다시 실행한다.
-   - **외부 지문**: 같은 시점에 `public`/`drizzle` 밖의 상태를 이름 기준으로 기록한다. 대상은 앱 객체에 대한 의존 전부, `public` 테이블의 publication 멤버십, 다른 스키마의 GRANT·스키마 권한·기본 권한, event trigger다.
+   - **외부 지문**: 같은 시점에 `public`/`drizzle` 밖의 카탈로그 상태를 이름 기준으로 기록한다. 대상은 다음과 같다.
+     - 다른 스키마의 객체(관계·함수·타입)와 앱 객체에 대한 의존 전부
+     - 교체되는 테이블(`public`·`drizzle`)의 publication 멤버십
+     - 모든 ACL: 테이블·컬럼·함수·타입·스키마·DB·언어·FDW·서버·large object·파라미터, 기본 권한
+     - 역할과 역할 멤버십, 확장, event trigger
+     - 다른 스키마 테이블의 행은 비교하지 않는다.
+     - 카탈로그 행 전체의 해시는 쓰지 않는다. 행에는 OID와 통계 컬럼(`relpages`, `reltuples`, `relfrozenxid` 등)이 섞여 있어, 실제 변화가 없어도 복원이나 autovacuum만으로 불일치가 난다. 그래서 이름과 권한만 비교한다.
    - `public` 안의 객체(테이블·뷰·시퀀스·함수·타입)와 `drizzle` 스키마를 지운다. `public` 스키마 자체와 그 권한·기본 권한은 남긴다. 그래서 백업 뒤 생긴 테이블·컬럼·행이 있어도 복원된다. `pg_restore --clean`은 이 경우 `cannot drop schema public`으로 실패한다.
    - 덤프를 적용한다. pg_restore 17이 넣는 `SET transaction_timeout`은 17 미만 서버가 거부하므로 그 줄만 뺀다. 덤프의 publication 멤버십 항목은 쓰지 않는다.
-   - **publication 재등록**: 복원 전 `public` 테이블의 publication 멤버십(Supabase realtime 등)을 같은 테이블 이름, 같은 컬럼 목록·행 필터로 다시 등록한다. 멤버십은 백업이 아니라 이 DB의 설정이기 때문이다. 그 테이블이 덤프에 없으면 실패하고 롤백된다.
+   - **publication 재등록**: 복원 전 교체되는 테이블(`public`·`drizzle`)의 publication 멤버십(Supabase realtime 등)을 같은 스키마·테이블 이름, 같은 컬럼 목록·행 필터로 다시 등록한다. 멤버십은 백업이 아니라 이 DB의 설정이기 때문이다. 그 테이블이 덤프에 없으면 실패하고 롤백된다.
    - **커밋 전 확인**: `public` 테이블 목록과 마이그레이션 행 수가 덤프와 같아야 한다. 외부 지문이 복원 전과 같아야 한다. 다르면 `lost …`/`new …` 목록을 출력하고 롤백한다. 복원 중 event trigger가 다른 스키마를 바꾼 경우도 여기서 걸린다.
    - 서버는 PostgreSQL 15 이상이어야 한다(publication 컬럼 목록·행 필터 카탈로그).
 3. `--no-privileges`라 테이블 GRANT는 복원하지 않는다. 리허설(6)과 닫힌 상태 스모크(8)로 앱 접근을 확인한 뒤 연다.
@@ -197,7 +203,7 @@ scripts/ci/smoke.sh "<서비스 URL>"; rm /tmp/restore.dump; unset DATABASE_URL
 | 스모크 정합 | 실제 앱(`createApp`)에 `smoke.sh`: 정상, `documents` 테이블 실제로 끊기(rename), 빈 anon key | 5/5 ok / `FAIL db-share-lookup` / `FAIL config` |
 | GCP 설정 계획 | `DRY_RUN=1 setup-gcp-cicd.sh`를 테스트로 고정 | 조건(repo·main·production), 역할 9개 정확히, 프로젝트 범위 바인딩 0, Job 스크립트가 저장소 파일과 동일 |
 | 백업 + 복원 검사 | 격리 PostgreSQL 17에 마이그레이션 + 표식 행 → `cloud-run-backup.sh`(`PG_BIN` 로컬) → 빈 DB에 복원 | 덤프 1개, 표식·마이그레이션·테이블 수 일치. 원본 불가·복원 불가면 실패하고 덤프를 남기지 않음 |
-| DB 복원 | `test/db-restore.test.ts`(임시 DB, 마이그레이션·표식·공백 이름 테이블 → 덤프): ① 새 테이블·컬럼·행 뒤 복원 ② `public`만 담긴 덤프 ③ 다른 스키마 뷰가 앱 테이블 참조 ④ 다른 스키마 컬럼 기본값이 `public` 시퀀스 사용 ⑤ `public` 테이블이 publication 멤버(컬럼 목록·행 필터) ⑥ 복원 중 event trigger가 다른 스키마에 GRANT ⑦ 도중 실패하는 덤프 | ① 새 객체·행 제거, 표식·이력·스키마 권한 유지 ② exit 1, 접속 전 거부 ③④ exit 1, 객체 이름 출력, DB 그대로 ⑤ 성공, 멤버십·컬럼·필터 유지 ⑥ exit 1, `lost/new grant` 출력, GRANT·DB 그대로 ⑦ exit 1, DB 그대로. 재등록·지문 비교·범위 판정을 각각 빼면 테스트 실패 |
+| DB 복원 | `test/db-restore.test.ts`(임시 DB, 마이그레이션·표식·공백 이름 테이블 → 덤프): ① 새 테이블·컬럼·행 뒤 복원 ② `public`만 담긴 덤프 ③ 다른 스키마 뷰가 앱 테이블 참조 ④ 다른 스키마 컬럼 기본값이 `public` 시퀀스 사용 ⑤ `public` 테이블(컬럼 목록·행 필터)과 `drizzle` 이력 테이블이 publication 멤버 ⑥ 복원 중 event trigger가 다른 스키마에 테이블 GRANT / 컬럼 GRANT ⑦ 도중 실패하는 덤프 | ① 새 객체·행 제거, 표식·이력·스키마 권한 유지 ② exit 1, 접속 전 거부 ③④ exit 1, 객체 이름 출력, DB 그대로 ⑤ 성공, 두 멤버십·컬럼·필터 유지 ⑥ 각각 exit 1, 바뀐 ACL 출력, 권한·DB 그대로 ⑦ exit 1, DB 그대로. 재등록·지문 비교·범위 판정을 각각 빼면 테스트 실패 |
 | 마이그레이션 실패 | 격리 DB에 깨진 마이그레이션 추가 후 `db:migrate && 서버 시작` | exit 1, 서버 미기동, 트랜잭션 롤백(이력·테이블 불변) |
 
 ## 10. GitHub 설정 (CI가 develop에 들어간 뒤 적용)
