@@ -299,9 +299,10 @@ export function DocumentsWorkspace({ token }: Props) {
     </li>;
   }
 
-  const openRowDoc = rowId ? documents.find((d) => d.id === rowId && d.parentId === selectedId) ?? null : null;
+  const openRowDoc = rowId ? documents.find((d) => d.id === rowId && d.parentId === selectedId && d.databaseId) ?? null : null;
   const saveStatus = status === 'error' ? <button type="button" className="underline text-danger" onClick={() => void flush()}>{statusText.error}</button> : statusText[status];
-  const recent = [...documents].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 4);
+  const pages = documents.filter((d) => !d.databaseId); // database rows live in their table, not the page list
+  const recent = [...pages].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 4);
   const linked = issues.filter((issue) => links.includes(issue.id));
   if (showVisuals) return <Suspense fallback={<p role="status" className="py-12 text-center text-muted">시각화를 불러오는 중…</p>}><StudyVisuals /></Suspense>;
 
@@ -309,7 +310,7 @@ export function DocumentsWorkspace({ token }: Props) {
 
   return <section aria-label="문서" className={`grid gap-4 ${htmlSelected ? 'xl:grid-cols-[280px_minmax(0,1fr)]' : 'md:grid-cols-[248px_minmax(0,1fr)] xl:grid-cols-[280px_minmax(0,1fr)]'} md:gap-6`}>
     <aside aria-label="페이지 목록" className={`h-fit space-y-4 md:sticky md:top-16 ${selected ? htmlSelected ? 'max-xl:hidden' : 'max-md:hidden' : ''}`}>
-      {documents.length > 3 && <div>
+      {pages.length > 3 && <div>
         <h2 className="eyebrow flex items-center gap-1 px-2 pb-1"><Clock className="size-3" />최근</h2>
         <ul>{recent.map((doc) => <li key={doc.id}><button type="button" onClick={() => void open(doc.id)} className="flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-sm text-muted hover:bg-line/50 hover:text-ink">
           <span className="w-4 shrink-0 text-center text-[13px]">{doc.icon ?? '·'}</span><span className="truncate">{doc.title}</span></button></li>)}</ul>
@@ -317,12 +318,12 @@ export function DocumentsWorkspace({ token }: Props) {
       <button type="button" className="btn min-h-11 w-full justify-start" onClick={() => void openVisuals()}>시각화 모음</button>
       <div>
         <div className="flex items-center justify-between px-2 pb-1" onDragOver={(event) => { if (drag) { event.preventDefault(); if (drag.over !== null) setDrag({ ...drag, over: null }); } }} onDrop={(event) => { event.preventDefault(); void drop(null, 'after'); }}>
-          <h2 className="eyebrow">페이지 {documents.length}</h2>
+          <h2 className="eyebrow">페이지 {pages.length}</h2>
           <label className="ml-auto mr-1"><span className="sr-only">새 페이지 형식</span><select aria-label="새 페이지 형식" value={newFormat} onChange={event => setNewFormat(event.target.value as DocumentFormat)} className="h-8 rounded border border-line bg-surface px-1 text-xs"><option value="markdown">Markdown</option><option value="html">HTML</option></select></label>
           <button type="button" className="btn btn-ghost h-7 px-2" onClick={() => void create(null)}><Plus />새 페이지</button>
         </div>
         {loading && <p role="status" className="px-2 py-1 text-xs text-faint">불러오는 중…</p>}
-        {!loading && !documents.length ? <p className="empty">아직 페이지가 없습니다.<br />‘새 페이지’로 생각을 적어 보세요.</p>
+        {!loading && !pages.length ? <p className="empty">아직 페이지가 없습니다.<br />‘새 페이지’로 생각을 적어 보세요.</p>
           : <ul aria-label="페이지 트리">{children(null).map((doc) => row(doc, 0))}</ul>}
       </div>
       <div>

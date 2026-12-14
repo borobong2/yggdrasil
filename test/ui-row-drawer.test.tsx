@@ -5,18 +5,20 @@ import { DocumentsWorkspace } from '../src/client/DocumentsWorkspace';
 import type { Document } from '../src/contracts/items';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const database = '11111111-1111-4111-8111-111111111111';
 const host = '22222222-2222-4222-8222-222222222222';
 const rowA = '33333333-3333-4333-8333-333333333333';
 const rowB = '44444444-4444-4444-8444-444444444444';
 const other = '55555555-5555-4555-8555-555555555555';
-const doc = (changes: Partial<Document>): Document => ({ id: host, title: 'Host', body: 'Host body', format: 'markdown', parentId: null, position: 0, archivedAt: null, icon: null, shareToken: null, createdAt: '2026-12-01Z', updatedAt: '2026-12-01Z', ...changes });
+const plain = '66666666-6666-4666-8666-666666666666';
+const doc = (changes: Partial<Document>): Document => ({ id: host, title: 'Host', body: 'Host body', format: 'markdown', parentId: null, position: 0, archivedAt: null, icon: null, shareToken: null, databaseId: null, createdAt: '2026-12-01Z', updatedAt: '2026-12-01Z', ...changes });
 const patches = (fetcher: ReturnType<typeof vi.fn>) => fetcher.mock.calls.filter(([, init]) => init?.method === 'PATCH').map(([path, init]) => [String(path).split('/')[3], JSON.parse(String(init.body))]);
 
 beforeEach(() => { history.replaceState(null, '', '/'); localStorage.clear(); HTMLElement.prototype.hidePopover = () => {}; });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 function server(options: { failSave?: () => boolean } = {}) {
-  let documents = [doc({}), doc({ id: rowA, title: 'Same', body: 'A body', parentId: host }), doc({ id: rowB, title: 'Same', body: 'B body', parentId: host, position: 1 }), doc({ id: other, title: 'Other', position: 1 })];
+  let documents = [doc({}), doc({ id: rowA, title: 'Same', body: 'A body', parentId: host, databaseId: database }), doc({ id: rowB, title: 'Same', body: 'B body', parentId: host, databaseId: database, position: 1 }), doc({ id: other, title: 'Other', position: 1 }), doc({ id: plain, title: 'Plain child', parentId: host, position: 2 })];
   return vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/issues') return json([]);
     if (path.endsWith('/issue-links')) return json([]);
@@ -85,11 +87,12 @@ it('switches A→B only after A is saved, and keeps A open with its edit when th
   expect(patches(fetcher).every(([target]) => target === rowA)).toBe(true); // nothing of A ever went to B
 });
 
-it('refuses a row that is not on the open page', async () => {
+it.each([['another page', other], ['a plain child page', plain]])('refuses %s as a row of the open page', async (_, target) => {
   vi.stubGlobal('fetch', server());
-  history.replaceState(null, '', `#document-${host}/row-${other}`);
+  history.replaceState(null, '', `#document-${host}/row-${target}`);
   render(<DocumentsWorkspace token="" />);
   expect(await screen.findByText('행 문서를 찾을 수 없습니다. 삭제되었거나 이 표의 행이 아닙니다.')).toBeTruthy();
+  expect(screen.queryByLabelText('행 제목')).toBeNull();
 });
 
 it('closes the panel when another page is opened', async () => {
