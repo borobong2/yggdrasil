@@ -54,7 +54,7 @@ feat/yg-<n>-<slug> ──PR──▶ develop ──(사용자 요청 시) 릴리
       - 후보 태그 URL에 **스모크**. 실패하면 트래픽을 옮기지 않고 중단한다.
       - 트래픽 100%를 후보로 옮기고 서비스 URL에 스모크. 실패하면 **자동 롤백**(이전 리비전 100%) 후 다시 스모크. 롤백 성공은 exit 1(배포 실패), 롤백이나 재확인 실패는 exit 2(`ROLLBACK FAILED`)로, 둘 다 job 실패다.
 
-스모크(`smoke.sh`, 자격 증명 없음, 응답 본문은 출력하지 않음). 요청마다 **한 번만** 시도한다(재시도로 녹색을 만들지 않는다). curl이 비정상 종료하면(예: 상태 줄 뒤 전송 오류 exit 18) 상태 코드가 맞아도 실패다.
+스모크(`smoke.sh`, 자격 증명 없음, 응답 본문은 출력하지 않음, URL에 비밀을 넣지 않음 — Cloud Run 요청 로그에 경로가 남는다). 요청마다 **한 번만** 시도한다(재시도로 녹색을 만들지 않는다). curl이 비정상 종료하면(예: 상태 줄 뒤 전송 오류 exit 18) 상태 코드가 맞아도 실패다.
 
 | 검사 | 기대 |
 | --- | --- |
@@ -63,7 +63,6 @@ feat/yg-<n>-<slug> ──PR──▶ develop ──(사용자 요청 시) 릴리
 | `GET /api/config` | 200, `supabaseUrl`(`https://…`)과 `supabaseAnonKey`가 모두 비어 있지 않음(비밀 바인딩 확인) |
 | `GET /api/todos/today`(토큰 없음) | 401(인증 미들웨어 동작) |
 | `GET /api/share/<임의 32자 토큰>` | 404 `Not found`. 토큰 형식이 맞아 실제로 `documents`를 조회한다. DB·테이블 장애면 500 |
-| `GET /api/share/$SMOKE_SHARE_TOKEN` (선택) | 200, 공유 페이지 JSON. production environment 비밀 `SMOKE_SHARE_TOKEN`에 스모크 전용 공유 페이지 토큰을 넣으면 켜진다. 로그에는 `<token>`으로 가린다 |
 
 ## 4. DB 안전 원칙
 
@@ -119,8 +118,8 @@ feat/yg-<n>-<slug> ──PR──▶ develop ──(사용자 요청 시) 릴리
    gh variable set GCP_BACKUP_JOB   -R borobong2/yggdrasil --body yggdrasil-backup
    gh variable set DEPLOY_ENABLED   -R borobong2/yggdrasil --body true     # 끄기: --body false
    ```
-4. (선택) 스모크 전용 공유 페이지를 만들고 토큰을 environment 비밀로 둔다: `gh secret set SMOKE_SHARE_TOKEN -R borobong2/yggdrasil --env production`(값은 프롬프트로 입력).
-5. **첫 릴리스** 전 확인: 백업 Job 수동 1회 성공, AR 정리 정책 검토(11절), 사용자가 릴리스 PR을 요청한다.
+4. **첫 릴리스** 전 확인: 백업 Job 수동 1회 성공, AR 정리 정책 검토(11절), 사용자가 릴리스 PR을 요청한다.
+5. 첫 릴리스 뒤 소유자가 브라우저에서 기존 공유 링크 하나를 열어 본문이 보이는지 확인한다. 실제 공유 문서 읽기는 토큰이 URL에 들어가므로 자동 스모크에 넣지 않는다.
 6. 리소스 단위 권한(서비스·Job 바인딩)으로 `run deploy`·`update-traffic`·`jobs execute --wait`가 되는지는 첫 실행에서 확인한다. 권한 오류가 나면 배포는 실패로 멈추고 트래픽은 그대로다. 그때 부족한 권한만 같은 리소스에 추가한다.
 
 ## 7. 수동 배포 대체 절차
@@ -175,15 +174,16 @@ gcloud --project $P run services add-iam-policy-binding $S --region $REGION --me
 scripts/ci/smoke.sh "<서비스 URL>"; rm /tmp/restore.dump; unset DATABASE_URL
 ```
 
-`restore-db.sh` 동작:
+`restore-db.sh` 동작 (exit 0이 아니면 DB는 복원 전 그대로다):
 
-- 덤프를 SQL로 풀고, `DROP SCHEMA drizzle/public CASCADE` 뒤 덤프 내용을 **한 트랜잭션**(`psql --single-transaction`, `ON_ERROR_STOP`)으로 적용한다.
-  - 백업 뒤 생긴 테이블·컬럼·행이 있어도 복원된다. `pg_restore --clean`은 덤프에 없는 객체가 `public`에 있으면 `cannot drop schema public`으로 실패한다.
-  - 중간에 하나라도 실패하면 전부 롤백되어 DB는 복원 전 그대로다.
-- 끝나면 복원된 `public` 테이블 목록이 덤프 목록과 같은지 확인한다.
-- pg_restore 17이 넣는 `SET transaction_timeout`은 17 미만 서버가 거부하므로 그 줄만 뺀다.
-- `--no-privileges`라 GRANT는 복원하지 않는다. 리허설(6)과 닫힌 상태 스모크(8)로 앱 접근을 확인한 뒤 연다.
-- `drizzle` 이력도 같이 복원된다. 그래서 이후 배포의 `db:migrate`가 빠진 마이그레이션을 다시 적용한다. 그 마이그레이션이 문제였다면 먼저 고친 뒤 다시 릴리스한다.
+1. **DB에 붙기 전 덤프 검사**: `public` 테이블과 비어 있지 않은 `drizzle.__drizzle_migrations`가 둘 다 있어야 한다. `public`만 담긴 덤프 같은 불완전한 백업은 여기서 거부한다. 덤프의 마이그레이션 수가 지금 DB보다 적은 것은 허용한다. 잘못된 마이그레이션을 되돌리는 것이 복원의 주된 이유이기 때문이다.
+2. 이후는 **한 트랜잭션**(`psql --single-transaction`, `ON_ERROR_STOP`)이다. 어느 단계든 실패하면 전부 롤백된다.
+   - `public` 안의 객체(테이블·뷰·시퀀스·함수·타입)와 `drizzle` 스키마를 지운다. `public` 스키마 자체와 그 권한·기본 권한은 남긴다. 그래서 백업 뒤 생긴 테이블·컬럼·행이 있어도 복원된다. `pg_restore --clean`은 이 경우 `cannot drop schema public`으로 실패한다.
+   - **범위 경계**: 지우기 전과 후의 `public`/`drizzle` 밖 객체(관계·함수·타입·제약·트리거·정책·확장)를 비교한다. 다른 스키마의 뷰·FK 등이 앱 객체에 의존해 CASCADE로 함께 지워지면, 그 목록을 출력하고 중단한다(`objects outside public/drizzle depend on app objects and would be removed: …`). 그 의존성은 운영자가 의도적으로 정리한 뒤 다시 실행한다.
+   - 덤프를 적용한다. pg_restore 17이 넣는 `SET transaction_timeout`은 17 미만 서버가 거부하므로 그 줄만 뺀다.
+   - **커밋 전 확인**: `public` 테이블 목록과 마이그레이션 행 수가 덤프와 같아야 한다.
+3. `--no-privileges`라 테이블 GRANT는 복원하지 않는다. 리허설(6)과 닫힌 상태 스모크(8)로 앱 접근을 확인한 뒤 연다.
+4. `drizzle` 이력도 같이 복원된다. 그래서 이후 배포의 `db:migrate`가 빠진 마이그레이션을 다시 적용한다. 그 마이그레이션이 문제였다면 먼저 고친 뒤 다시 릴리스한다.
 
 ## 9. 실패·복구 연습 (운영 접근 없이)
 
@@ -191,15 +191,32 @@ scripts/ci/smoke.sh "<서비스 URL>"; rm /tmp/restore.dump; unset DATABASE_URL
 | --- | --- | --- |
 | 오래된 SHA(guard skip / 배포 중 superseded 실패), 백업 실패, 마이그레이션/기동 실패, 후보 스모크 실패, curl 전송 오류, 승격 후 스모크 실패, 승격 실패, 롤백 실패, 롤백 후 재확인 실패, 트래픽 분할, SHA 아닌 이미지 태그 | `test/deploy-scripts.test.ts` — 가짜 `gcloud`/`curl`로 `deploy-cloud-run.sh` 실행, 호출 순서·트래픽 상태·종료값 대조 | 중단·미배포(1, 트래픽 불변) / 롤백(1, 이전 리비전) / `ROLLBACK FAILED`(2). 출력에 비밀 표식 없음 |
 | 릴리스 계보 | 같은 테스트, 실제 git 저장소(bare origin): develop 머지 / feature 머지 / 직접 커밋 / 오래된 SHA | deploy=true / exit 1 / exit 1 / deploy=false |
-| 스모크 정합 | 실제 앱(`createApp`)에 `smoke.sh`: 정상, `documents` 테이블 실제로 끊기(rename), 빈 anon key, `SMOKE_SHARE_TOKEN` 공유 페이지 200·없는 토큰 | 5/5 ok / `FAIL db-share-lookup` / `FAIL config` / 200 ok·토큰 미노출·`FAIL db-share-page` |
+| 스모크 정합 | 실제 앱(`createApp`)에 `smoke.sh`: 정상, `documents` 테이블 실제로 끊기(rename), 빈 anon key | 5/5 ok / `FAIL db-share-lookup` / `FAIL config` |
 | GCP 설정 계획 | `DRY_RUN=1 setup-gcp-cicd.sh`를 테스트로 고정 | 조건(repo·main·production), 역할 9개 정확히, 프로젝트 범위 바인딩 0, Job 스크립트가 저장소 파일과 동일 |
 | 백업 + 복원 검사 | 격리 PostgreSQL 17에 마이그레이션 + 표식 행 → `cloud-run-backup.sh`(`PG_BIN` 로컬) → 빈 DB에 복원 | 덤프 1개, 표식·마이그레이션·테이블 수 일치. 원본 불가·복원 불가면 실패하고 덤프를 남기지 않음 |
-| 백업 뒤 스키마가 바뀐 DB 복원 | `test/db-restore.test.ts`: 임시 DB 마이그레이션·표식 → 덤프 → 새 테이블·새 컬럼·새 행 → `restore-db.sh` / 도중 실패하는 덤프 | 새 객체·행 제거, 표식·이력 복원 / exit 1, DB 그대로(롤백) |
+| DB 복원 | `test/db-restore.test.ts`(임시 DB, 마이그레이션·표식 → 덤프): ① 새 테이블·컬럼·행 뒤 복원 ② `public`만 담긴 덤프 ③ 다른 스키마 뷰가 앱 테이블 참조 ④ 도중 실패하는 덤프 | ① 새 객체·행 제거, 표식·이력·스키마 권한 유지 ② exit 1, DB에 접속 전 거부, 이력·테이블 그대로 ③ exit 1, 뷰 이름 출력, 뷰·DB 그대로 ④ exit 1, DB 그대로 |
 | 마이그레이션 실패 | 격리 DB에 깨진 마이그레이션 추가 후 `db:migrate && 서버 시작` | exit 1, 서버 미기동, 트랜잭션 롤백(이력·테이블 불변) |
 
 ## 10. GitHub 설정 (CI가 develop에 들어간 뒤 적용)
 
 필수 검사 이름은 job 이름 `verify`, `release-gate`(GitHub Actions app id 15368)다.
+
+**적용 순서**. 순서를 지키지 않으면 첫 릴리스 PR이 막힌다.
+
+1. 이 브랜치를 develop에 머지한다. `pull_request_target`은 기본 브랜치(develop)의 정의만 실행하므로, develop에 들어가기 전에는 `release-gate`가 돌지 않는다.
+2. develop ruleset을 적용한다(아래 첫 블록).
+3. **`pull_request_target` 이벤트 허용**. 2026-12-02부터 공개 저장소에서는 이 이벤트가 기본 차단된다. 명시적으로 허용하는 Actions 정책이 없으면 `release-gate`가 실행되지 않는다. 허용 범위는 `release-gate.yml` 한 파일로 한정한다. 이 워크플로는 PR 코드를 체크아웃·실행하지 않고, 토큰 권한도 `{}`다.
+   ```sh
+   gh api repos/$R/actions/policies --jq '.'                       # 기존 정책 확인(total_count 0이면 플랫폼 기본값 = 차단)
+   gh api -X POST repos/$R/actions/policies --input - <<'JSON'
+   { "name": "allow pull_request_target for release-gate only", "enforcement": "active",
+     "conditions": { "workflow_path": { "include": [".github/workflows/release-gate.yml"], "exclude": [] } },
+     "rules": [ { "type": "restrict_action_events", "parameters": { "allowed_events": ["pull_request_target"] } } ] }
+   JSON
+   ```
+   이 정책이 다른 이벤트까지 막지 않는지는 4단계에서 `verify`(pull_request)도 함께 돌았는지로 확인한다. 막혔다면 `allowed_events`에 그 이벤트를 추가하지 말고 정책을 지운 뒤 Policy insights를 보고 다시 설계한다.
+4. **보고 확인**: develop → main PR을 열되 머지하지 않는다. 그 PR의 최신 head에 `release-gate`(성공)와 `verify`가 실제로 보고되는지 확인한다: `gh pr checks <PR>`. 기능 브랜치 → main 검증 PR도 열어 `release-gate` 실패가 보고되는지 본다. 보고되지 않으면 필수 검사로 지정하지 않는다. 릴리스는 대기 상태로 남긴다.
+5. 4단계가 통과한 뒤에만 main ruleset(필수 검사 + 직접 push 금지), production environment, Actions 기본 권한을 적용한다. 그다음 아래 사례로 확인한다.
 
 ```sh
 R=borobong2/yggdrasil
