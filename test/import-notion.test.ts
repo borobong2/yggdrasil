@@ -2,8 +2,8 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { crc32 } from 'node:zlib';
+import { join, posix } from 'node:path';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { Pool } from 'pg';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apply, cleanTitle, parseCsv, plan, readList, report, ROOT_TITLE } from '../scripts/import-notion.js';
@@ -37,7 +37,12 @@ beforeEach(() => {
   symlinkSync(join(input, SUB_DIR, `하위 페이지 4a2b3c4d5e6f40718293a4b5c6d7e8f4`, '그림.png'), join(input, P, '안쪽 링크.png'));
   mkdirSync(join(input, '__MACOSX', P), { recursive: true });
   writeFileSync(join(input, '__MACOSX', P, '._가짜 홈 1a2b3c4d5e6f40718293a4b5c6d7e8f1.md'), '\x00\x05\x16\x07 AppleDouble');
-  return () => rmSync(work, { recursive: true, force: true });
+  // A plan whose test failed before cleanup() would leave its temp dir: workers do not run the exit hook.
+  const temps = new Set(readdirSync(tmpdir()).filter((name) => name.startsWith('notion-zip-')));
+  return () => {
+    rmSync(work, { recursive: true, force: true });
+    for (const name of readdirSync(tmpdir())) if (name.startsWith('notion-zip-') && !temps.has(name)) rmSync(join(tmpdir(), name), { recursive: true, force: true });
+  };
 });
 
 async function owner() {
@@ -339,24 +344,61 @@ describe('YG-115 Notion import: nested zips', () => {
     p.cleanup();
   });
 
+  it.each([
+    ['stored', { deflate: false, descriptor: false }, {}],
+    ['deflate with data descriptors', { deflate: true, descriptor: true }, {}],
+    ['zip64 deflate with data descriptors', { deflate: true, descriptor: true }, { zip64: true }]
+  ])('reads large entries (%s) whole and checks each CRC', async (_, entryOptions, archiveOptions) => {
+    const pdf = (n: number) => Buffer.concat([Buffer.from(`%PDF-1.4 ${n}\n`), Buffer.alloc(17 * 1024 * 1024, n)]);
+    const dir = `${P}/대용량 1b2b3c4d5e6f40718293a4b5c6d7e8f8`;
+    const entries = [
+      { name: `${dir}.md`, data: `# 대용량\n\n[a](${encodeURI(posix.basename(dir))}/a.pdf) [b](${encodeURI(posix.basename(dir))}/b.pdf) ![c](${encodeURI(posix.basename(dir))}/c.png)\n`, ...entryOptions },
+      { name: `${dir}/a.pdf`, data: pdf(1), ...entryOptions },
+      { name: `${dir}/b.pdf`, data: pdf(2), ...entryOptions },
+      { name: `${dir}/c.png`, data: Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(21 * 1024 * 1024)]), ...entryOptions }
+    ];
+    writeFileSync(join(input, 'Part-6.zip'), zip(entries, archiveOptions));
+    const p = plan(input, { exclude: [OTHER] });
+    expect(p.zips).toEqual([]);
+    const pdfs = [...p.fileRefs.values()].filter((f) => f.rel.startsWith(dir));
+    expect(pdfs.map((f) => [posix.basename(f.rel), f.size])).toEqual([['a.pdf', pdf(1).length], ['b.pdf', pdf(2).length]]);
+    for (const f of pdfs) expect(createHash('sha256').update(readFileSync(f.abs)).digest('hex')).toBe(createHash('sha256').update(pdf(f.rel.endsWith('a.pdf') ? 1 : 2)).digest('hex'));
+    // The oversized PNG is refused from the zip index alone: reported, never extracted.
+    expect(p.rejectedFiles.get(`${dir}/c.png`)).toBe('20MiB 초과');
+    expect(readdirSync(p.temp!, { recursive: true }).some((name) => String(name).endsWith('c.png'))).toBe(false);
+    p.cleanup();
+
+    // One flipped byte in the second large entry: the whole zip is refused, nothing partial is kept.
+    const bad = zip(entries, archiveOptions); bad[bad.indexOf(Buffer.from('b.pdf')) + 5 + (entryOptions.deflate ? 100 : 20)] ^= 0xff;
+    writeFileSync(join(input, 'Part-6.zip'), bad);
+    const broken = plan(input, { exclude: [OTHER] });
+    expect(broken.zips).toEqual([expect.objectContaining({ where: 'Part-6.zip', reason: expect.stringMatching(/손상/) })]);
+    expect(broken.docs.some((d) => d.title === '대용량')).toBe(false);
+    expect(readdirSync(broken.temp!)).toEqual([]);
+    await expect(run(broken, 'unused')).rejects.toThrow('안전하게 풀 수 없는 중첩 zip');
+    broken.cleanup();
+  });
+
   it('counts excluded roots the same whether they come as folders or inside a part zip', () => {
     // Same two roots, once on disk and once packed in one part zip: one allowed, one not.
     const pages = [
       { name: `${P}/허용 ee2b3c4d5e6f40718293a4b5c6d7e8f8.md`, data: '# 허용\n' },
       { name: `${P}/불허 ff2b3c4d5e6f40718293a4b5c6d7e8f8.md`, data: '# 불허\n' },
-      { name: `${P}/불허 ff2b3c4d5e6f40718293a4b5c6d7e8f8/하위 0a2b3c4d5e6f40718293a4b5c6d7e8f8.md`, data: '# 하위\n' }
+      { name: `${P}/불허 ff2b3c4d5e6f40718293a4b5c6d7e8f8/하위 0a2b3c4d5e6f40718293a4b5c6d7e8f8.md`, data: '# 하위\n' },
+      { name: `${P}/아이디 없음.md`, data: '# 아이디 없음\n' },
+      { name: `${P}/허용 ee2b3c4d5e6f40718293a4b5c6d7e8f8/불허 ff2b3c4d5e6f40718293a4b5c6d7e8f8.md`, data: '# 허용 안의 같은 id\n' }
     ];
     const flat = join(work, 'flat'); const packed = join(work, 'packed');
     for (const page of pages) { mkdirSync(join(flat, page.name, '..'), { recursive: true }); writeFileSync(join(flat, page.name), page.data); }
     mkdirSync(packed); writeFileSync(join(packed, 'Part-1.zip'), zip(pages));
     const allow = ['ee2b3c4d5e6f40718293a4b5c6d7e8f8'];
     const [a, b] = [plan(flat, { allowlist: allow }), plan(packed, { allowlist: allow })];
-    expect(a.excluded).toEqual({ 'allowlist 밖': 1 });
+    expect(a.excluded).toEqual({ 'allowlist 밖': 2 });
     expect(b.excluded).toEqual(a.excluded);
     expect(b.docs.map((d) => d.title)).toEqual(a.docs.map((d) => d.title));
     const [c, d] = [plan(flat, { exclude: ['불허'] }), plan(packed, { exclude: ['불허'] })];
     expect(d.excluded).toEqual(c.excluded);
-    expect(c.excluded).toEqual({ '제외 규칙': 1 });
+    expect(c.excluded).toEqual({ '제외 규칙': 2 });
     for (const p of [a, b, c, d]) p.cleanup();
   });
 
@@ -435,22 +477,44 @@ function tree(dir: string): string[] {
   });
 }
 
-/** A stored (uncompressed) zip, so the tests can build hostile archives without extra tools. */
-function zip(entries: { name: string; data?: string | Buffer; symlink?: string }[]): Buffer {
-  const locals: Buffer[] = []; const centrals: Buffer[] = []; let offset = 0;
+/** A zip built by hand, so tests can make hostile or unusual archives: stored or deflate entries, data descriptors
+ *  (sizes after the data, as streaming writers do), and zip64 records. */
+function zip(entries: { name: string; data?: string | Buffer; symlink?: string; deflate?: boolean; descriptor?: boolean }[], options: { zip64?: boolean } = {}): Buffer {
+  const parts: Buffer[] = []; const centrals: Buffer[] = []; let offset = 0;
   const date = ((2024 - 1980) << 9) | (1 << 5) | 1;
+  const u64 = (value: number) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(value)); return b; };
   for (const entry of entries) {
     const name = Buffer.from(entry.name); const data = Buffer.from(entry.symlink ?? entry.data ?? ''); const crc = crc32(data);
+    const packed = entry.deflate ? deflateRawSync(data) : data;
+    const flags = 0x800 | (entry.descriptor ? 8 : 0);
     const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(0x800, 6); local.writeUInt16LE(date, 12);
-    local.writeUInt32LE(crc, 14); local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(name.length, 26);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(entry.descriptor || options.zip64 ? 45 : 20, 4); local.writeUInt16LE(flags, 6); local.writeUInt16LE(entry.deflate ? 8 : 0, 8); local.writeUInt16LE(date, 12);
+    if (!entry.descriptor) { local.writeUInt32LE(crc, 14); local.writeUInt32LE(packed.length, 18); local.writeUInt32LE(data.length, 22); }
+    local.writeUInt16LE(name.length, 26);
+    const descriptor = Buffer.alloc(entry.descriptor ? 16 : 0);
+    if (entry.descriptor) { descriptor.writeUInt32LE(0x08074b50, 0); descriptor.writeUInt32LE(crc, 4); descriptor.writeUInt32LE(packed.length, 8); descriptor.writeUInt32LE(data.length, 12); }
+    const extra = options.zip64 ? Buffer.concat([Buffer.from([1, 0, 24, 0]), u64(data.length), u64(packed.length), u64(offset)]) : Buffer.alloc(0);
     const central = Buffer.alloc(46);
-    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE((3 << 8) | 20, 4); central.writeUInt16LE(20, 6); central.writeUInt16LE(0x800, 8); central.writeUInt16LE(date, 14);
-    central.writeUInt32LE(crc, 16); central.writeUInt32LE(data.length, 20); central.writeUInt32LE(data.length, 24); central.writeUInt16LE(name.length, 28);
-    central.writeUInt32LE(((entry.symlink ? 0o120777 : 0o100644) << 16) >>> 0, 38); central.writeUInt32LE(offset, 42);
-    locals.push(local, name, data); centrals.push(central, name); offset += 30 + name.length + data.length;
+    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE((3 << 8) | 45, 4); central.writeUInt16LE(45, 6); central.writeUInt16LE(flags, 8); central.writeUInt16LE(entry.deflate ? 8 : 0, 10); central.writeUInt16LE(date, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(options.zip64 ? 0xffffffff : packed.length, 20); central.writeUInt32LE(options.zip64 ? 0xffffffff : data.length, 24);
+    central.writeUInt16LE(name.length, 28); central.writeUInt16LE(extra.length, 30);
+    central.writeUInt32LE(((entry.symlink ? 0o120777 : 0o100644) << 16) >>> 0, 38); central.writeUInt32LE(options.zip64 ? 0xffffffff : offset, 42);
+    parts.push(local, name, packed, descriptor); centrals.push(central, name, extra);
+    offset += 30 + name.length + packed.length + descriptor.length;
   }
-  const directory = Buffer.concat(centrals); const end = Buffer.alloc(22);
-  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10); end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
-  return Buffer.concat([...locals, directory, end]);
+  const directory = Buffer.concat(centrals); const tail: Buffer[] = [];
+  if (options.zip64) {
+    const record = Buffer.alloc(56);
+    record.writeUInt32LE(0x06064b50, 0); record.writeBigUInt64LE(44n, 4); record.writeUInt16LE(45, 12); record.writeUInt16LE(45, 14);
+    record.writeBigUInt64LE(BigInt(entries.length), 24); record.writeBigUInt64LE(BigInt(entries.length), 32); record.writeBigUInt64LE(BigInt(directory.length), 40); record.writeBigUInt64LE(BigInt(offset), 48);
+    const locator = Buffer.alloc(20);
+    locator.writeUInt32LE(0x07064b50, 0); locator.writeBigUInt64LE(BigInt(offset + directory.length), 8); locator.writeUInt32LE(1, 16);
+    tail.push(record, locator);
+  }
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(options.zip64 ? 0xffff : entries.length, 8); end.writeUInt16LE(options.zip64 ? 0xffff : entries.length, 10);
+  end.writeUInt32LE(options.zip64 ? 0xffffffff : directory.length, 12); end.writeUInt32LE(options.zip64 ? 0xffffffff : offset, 16);
+  return Buffer.concat([...parts, directory, ...tail, end]);
 }
