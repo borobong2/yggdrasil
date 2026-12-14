@@ -20,7 +20,7 @@ const patches = (fetcher: ReturnType<typeof vi.fn>) => fetcher.mock.calls.filter
 beforeEach(() => { history.replaceState(null, '', '/'); localStorage.clear(); HTMLElement.prototype.hidePopover = () => {}; });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-function server(options: { failSave?: () => boolean; gone?: () => boolean; withTable?: boolean } = {}) {
+function server(options: { failSave?: () => boolean; gone?: () => boolean; withTable?: boolean; upload?: Promise<void> } = {}) {
   const values: Record<string, Record<string, unknown>> = { [rowA]: { 'p-note': 'A note' }, [rowB]: {} };
   const table = (): Database => ({ id: database, documentId: host, title: '작업',
     properties: [{ id: 'p-note', name: '메모', type: 'text', options: [], position: 0 }, { id: 'p-ok', name: '확인', type: 'checkbox', options: [], position: 1 }],
@@ -28,6 +28,7 @@ function server(options: { failSave?: () => boolean; gone?: () => boolean; withT
   let documents = [doc(options.withTable ? { body: `Intro\n\n\`\`\`database\n${database}\n\`\`\`` } : {}), doc({ id: rowA, title: 'Same', body: 'A body', parentId: host, databaseId: database }), doc({ id: rowB, title: 'Same', body: 'B body', parentId: host, databaseId: database, position: 1 }), doc({ id: other, title: 'Other', position: 1 }), doc({ id: plain, title: 'Plain child', parentId: host, position: 2 })];
   return vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/issues') return json([]);
+    if (path.endsWith('/files') && init?.method === 'POST') { await options.upload; return json({}, 201); }
     if (path.endsWith('/issue-links')) return json([]);
     if (path.startsWith(`/api/databases/${database}`) && !init?.method) return json(table());
     if (path === `/api/databases/${database}/rows` && init?.method === 'POST') {
@@ -224,4 +225,21 @@ it('shows rows read only on a public link: open buttons on the table, values wit
   expect(screen.queryByRole('textbox')).toBeNull();
   expect(fetcher).toHaveBeenCalledWith(`/api/share/${token}/databases/${database}`, {});
   expect(fetcher.mock.calls.every(([, init]) => !init?.method)).toBe(true); // nothing but reads
+});
+
+it('saves a file reference with its row when the panel closes before the upload answers', async () => {
+  let finish!: () => void;
+  const fetcher = server({ upload: new Promise<void>((resolve) => { finish = resolve; }) }); vi.stubGlobal('fetch', fetcher);
+  history.replaceState(null, '', `#document-${host}/row-${rowA}`);
+  render(<DocumentsWorkspace token="" />);
+  fireEvent.click(await within(await screen.findByRole('complementary', { name: /^행 문서/ })).findByText('A body'));
+  fireEvent.paste(within(drawer()).getByRole('textbox', { name: 'p 블록' }), { clipboardData: { files: [new File(['x'], 'spec.pdf', { type: 'application/pdf' })], getData: () => '' } });
+  fireEvent.click(within(drawer()).getByLabelText('행 문서 닫기'));
+  await waitFor(() => expect(screen.queryByRole('complementary', { name: /^행 문서/ })).toBeNull());
+  expect(patches(fetcher)).toHaveLength(1);
+  expect(patches(fetcher)[0]![0]).toBe(rowA);
+  expect(patches(fetcher)[0]![1].body).toMatch(/^A body\n\n\[spec\.pdf\]\(\/files\/[0-9a-f-]{36}\)$/);
+  finish();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(patches(fetcher)).toHaveLength(1); // the finished upload writes nothing more
 });

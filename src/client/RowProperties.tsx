@@ -41,10 +41,10 @@ export function RowProperties({ databaseId, rowId, auth, onChange, isPending, on
 
   const row = database?.rows.find((candidate) => candidate.id === rowId);
   if (!database || !row || !database.properties.length) return null;
-  return <dl aria-label="속성" className="mt-4 grid grid-cols-[minmax(88px,160px)_minmax(0,1fr)] items-start gap-x-3 gap-y-1 border-b border-line pb-4 text-sm">
+  return <dl aria-label="속성" className="mt-4 grid grid-cols-[84px_minmax(0,1fr)] md:grid-cols-[minmax(96px,160px)_minmax(0,1fr)] items-start gap-x-3 gap-y-1 border-b border-line pb-4 text-sm">
     {database.properties.map((property) => <Fragment key={property.id}>
       <dt className="truncate py-1.5 text-muted">{property.name}</dt>
-      <dd className="min-w-0">
+      <dd className="flex min-h-8 min-w-0 items-center">
         <PropertyValueEditor property={property} value={property.id in local ? local[property.id] ?? undefined : row.values[property.id]} readOnly={!onChange} autoFocus={false}
           onChange={(value) => { setLocal((current) => ({ ...current, [property.id]: value })); onChange?.(property.id, value); }} />
       </dd>
