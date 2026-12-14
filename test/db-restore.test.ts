@@ -77,28 +77,33 @@ it.skipIf(!hasTools && !process.env.CI)('restore-db.sh replaces app data with th
     expect(await one(`SELECT pg_get_expr(adbin, adrelid) AS def FROM pg_attrdef WHERE adrelid = 'outside_app.audit'::regclass`)).toEqual({ def: `nextval('verify_seq'::regclass)` });
     await db.query('DROP SCHEMA outside_app CASCADE; DROP SEQUENCE public.verify_seq');
 
-    // Publication membership (Supabase realtime) belongs to the database: kept across the restore, with its column
-    // list and row filter.
-    await db.query(`CREATE PUBLICATION restore_pub FOR TABLE public.app_owners (owner_id) WHERE (owner_id IS NOT NULL) WITH (publish = 'insert')`);
+    // Publication membership (Supabase realtime) belongs to the database: kept across the restore for both replaced
+    // schemas, with its column list and row filter.
+    await db.query(`CREATE PUBLICATION restore_pub FOR TABLE public.app_owners (owner_id) WHERE (owner_id IS NOT NULL), drizzle.__drizzle_migrations WITH (publish = 'insert')`);
     const published = await restore(dump);
     expect(published.stdout).toContain('restore: ok');
-    expect(await one(`SELECT attnames::text AS cols, rowfilter FROM pg_publication_tables WHERE pubname = 'restore_pub'`)).toEqual({ cols: '{owner_id}', rowfilter: '(owner_id IS NOT NULL)' });
+    expect((await db.query(`SELECT schemaname, tablename, attnames::text AS cols, rowfilter FROM pg_publication_tables WHERE pubname = 'restore_pub' ORDER BY schemaname`)).rows).toEqual([
+      { schemaname: 'drizzle', tablename: '__drizzle_migrations', cols: '{id,hash,created_at}', rowfilter: null },
+      { schemaname: 'public', tablename: 'app_owners', cols: '{owner_id}', rowfilter: '(owner_id IS NOT NULL)' },
+    ]);
     await db.query('DROP PUBLICATION restore_pub');
 
     // Anything else outside the app schemas that changes while restoring (here an event trigger granting on another
-    // schema during DDL) is caught by the before/after fingerprint and rolls everything back.
+    // schema during DDL, table-level or column-level) is caught by the before/after fingerprint and rolls back.
     await db.query('CREATE TABLE keep_me_2 (id int)');
-    await db.query(`CREATE SCHEMA outside_app; CREATE TABLE outside_app.t (id int);
-      CREATE FUNCTION outside_app.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
-        IF EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands() WHERE schema_name = 'public')
-           AND NOT has_table_privilege('public', 'outside_app.t', 'SELECT') THEN GRANT SELECT ON outside_app.t TO PUBLIC; END IF; END $$;
-      CREATE EVENT TRIGGER restore_side_effect ON ddl_command_end EXECUTE FUNCTION outside_app.on_ddl()`);
-    const changed = await restore(dump);
-    expect(changed.code).toBe(1);
-    expect(changed.stderr).toContain('state outside public/drizzle changed during the restore:');
-    expect(changed.stderr).toContain('grant: outside_app.t');
-    expect(await one(`SELECT to_regclass('public.keep_me_2') IS NOT NULL AS kept, has_table_privilege('public', 'outside_app.t', 'SELECT') AS granted`)).toEqual({ kept: true, granted: false });
-    await db.query('DROP EVENT TRIGGER restore_side_effect; DROP SCHEMA outside_app CASCADE');
+    for (const [grant, expected] of [['GRANT SELECT ON outside_app.t TO PUBLIC', 'object: table outside_app.t'], ['GRANT SELECT (a) ON outside_app.t TO PUBLIC', 'column acl: outside_app.t.a']]) {
+      await db.query(`CREATE SCHEMA outside_app; CREATE TABLE outside_app.t (a int);
+        CREATE FUNCTION outside_app.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
+          IF EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands() WHERE schema_name = 'public')
+             AND NOT has_column_privilege('public', 'outside_app.t', 'a', 'SELECT') THEN ${grant}; END IF; END $$;
+        CREATE EVENT TRIGGER restore_side_effect ON ddl_command_end EXECUTE FUNCTION outside_app.on_ddl()`);
+      const changed = await restore(dump);
+      expect(changed.code).toBe(1);
+      expect(changed.stderr).toContain('state outside public/drizzle changed during the restore:');
+      expect(changed.stderr).toContain(expected);
+      expect(await one(`SELECT to_regclass('public.keep_me_2') IS NOT NULL AS kept, has_column_privilege('public', 'outside_app.t', 'a', 'SELECT') AS granted`)).toEqual({ kept: true, granted: false });
+      await db.query('DROP EVENT TRIGGER restore_side_effect; DROP SCHEMA outside_app CASCADE');
+    }
 
     // A dump that fails half-way through (bad row in the uncompressed data, after the schemas were dropped):
     // the single transaction rolls back and the database stays exactly as it was.

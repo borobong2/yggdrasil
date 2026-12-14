@@ -10,11 +10,13 @@
 #      trigger, extension … outside public/drizzle) aborts the restore and is listed;
 #   3. drop the objects inside public (the schema itself, its grants and default privileges stay) and the drizzle
 #      schema, so objects created after the backup cannot block the restore; load the dump;
-#   4. publication membership of public tables (e.g. Supabase realtime) is the database's, not the backup's: it is
+#   4. publication membership of the replaced tables (e.g. Supabase realtime) is the database's, not the backup's: it is
 #      recorded before and re-added after by table name (same column list / row filter);
-#   5. before COMMIT: public tables = the dump's, migration rows = the dump's, and the fingerprint of everything
-#      outside the app schemas (dependencies on app objects, publication membership, grants and default
-#      privileges, event triggers) equals the one taken before — any difference is listed and rolls back.
+#   5. before COMMIT: public tables = the dump's, migration rows = the dump's, and the catalog fingerprint of
+#      everything outside the app schemas equals the one taken before (objects, dependencies on app objects,
+#      publication membership, every ACL incl. column grants, default privileges, roles and memberships,
+#      extensions, event triggers) — any difference is listed and rolls back. Rows of tables in other schemas
+#      are not compared.
 # A dump with fewer migrations than the database is allowed on purpose: undoing a bad migration is a reason to
 # restore. Stop app writes first (§8) — writes after the backup are lost.
 set -euo pipefail
@@ -39,17 +41,29 @@ migrations="$(awk '/^COPY drizzle\.__drizzle_migrations /{on=1; next} on && /^\\
 [[ "$migrations" -gt 0 ]] || fail "$dump has an empty migration history"
 expected_tables="ARRAY[$(sed "s/'/''/g; s/.*/'&'/" <<<"$tables" | paste -sd, -)]::text[]"
 
+others="n.nspname NOT IN ('public', 'drizzle', 'pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(toast|temp)'"
 # Everything outside the app schemas that the restore must leave as it was, one line per fact (names, not OIDs).
 fingerprint="
   SELECT 'depends: ' || pg_describe_object(d.classid, d.objid, d.objsubid) || ' -> ' || pg_describe_object(d.refclassid, d.refobjid, d.refobjsubid)
   FROM pg_depend d
   WHERE d.classid <> 0 AND d.deptype <> 'e' AND d.classid <> 'pg_publication_rel'::regclass
     AND pg_temp.app_owned(d.refclassid, d.refobjid, d.refobjsubid) AND NOT pg_temp.app_owned(d.classid, d.objid, d.objsubid)
-  UNION ALL SELECT 'publication ' || pub || ': public.' || tbl || coalesce(' (' || cols || ')', '') || coalesce(' WHERE ' || filt, '') FROM pg_temp.restore_publications_now()
-  UNION ALL SELECT 'grant: ' || c.oid::regclass || ' ' || c.relacl::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relacl IS NOT NULL AND n.nspname NOT IN ('public', 'drizzle', 'pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(toast|temp)'
-  UNION ALL SELECT 'grant: ' || p.oid::regprocedure || ' ' || p.proacl::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.proacl IS NOT NULL AND n.nspname NOT IN ('public', 'drizzle', 'pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(toast|temp)'
-  UNION ALL SELECT 'grant: schema ' || quote_ident(nspname) || ' ' || coalesce(nspacl::text, '(default)') FROM pg_namespace WHERE nspname !~ '^pg_(toast|temp)' AND nspname <> 'drizzle'
+  UNION ALL SELECT 'publication ' || pub || ': ' || nsp || '.' || tbl || coalesce(' (' || cols || ')', '') || coalesce(' WHERE ' || filt, '') FROM pg_temp.restore_publications_now()
+  UNION ALL SELECT 'object: ' || pg_describe_object('pg_class'::regclass, c.oid, 0) || coalesce(' acl ' || c.relacl::text, '') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE $others
+  UNION ALL SELECT 'column acl: ' || a.attrelid::regclass || '.' || quote_ident(a.attname) || ' ' || a.attacl::text FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE a.attacl IS NOT NULL AND $others
+  UNION ALL SELECT 'object: ' || p.oid::regprocedure || coalesce(' acl ' || p.proacl::text, '') FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE $others
+  UNION ALL SELECT 'object: type ' || t.oid::regtype || coalesce(' acl ' || t.typacl::text, '') FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE $others
+  UNION ALL SELECT 'schema: ' || quote_ident(nspname) || ' acl ' || coalesce(nspacl::text, '(default)') FROM pg_namespace WHERE nspname !~ '^pg_(toast|temp)' AND nspname <> 'drizzle'
   UNION ALL SELECT 'default privileges: ' || defaclrole::regrole || ' in ' || coalesce(defaclnamespace::regnamespace::text, '(all)') || ' on ' || defaclobjtype::text || ' ' || defaclacl::text FROM pg_default_acl
+  UNION ALL SELECT 'database acl: ' || coalesce(datacl::text, '(default)') FROM pg_database WHERE datname = current_database()
+  UNION ALL SELECT 'language: ' || lanname || ' acl ' || coalesce(lanacl::text, '(default)') FROM pg_language
+  UNION ALL SELECT 'fdw: ' || fdwname || ' acl ' || coalesce(fdwacl::text, '(default)') FROM pg_foreign_data_wrapper
+  UNION ALL SELECT 'server: ' || srvname || ' acl ' || coalesce(srvacl::text, '(default)') FROM pg_foreign_server
+  UNION ALL SELECT 'large object: ' || oid || ' acl ' || coalesce(lomacl::text, '(default)') FROM pg_largeobject_metadata
+  UNION ALL SELECT 'parameter: ' || parname || ' acl ' || coalesce(paracl::text, '(default)') FROM pg_parameter_acl
+  UNION ALL SELECT 'role: ' || rolname || ' ' || concat_ws(',', rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls) FROM pg_roles
+  UNION ALL SELECT 'member: ' || roleid::regrole || ' -> ' || member::regrole || ' ' || admin_option FROM pg_auth_members
+  UNION ALL SELECT 'extension: ' || extname || ' ' || extversion FROM pg_extension
   UNION ALL SELECT 'event trigger: ' || evtname || ' ' || evtevent || ' ' || evtfoid::regprocedure || ' ' || evtenabled::text || coalesce(' ' || evttags::text, '') FROM pg_event_trigger"
 
 {
@@ -68,13 +82,13 @@ BEGIN
                      AND NOT pg_temp.app_owned(d.refclassid, d.refobjid, d.refobjsubid));
 END $f$;
 
--- Publication membership of public tables, with column list and row filter.
-CREATE FUNCTION pg_temp.restore_publications_now() RETURNS TABLE (pub text, tbl text, cols text, filt text) LANGUAGE sql STABLE AS $f$
-  SELECT p.pubname::text, c.relname::text,
+-- Publication membership of every table the restore replaces (public and drizzle), with column list and row filter.
+CREATE FUNCTION pg_temp.restore_publications_now() RETURNS TABLE (pub text, nsp text, tbl text, cols text, filt text) LANGUAGE sql STABLE AS $f$
+  SELECT p.pubname::text, n.nspname::text, c.relname::text,
          CASE WHEN r.prattrs IS NOT NULL THEN (SELECT string_agg(quote_ident(a.attname), ', ' ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid = r.prrelid AND a.attnum = ANY (r.prattrs)) END,
          pg_get_expr(r.prqual, r.prrelid)
   FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid JOIN pg_class c ON c.oid = r.prrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE n.nspname = 'public'
+  WHERE n.nspname IN ('public', 'drizzle')
 $f$;
 CREATE TEMP TABLE restore_publications ON COMMIT DROP AS SELECT * FROM pg_temp.restore_publications_now();
 
@@ -135,7 +149,7 @@ DO \$republish\$
 DECLARE r record;
 BEGIN
   FOR r IN SELECT * FROM pg_temp.restore_publications LOOP
-    EXECUTE format('ALTER PUBLICATION %I ADD TABLE public.%I%s%s', r.pub, r.tbl, coalesce(' (' || r.cols || ')', ''), coalesce(' WHERE (' || r.filt || ')', ''));
+    EXECUTE format('ALTER PUBLICATION %I ADD TABLE %I.%I%s%s', r.pub, r.nsp, r.tbl, coalesce(' (' || r.cols || ')', ''), coalesce(' WHERE (' || r.filt || ')', ''));
   END LOOP;
 END \$republish\$;
 DO \$verify\$
