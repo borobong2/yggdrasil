@@ -188,6 +188,7 @@ dialog::backdrop { background: oklch(0.2 0.01 150 / 0.28); }
 [data-database] .db-sticky { position: sticky; left: 0; z-index: 1; background: var(--color-surface); box-shadow: 1px 0 0 var(--color-line); }
 [data-database] thead .db-sticky { background: var(--color-sunken); }
 [data-database] tr[aria-current="true"] > * { background: var(--color-accent-soft); }
+[data-database] [data-unsaved] { box-shadow: inset 0 0 0 2px var(--color-danger); background: var(--color-danger-soft); }
 [data-database] .db-open { display: inline-flex; flex-shrink: 0; align-items: center; gap: 2px; height: 26px; padding: 0 6px; border: 1px solid var(--color-line); border-radius: var(--radius-sm);
   background: var(--color-surface); font-size: var(--text-xs); color: var(--color-muted); opacity: 0; }
 [data-database] tr:hover .db-open, [data-database] .db-open:focus-visible, [data-database] tr[aria-current="true"] .db-open { opacity: 1; }

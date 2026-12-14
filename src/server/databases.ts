@@ -23,7 +23,7 @@ const valueSchemas: Record<PropertyType, (property: DatabaseProperty) => z.ZodTy
 };
 
 export async function createDatabase(ownerId: string, documentId: string, title = ''): Promise<Database> {
-  if (!z.uuid().safeParse(documentId).success) throw new NotFoundError();
+  if (!z.uuid().safeParse(documentId).success) throw new DocumentValidationError('Invalid ID');
   if ((await getDocument(ownerId, documentId)).archivedAt) throw new DocumentValidationError('Archived document');
   const id = crypto.randomUUID();
   await db.insert(databases).values({ id, ownerId, documentId, title });
@@ -98,11 +98,14 @@ export async function createRow(ownerId: string, databaseId: string, input: Reco
   const title = input.title === undefined ? '제목 없음' : z.string().trim().min(1).max(200).safeParse(input.title).data;
   if (!title) throw new DocumentValidationError('Invalid row');
   const { set } = await checkValues(databaseId, input.values ?? {});
-  // ponytail: page then row without one transaction (createDocument owns its own writes); a failed row insert leaves a plain child page.
-  const doc = await createDocument(ownerId, title, '', base.documentId);
-  const [{ next }] = await db.select({ next: sql<number>`coalesce(max(${databaseRows.position}), -1)::int + 1` }).from(databaseRows).where(eq(databaseRows.databaseId, databaseId));
-  await db.insert(databaseRows).values({ documentId: doc.id, databaseId, position: next, values: set });
-  return getRow(ownerId, databaseId, doc.id);
+  // One transaction: a failed row insert must not leave a stray child page.
+  const id = await db.transaction(async (tx) => {
+    const doc = await createDocument(ownerId, title, '', base.documentId, null, 'markdown', tx);
+    const [{ next }] = await tx.select({ next: sql<number>`coalesce(max(${databaseRows.position}), -1)::int + 1` }).from(databaseRows).where(eq(databaseRows.databaseId, databaseId));
+    await tx.insert(databaseRows).values({ documentId: doc.id, databaseId, position: next, values: set });
+    return doc.id;
+  });
+  return getRow(ownerId, databaseId, id);
 }
 
 /** Merge: only the keys sent change; `null` empties one. Title and body go through the document itself. */

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import pg from 'pg';
 import { app } from '../src/server/app.js';
 import type { Database, DatabaseProperty, DatabaseRow } from '../src/contracts/databases.js';
 import type { Document, SharedDocument } from '../src/contracts/items.js';
@@ -155,12 +156,31 @@ describe('document databases', () => {
     expect((await app.request(`/api/share/${token}/databases/${db.id}`)).status).toBe(404);
   });
 
+  it('creates a row page and its row together, or neither', async () => {
+    const { host, db } = await newDatabase();
+    const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+    // A failure injected only for this database's rows, so parallel tests are untouched.
+    const fn = `yg_fail_${db.id.replace(/-/g, '')}`;
+    try {
+      await pool.query(`CREATE FUNCTION ${fn}() RETURNS trigger AS $$ BEGIN IF NEW.database_id = '${db.id}' THEN RAISE EXCEPTION 'injected'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`);
+      await pool.query(`CREATE TRIGGER ${fn} BEFORE INSERT ON database_rows FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
+      const before = (await ok<Document[]>(send('GET', '/api/documents'))).filter((d) => d.parentId === host.id).length;
+      expect((await send('POST', `/api/databases/${db.id}/rows`, { title: 'Half' })).status).toBe(500);
+      expect((await ok<Document[]>(send('GET', '/api/documents'))).filter((d) => d.parentId === host.id).length).toBe(before);
+    } finally {
+      await pool.query(`DROP TRIGGER IF EXISTS ${fn} ON database_rows`);
+      await pool.query(`DROP FUNCTION IF EXISTS ${fn}()`);
+      await pool.end();
+    }
+    expect((await row(db.id, { title: 'Whole' })).title).toBe('Whole');
+  });
+
   it('rejects a database on a missing, foreign or trashed page', async () => {
     const host = await page();
     await ok(send('POST', `/api/documents/${host.id}/archive`));
     expect((await send('POST', `/api/documents/${host.id}/databases`, {})).status).toBe(400);
     expect((await send('POST', `/api/documents/${crypto.randomUUID()}/databases`, {})).status).toBe(404);
-    expect((await send('POST', '/api/documents/not-a-uuid/databases', {})).status).toBe(404);
+    expect((await send('POST', '/api/documents/not-a-uuid/databases', {})).status).toBe(400);
     expect((await send('GET', '/api/databases/not-a-uuid')).status).toBe(404);
   });
 });

@@ -9,12 +9,16 @@ const db = getDb();
 
 export class DocumentValidationError extends Error {}
 
-export async function createDocument(ownerId: string, title: string, body: string, parentId: string | null, icon: string | null = null, format: DocumentFormat = 'markdown'): Promise<Document> {
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/** `tx` lets a caller create the page inside its own transaction (a database row and its page commit together). */
+export async function createDocument(ownerId: string, title: string, body: string, parentId: string | null, icon: string | null = null, format: DocumentFormat = 'markdown', tx: typeof db | Tx = db): Promise<Document> {
   validFormat(format);
   if (parentId) await liveParent(ownerId, parentId);
-  await db.insert(appOwners).values({ ownerId }).onConflictDoNothing();
-  const [{ next }] = await db.select({ next: sql<number>`coalesce(max(${documents.position}), -1)::int + 1` }).from(documents).where(and(eq(documents.ownerId, ownerId), siblingsOf(parentId)));
-  return one((await db.insert(documents).values({ id: crypto.randomUUID(), ownerId, title, body, parentId, icon, format, position: next }).returning())[0]!);
+  await tx.insert(appOwners).values({ ownerId }).onConflictDoNothing();
+  const [{ next }] = await tx.select({ next: sql<number>`coalesce(max(${documents.position}), -1)::int + 1` }).from(documents).where(and(eq(documents.ownerId, ownerId), siblingsOf(parentId)));
+  const row = (await tx.insert(documents).values({ id: crypto.randomUUID(), ownerId, title, body, parentId, icon, format, position: next }).returning())[0]!;
+  return document(row, null); // a new page is never a database row yet
 }
 
 /** Live pages in tree order; `archived` lists the trash instead. */

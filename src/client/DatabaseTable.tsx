@@ -35,12 +35,19 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
   const root = useRef<HTMLDivElement>(null);
   const loads = useRef(0);
   const showTrash = useRef(false);
+  // Cell edits not yet confirmed by the server, by `rowId:col` (col = property id or 'title'). A failed one stays
+  // (shown on top of every reload) until a retry or a newer edit of that cell succeeds, so nothing typed is lost.
+  const drafts = useRef(new Map<string, Draft>());
+  // One request in flight per cell: a slow older save can never land after a newer one (only the latest is sent).
+  const chains = useRef(new Map<string, Promise<unknown>>());
+  const [, setDraftVersion] = useState(0);
+  const redraw = () => setDraftVersion((n) => n + 1);
 
   async function reload() {
     const seq = ++loads.current;
     const [live, deleted] = await Promise.all([loadDatabase(databaseId, auth), showTrash.current ? loadDatabase(databaseId, auth, true) : null]);
     if (seq !== loads.current) return; // an older answer must not overwrite a newer one
-    setDb(live);
+    setDb(live && withDrafts(live, drafts.current));
     if (showTrash.current) setTrash(deleted?.rows ?? []);
   }
   useEffect(() => { void reload(); return onDatabaseChanged(databaseId, () => void reload()); }, [databaseId, shareToken]);
@@ -63,17 +70,41 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
   const closeMenu = () => setMenuState(null);
   const menuProperty = menu && db.properties.find((p) => p.id === menu.id);
 
-  function setValue(row: DatabaseRow, property: DatabaseProperty, value: PropertyValue | null) {
+  function save(rowId: string, col: string, value: PropertyValue | null) {
     if (!owner) return;
-    patchRow(row.id, (current) => { const values = { ...current.values }; if (value === null) delete values[property.id]; else values[property.id] = value; return { ...current, values }; });
-    void updateRowValues(databaseId, row.id, { [property.id]: value }, owner).then((saved) => { if (!saved) failed('값을 저장하지 못했습니다.'); });
+    const key = `${rowId}:${col}`;
+    const draft: Draft = { rowId, col, value, failed: false };
+    drafts.current.set(key, draft);
+    setDb((current) => current && withDrafts(current, new Map([[key, draft]])));
+    const request = () => col === 'title' ? send('PATCH', `/api/documents/${rowId}`, owner, { title: value }) : updateRowValues(databaseId, rowId, { [col]: value }, owner);
+    const run = (chains.current.get(key) ?? Promise.resolve()).then(() => drafts.current.get(key) === draft ? request() : undefined);
+    chains.current.set(key, run);
+    void run.then((saved) => {
+      if (chains.current.get(key) === run) chains.current.delete(key);
+      if (drafts.current.get(key) !== draft) return; // a newer edit of this cell decides
+      if (saved === null) { draft.failed = true; return redraw(); }
+      drafts.current.delete(key);
+      redraw();
+      if (col === 'title') notifyDatabaseChanged(databaseId);
+    });
   }
+  function retry() {
+    for (const [key, draft] of drafts.current) {
+      if (!draft.failed) continue;
+      if (db!.rows.some((row) => row.id === draft.rowId)) save(draft.rowId, draft.col, draft.value);
+      else drafts.current.delete(key); // the row is gone (deleted elsewhere)
+    }
+    redraw();
+  }
+  const unsaved = [...drafts.current.values()].filter((draft) => draft.failed);
+  const isUnsaved = (rowId: string, col: string) => !!drafts.current.get(`${rowId}:${col}`)?.failed;
+  const setValue = (row: DatabaseRow, property: DatabaseProperty, value: PropertyValue | null) => save(row.id, property.id, value);
   function setTitle(row: DatabaseRow, next: string) {
     const value = next.trim();
     if (!owner || !value || value === title(row)) return;
+    if (!onEditTitle) return save(row.id, 'title', value);
     patchRow(row.id, (current) => ({ ...current, title: value }));
-    if (onEditTitle) return onEditTitle(row.id, value);
-    void send('PATCH', `/api/documents/${row.id}`, owner, { title: value }).then((saved) => done(saved, '제목을 저장하지 못했습니다.'));
+    onEditTitle(row.id, value); // the page's save queue owns retries
   }
   async function addRow() {
     if (!owner) return;
@@ -121,13 +152,17 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
       {owner && <button type="button" className="btn btn-ghost h-7 px-2 text-xs" aria-pressed={trash !== null} onClick={() => void toggleTrash()}><Trash2 />삭제된 행</button>}
     </div>
     {error && <p role="alert" className="alert mb-2">{error}</p>}
+    {unsaved.length > 0 && <div role="alert" className="alert mb-2 flex items-center gap-2">
+      <span className="flex-1">저장하지 못한 값 {unsaved.length}개 · 입력한 내용은 그대로 남아 있습니다.</span>
+      <button type="button" className="btn h-7 px-2 text-xs" onClick={retry}><RotateCcw />다시 시도</button>
+    </div>}
     {menu && owner && <div className="absolute z-40" style={{ left: menu.left, top: menu.top }}>
       {menu.id === 'new' && <NewProperty onClose={() => closeMenu()} create={(body) => { closeMenu(); void property('POST', '', body); }} />}
       {menuProperty && <PropertyMenu key={menuProperty.id} property={menuProperty} onClose={() => closeMenu()} save={(body) => void property('PATCH', `/${menuProperty.id}`, body)}
         remove={() => { closeMenu(); void property('DELETE', `/${menuProperty.id}`, undefined, '속성을 삭제하지 못했습니다.'); }} />}
     </div>}
     <div className="db-scroll relative overflow-x-auto rounded-md border border-line bg-surface">
-      <table className="db-table w-full border-collapse text-[14px] leading-6" aria-label={db.title || '데이터베이스'}>
+      <table data-database={databaseId} className="db-table w-full border-collapse text-[14px] leading-6" aria-label={db.title || '데이터베이스'}>
         <thead>
           <tr>
             <th scope="col" className="db-sticky db-head min-w-44"><span className="db-head-button">제목</span></th>
@@ -143,24 +178,24 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
           </tr>
         </thead>
         <tbody>
-          {db.rows.map((row) => <tr key={row.id} data-row-id={row.id} aria-current={openRowId === row.id ? 'true' : undefined}>
-            <th scope="row" className="db-sticky db-cell text-left font-medium">
+          {db.rows.map((row) => <tr key={row.id} data-row-id={row.id} aria-current={openRowId === row.id ? 'true' : undefined} onKeyDown={(event) => cellKeys(event, row)}>
+            <th scope="row" className="db-sticky db-cell text-left font-medium" data-unsaved={isUnsaved(row.id, 'title') || undefined}>
               {editing?.row === row.id && editing.col === 'title' && owner
                 ? <TextInput label="제목" initial={title(row)} selectAll onCommit={(value) => setTitle(row, value)} onDone={() => stopEditing(row.id, 'title')} />
                 : <div className="flex items-center gap-1">
                   <button type="button" data-cell={`${row.id}:title`} className="db-cell-button min-w-0 flex-1 truncate" disabled={!owner && !onOpenRow}
-                    onClick={() => owner ? setEditing({ row: row.id, col: 'title' }) : undefined} onKeyDown={(event) => cellKeys(event, row)}>
+                    onClick={() => owner ? setEditing({ row: row.id, col: 'title' }) : undefined}>
                     {row.icon && <span aria-hidden className="mr-1">{row.icon}</span>}{title(row)}</button>
                   {onOpenRow && <button type="button" data-open-row={row.id} aria-label={`${title(row)} 열기`} className="db-open" onClick={(event) => onOpenRow(row.id, event.currentTarget)}><ArrowUpRight />열기</button>}
                 </div>}
             </th>
-            {db.properties.map((p) => <td key={p.id} className="db-cell">
+            {db.properties.map((p) => <td key={p.id} className="db-cell" data-unsaved={isUnsaved(row.id, p.id) || undefined}>
               {p.type === 'checkbox'
                 ? <PropertyValueEditor property={p} value={row.values[p.id]} readOnly={!owner} onChange={(value) => setValue(row, p, value)} />
                 : editing?.row === row.id && editing.col === p.id && owner
                   ? <PropertyValueEditor property={p} value={row.values[p.id]} autoFocus onChange={(value) => setValue(row, p, value)} onDone={() => stopEditing(row.id, p.id)} />
                   : <button type="button" data-cell={`${row.id}:${p.id}`} aria-label={`${title(row)} · ${p.name}`} className="db-cell-button w-full" disabled={!owner}
-                    onClick={() => setEditing({ row: row.id, col: p.id })} onKeyDown={(event) => cellKeys(event, row)}><PropertyValueView property={p} value={row.values[p.id]} /></button>}
+                    onClick={() => setEditing({ row: row.id, col: p.id })}><PropertyValueView property={p} value={row.values[p.id]} /></button>}
             </td>)}
             {owner && <td className="db-cell" />}
             {owner && <td className="db-cell text-center"><button type="button" aria-label={`${title(row)} 행 삭제`} className="db-row-delete" onClick={() => void removeRow(row)}><Trash2 /></button></td>}
@@ -178,6 +213,22 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
       </li>)}</ul> : <p className="text-sm text-faint">삭제된 행이 없습니다</p>}
     </section>}
   </div>;
+}
+
+type Draft = { rowId: string; col: string; value: PropertyValue | null; failed: boolean };
+function withDrafts(db: Database, drafts: Map<string, Draft>): Database {
+  if (!drafts.size) return db;
+  return { ...db, rows: db.rows.map((row) => {
+    let next = row;
+    for (const draft of drafts.values()) {
+      if (draft.rowId !== row.id) continue;
+      if (draft.col === 'title') { next = { ...next, title: String(draft.value) }; continue; }
+      const values = { ...next.values };
+      if (draft.value === null) delete values[draft.col]; else values[draft.col] = draft.value;
+      next = { ...next, values };
+    }
+    return next;
+  }) };
 }
 
 /** Display of one value; empty renders nothing. */

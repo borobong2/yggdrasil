@@ -2,6 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { DatabaseTable } from '../src/client/DatabaseTable';
+import { notifyDatabaseChanged } from '../src/client/database-api';
 import { BlockEditor } from '../src/client/BlockEditor';
 import { parseMarkdown, serializeMarkdown } from '../src/client/blocks';
 import type { Database } from '../src/contracts/databases';
@@ -25,7 +26,7 @@ function fixture(): Database {
 }
 
 /** Owner API over one in-memory database; records every write. */
-function server() {
+function server(failures = 0) {
   const db = fixture();
   const trash: Database['rows'] = [];
   const writes: { method: string; path: string; body: any }[] = [];
@@ -37,6 +38,7 @@ function server() {
     if (path === `/api/databases/${dbId}?archived=true`) return json({ ...db, rows: trash });
     if (path === `/api/databases/${dbId}` && method === 'GET') return json(db);
     let m: RegExpMatchArray | null;
+    if (method === 'PATCH' && failures > 0) { failures--; return json({ error: 'unavailable' }, 503); }
     if ((m = path.match(/rows\/(.+)$/)) && method === 'PATCH') { const row = db.rows.find((r) => r.id === m![1])!; for (const [k, v] of Object.entries(body.values)) { if (v === null) delete row.values[k]; else row.values[k] = v as never; } return json(row); }
     if (path.endsWith('/rows') && method === 'POST') { const row = { id: '55555555-5555-4555-8555-555555555555', title: '제목 없음', icon: null, position: 2, archivedAt: null, updatedAt: '', values: {} }; db.rows.push(row); return json(row, 201); }
     if ((m = path.match(/^\/api\/documents\/(.+)\/archive$/))) { const i = db.rows.findIndex((r) => r.id === m![1]); trash.push(...db.rows.splice(i, 1)); return json({}); }
@@ -203,4 +205,67 @@ it('hides database rows from the page tree and sub page list', async () => {
   fireEvent.click(within(tree).getByLabelText('하위 페이지 펼치기'));
   expect(within(tree).getByText('Sub page')).toBeTruthy();
   expect(screen.queryByText('Row page')).toBeNull();
+});
+
+it('keeps a value whose save failed, across reloads, until a retry saves it', async () => {
+  const { writes, db } = server(2);
+  await table();
+  fireEvent.click(screen.getAllByRole('button', { name: '같은 제목 · 메모' })[1]!);
+  const input = screen.getByRole('textbox', { name: '메모' });
+  fireEvent.change(input, { target: { value: '잃으면 안 됨' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  expect(await screen.findByText(/저장하지 못한 값 1개/)).toBeTruthy();
+  fireEvent.click(screen.getAllByRole('button', { name: /^같은 제목$/ })[1]!);
+  const title = screen.getByRole('textbox', { name: '제목' });
+  fireEvent.change(title, { target: { value: '제목도' } });
+  fireEvent.blur(title);
+  expect(await screen.findByText(/저장하지 못한 값 2개/)).toBeTruthy();
+  // Another table's save reloads this one: the drafts stay on top of the server's older values.
+  act(() => notifyDatabaseChanged(dbId));
+  await waitFor(() => expect(writes.length).toBe(2));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const cell = screen.getByRole('button', { name: '제목도 · 메모' });
+  expect(cell.textContent).toBe('잃으면 안 됨');
+  expect(cell.closest('td')!.hasAttribute('data-unsaved')).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: '다시 시도' }));
+  await waitFor(() => expect(screen.queryByText(/저장하지 못한 값/)).toBeNull());
+  expect(db.rows[1]!.values['p-note']).toBe('잃으면 안 됨');
+  expect(db.rows[1]!.title).toBe('제목도');
+  expect(screen.getByRole('button', { name: '제목도 · 메모' }).closest('td')!.hasAttribute('data-unsaved')).toBe(false);
+});
+
+it('never lets a slow earlier save of a cell land after a newer one', async () => {
+  const { writes } = server();
+  const real = globalThis.fetch as ReturnType<typeof vi.fn>;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let first = true;
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    if (init?.method === 'PATCH' && first) { first = false; await held; }
+    return real(path, init);
+  }));
+  await table();
+  const type = (value: string) => {
+    fireEvent.click(screen.getAllByRole('button', { name: '같은 제목 · 메모' })[1]!);
+    const input = screen.getByRole('textbox', { name: '메모' });
+    fireEvent.change(input, { target: { value } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+  };
+  type('first');
+  await new Promise((resolve) => setTimeout(resolve, 10)); // 'first' is on the wire (held)
+  type('last');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(writes.map((w) => w.body.values['p-note'])).toEqual([]); // 'last' waits for 'first'
+  release();
+  await waitFor(() => expect(writes.map((w) => w.body.values['p-note'])).toEqual(['first', 'last']));
+});
+
+it('opens the row with Ctrl/Cmd+Enter from any cell, the checkbox included', async () => {
+  server();
+  const onOpenRow = vi.fn();
+  render(<DatabaseTable databaseId={dbId} headers={headers} onOpenRow={onOpenRow} />);
+  await screen.findByRole('table');
+  fireEvent.keyDown(screen.getAllByRole('checkbox', { name: '확인' })[1]!, { key: 'Enter', ctrlKey: true });
+  expect(onOpenRow).toHaveBeenCalledWith(rowB, screen.getAllByRole('button', { name: '같은 제목 열기' })[1]);
+  expect(document.querySelector(`table[data-database="${dbId}"]`)).toBeTruthy();
 });
