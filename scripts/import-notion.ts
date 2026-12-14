@@ -1,0 +1,475 @@
+// Notion workspace export (Markdown & CSV, unzipped folder) → Yggdrasil documents, written only through the app's
+// HTTP API with a personal access token, so owner checks, validation and file storage stay the server's.
+//
+// Usage (from products/yggdrasil):
+//   tsx scripts/import-notion.ts <export-dir> [filters]                 dry-run (default): reads the folder only, no writes, no network
+//   tsx scripts/import-notion.ts <export-dir> --unzip-nested            safely extracts zips found inside the export, then dry-run again
+//   YGGDRASIL_URL=https://… YGGDRASIL_PAT=ygpat_… tsx scripts/import-notion.ts <export-dir> --apply [filters] [--state-dir <dir>]
+// Filters: --exclude <title|notion-id> (repeatable), --exclude-file <file> (one per line), --root-allowlist <file> (top-level
+// Notion page ids to keep). Pages shared with you by other owners are left out with these; keep those lists outside the repo.
+// Re-running --apply is safe: the mapping in the state dir (default ~/.yggdrasil/notion-import/<hash>/) reuses created pages
+// and files, and resumes a run that stopped halfway. Nothing is shared publicly.
+import { spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, posix, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { isAllowedFile, MAX_FILE_BYTES } from '../src/server/storage.js';
+
+export const ROOT_TITLE = 'Notion 이관';
+const UNTITLED = '제목 없음';
+const MAX_TITLE = 200;
+const MAX_BODY = 100_000;
+const PLACEHOLDER = '00000000-0000-4000-8000-000000000000';
+const MIME: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf' };
+// Notion appends " <32 hex>" to every page's file and folder name.
+const HASH = /\s+([0-9a-f]{32})$/i;
+// Code spans and fenced blocks are matched first and left alone; otherwise a markdown link or image.
+const LINK = /(`+)[\s\S]*?\1|(!?)\[((?:[^\]\\\n]|\\.)*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)(\s+"[^"\n]*")?\)/g;
+
+type Entry = { rel: string; abs: string; size: number };
+export type Node = {
+  key: string; kind: 'page' | 'db' | 'folder' | 'row' | 'more'; title: string; rawTitle: string; hash?: string;
+  md?: Entry; csv?: Entry; dir: string; children: Node[]; parent?: Node; row?: [string, string][]; of?: Node; part?: number;
+};
+type Issue = { where: string; what: string; reason: string; node?: Node };
+
+const ext = (name: string) => name.match(/\.[^./]+$/)?.[0].toLowerCase() ?? '';
+const inside = (root: string, path: string) => path === root || path.startsWith(root + sep);
+const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+
+export function cleanTitle(raw: string): string {
+  const title = raw.normalize('NFC').replace(/\s+/g, ' ').trim();
+  if (!title || title === 'Untitled') return UNTITLED;
+  if (title.length <= MAX_TITLE) return title;
+  let cut = '';
+  // Cut by code point so an emoji at the boundary is dropped whole, then keep the API's 200 UTF-16 unit limit.
+  for (const char of title) { if (cut.length + char.length > MAX_TITLE) break; cut += char; }
+  return cut.trimEnd();
+}
+
+/** Notion ids may come with or without dashes. */
+export function notionId(value: string): string | undefined {
+  const id = value.replace(/-/g, '').trim().toLowerCase();
+  return /^[0-9a-f]{32}$/.test(id) ? id : undefined;
+}
+
+/** Walks the export without leaving it: a symlink is followed only when its real path stays inside the input folder. */
+function walk(input: string) {
+  const root = realpathSync(input);
+  if (!statSync(root).isDirectory()) throw new Error('입력은 Notion export zip을 푼 폴더여야 합니다. zip 파일이면 먼저 압축을 푸세요.');
+  const files = new Map<string, Entry>(); const dirs = new Map<string, string[]>([['', []]]);
+  const zips: Entry[] = []; const rejected: Issue[] = []; const seen = new Set([root]);
+  const visit = (absDir: string, relDir: string) => {
+    for (const name of readdirSync(absDir).sort()) {
+      // macOS unzip leftovers: AppleDouble `._x.md` files would otherwise turn into garbage pages.
+      if (name === '__MACOSX' || name === '.DS_Store' || name.startsWith('._')) continue;
+      const rel = posix.join(relDir, name.normalize('NFC'));
+      let abs = join(absDir, name);
+      if (lstatSync(abs).isSymbolicLink()) {
+        let real: string;
+        try { real = realpathSync(abs); } catch { rejected.push({ where: rel, what: 'symlink', reason: '대상 없음' }); continue; }
+        if (!inside(root, real)) { rejected.push({ where: rel, what: 'symlink', reason: '입력 폴더 밖' }); continue; }
+        abs = real;
+      }
+      const stat = statSync(abs);
+      if (stat.isDirectory()) {
+        if (seen.has(abs)) { rejected.push({ where: rel, what: 'symlink', reason: '순환 또는 중복 폴더' }); continue; }
+        seen.add(abs); dirs.get(relDir)!.push(rel); dirs.set(rel, []); visit(abs, rel);
+      } else if (stat.isFile()) {
+        if (ext(name) === '.zip') zips.push({ rel, abs, size: stat.size }); else files.set(rel, { rel, abs, size: stat.size });
+      }
+    }
+  };
+  visit(root, '');
+  return { root, files, dirs, zips, rejected };
+}
+
+/** Reads the export into a page tree and works out everything --apply would do, without writing anything. */
+export function plan(input: string, options: { exclude?: string[]; allowlist?: string[] } = {}) {
+  const { root, files, dirs, zips, rejected } = walk(input);
+  const titleIssues: Issue[] = [];
+  const build = (dir: string, parent?: Node): Node[] => {
+    const nodes = new Map<string, Node>();
+    for (const file of [...files.values()].filter((f) => posix.dirname(f.rel) === (dir || '.'))) {
+      const type = ext(file.rel); if (type !== '.md' && type !== '.csv') continue;
+      let key = file.rel.slice(0, -type.length); const all = type === '.csv' && key.endsWith('_all');
+      if (all) key = key.slice(0, -4);
+      const name = posix.basename(key);
+      const node = nodes.get(key) ?? { key, kind: 'page', title: '', rawTitle: name.replace(HASH, ''), hash: name.match(HASH)?.[1]?.toLowerCase(), dir: posix.dirname(file.rel), children: [], parent };
+      nodes.set(key, node);
+      if (type === '.md') node.md = file; else { node.kind = 'db'; if (all || !node.csv) node.csv = file; }
+    }
+    for (const sub of dirs.get(dir) ?? []) {
+      const node = nodes.get(sub);
+      if (node) { node.children = build(sub, node); continue; }
+      const folder: Node = { key: sub, kind: 'folder', title: '', rawTitle: posix.basename(sub).replace(HASH, ''), hash: posix.basename(sub).match(HASH)?.[1]?.toLowerCase(), dir: sub, children: [], parent };
+      folder.children = build(sub, folder);
+      // A folder of attachments only is not a page; its files are reached through the links that point at them.
+      if (folder.children.length) nodes.set(sub, folder);
+    }
+    const checkTitle = (node: Node) => {
+      const raw = node.rawTitle.normalize('NFC').replace(/\s+/g, ' ').trim();
+      if (node.title === UNTITLED && raw !== UNTITLED) titleIssues.push({ where: node.key, what: raw, reason: `빈 제목 → ${UNTITLED}`, node });
+      else if (node.title !== raw) titleIssues.push({ where: node.key, what: raw.slice(0, 60), reason: `${MAX_TITLE}자로 자름`, node });
+    };
+    for (const node of nodes.values()) {
+      if (node.md) node.rawTitle = readFileSync(node.md.abs, 'utf8').replace(/^﻿/, '').match(/^# (.*)/)?.[1] ?? node.rawTitle;
+      node.title = cleanTitle(node.rawTitle);
+      checkTitle(node);
+      if (node.csv) { addRows(node); node.children.filter((c) => c.kind === 'row').forEach(checkTitle); }
+    }
+    return [...nodes.values()].sort((a, b) => a.title.localeCompare(b.title, 'ko') || a.key.localeCompare(b.key));
+  };
+
+  const tree = build('');
+  const all: Node[] = []; const each = (nodes: Node[]) => { for (const n of nodes) { all.push(n); each(n.children); } }; each(tree);
+
+  // Exclusion: by rule (title or id), or everything outside the allowlisted top-level pages.
+  const excluded = new Map<Node, string>();
+  const rules = new Set((options.exclude ?? []).map((v) => notionId(v) ?? v.normalize('NFC').trim()));
+  const exclude = (node: Node, why: string) => { if (!excluded.has(node)) excluded.set(node, why); node.children.forEach((child) => exclude(child, why)); };
+  for (const node of all) if (!excluded.has(node) && (node.hash && rules.has(node.hash) || rules.has(node.rawTitle.normalize('NFC').trim()) || rules.has(node.title))) exclude(node, '제외 규칙');
+  // The shallowest pages carrying a Notion id are the workspace's top-level pages; id-less wrapper folders are looked through.
+  const tops: Node[] = []; const findTops = (nodes: Node[]) => { for (const n of nodes) if (n.hash) tops.push(n); else findTops(n.children); }; findTops(tree);
+  let allowlist: { matched: number; unmatched: string[] } | undefined;
+  if (options.allowlist) {
+    const allowed = new Set(options.allowlist);
+    for (const n of tops) if (!allowed.has(n.hash!) && !excluded.has(n)) exclude(n, 'allowlist 밖');
+    const found = new Set(tops.map((n) => n.hash));
+    // Ids are shown masked: the list is the user's own and may be pasted into chats or tickets.
+    allowlist = { matched: [...allowed].filter((id) => found.has(id)).length, unmatched: [...allowed].filter((id) => !found.has(id)).map((id) => `${id.slice(0, 4)}…`) };
+  }
+  // A folder left with nothing to import is not created either.
+  const prune = (n: Node): boolean => {
+    if (excluded.has(n)) return false;
+    const kept = n.children.map(prune).some(Boolean); // map, not some: every child gets pruned
+    if (n.kind === 'folder' && !kept) { exclude(n, '빈 폴더'); return false; }
+    return true;
+  };
+  tree.forEach(prune);
+  // Excluded pages stay out of every part of the report too: counted, never named.
+  const excludedDirs = [...excluded.keys()].map((n) => n.key + '/');
+  const excludedEntries = new Set([...excluded.keys()].flatMap((n) => [n.md?.rel, n.csv?.rel, n.key + '.csv']));
+  const isExcluded = (rel: string) => excludedEntries.has(rel) || excludedDirs.some((dir) => rel.startsWith(dir));
+
+  const nodeByRel = new Map<string, Node>(); const byHash = new Map<string, Node | null>();
+  for (const n of all) {
+    for (const entry of [n.md, n.csv]) if (entry) nodeByRel.set(entry.rel, n);
+    if (n.csv) nodeByRel.set(n.key + '.csv', n);
+    if (n.hash) byHash.set(n.hash, byHash.has(n.hash) ? null : n);
+  }
+
+  const verdicts = new Map<string, string | null>();
+  const fileVerdict = (file: Entry) => {
+    if (!verdicts.has(file.rel)) {
+      const mime = MIME[ext(file.rel)];
+      let reason: string | null = null;
+      if (!mime) reason = `허용되지 않는 형식(${ext(file.rel) || '확장자 없음'})`;
+      else if (file.size > MAX_FILE_BYTES) reason = '20MiB 초과';
+      else {
+        const head = new Uint8Array(12); const fd = openSync(file.abs, 'r');
+        try { readSync(fd, head, 0, 12, 0); } finally { closeSync(fd); }
+        if (!isAllowedFile(mime, head)) reason = '내용이 형식과 다름';
+      }
+      verdicts.set(file.rel, reason);
+    }
+    return verdicts.get(file.rel)!;
+  };
+
+  const included = all.filter((n) => !excluded.has(n));
+  const links: Issue[] = []; const fileRefs = new Map<string, Entry>(); const rejectedFiles = new Map<string, string>(); let excludedLinks = 0;
+
+  /** The page's markdown with links to pages and files swapped for the new ids, split into ≤100,000-char parts. */
+  const render = (node: Node, ids: { doc(n: Node): string; file(page: Node, file: Entry): string }, issues = false): string[] => {
+    let text = node.md ? readFileSync(node.md.abs, 'utf8').replace(/^﻿/, '').replace(/^# [^\n]*\n?/, '').replace(/^\s*\n/, '') : '';
+    if (node.csv) text = (text.trimEnd() ? text.trimEnd() + '\n\n' : '') + table(node, (n) => excluded.has(n) ? null : ids.doc(n));
+    if (node.row) text = node.row.map(([key, value]) => `- **${key}**: ${value.replace(/\n/g, ' ')}`).join('\n') + '\n';
+    text = text.replace(LINK, (whole, tick, bang, label, href, title = '') => {
+      if (tick) return whole;
+      const target = resolve(href, node.dir);
+      if (!target) return whole;
+      const issue = (reason: string) => { if (issues) links.push({ where: node.key, what: href, reason }); return whole; };
+      if ('reason' in target) return issue(target.reason);
+      if ('node' in target) {
+        if (excluded.has(target.node)) { if (issues) excludedLinks++; return whole; }
+        return `${bang}[${label}](#document-${ids.doc(target.node)}${title})`;
+      }
+      if (isExcluded(target.file.rel)) { if (issues) excludedLinks++; return whole; }
+      const reason = fileVerdict(target.file);
+      if (reason) { if (issues) rejectedFiles.set(target.file.rel, reason); return issue(`거부 파일: ${reason}`); }
+      if (issues) fileRefs.set(`${node.key}\n${target.file.rel}`, target.file);
+      return `${bang}[${label}](/files/${ids.file(node, target.file)}${title})`;
+    });
+    return split(text);
+  };
+  const resolve = (href: string, dir: string): { node: Node } | { file: Entry } | { reason: string } | null => {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(href)) {
+      const id = href.match(/^https?:\/\/(?:www\.)?notion\.so\/[^?#]*?([0-9a-f]{32})(?:[?#]|$)/i)?.[1]?.toLowerCase();
+      const node = id ? byHash.get(id) : undefined;
+      return node ? { node } : null;
+    }
+    if (!href || href.startsWith('#')) return null;
+    let path = href.replace(/[?#].*$/, '');
+    try { path = decodeURIComponent(path).normalize('NFC'); } catch { return { reason: '잘못된 URL 인코딩' }; }
+    if (path.startsWith('/') || path.includes('\\') || /^[a-z]:/i.test(path)) return { reason: '절대경로 거부' };
+    const rel = posix.normalize(posix.join(dir, path));
+    if (rel === '..' || rel.startsWith('../')) return { reason: '입력 폴더 밖 경로 거부' };
+    const node = nodeByRel.get(rel); if (node) return { node };
+    const file = files.get(rel); if (file) return { file };
+    return { reason: '대상 없음' };
+  };
+
+  // A dry render with fixed-length placeholder ids sizes every body exactly, so continuation pages are known up front.
+  const placeholder = { doc: () => PLACEHOLDER, file: () => PLACEHOLDER };
+  const docs: Node[] = [];
+  for (const node of included) {
+    docs.push(node);
+    render(node, placeholder, true).slice(1).forEach((_, i) => docs.push({ key: `${node.key}#part-${i + 2}`, kind: 'more', title: cleanTitle(`${node.title.slice(0, MAX_TITLE - 12)} (이어서 ${i + 2})`), rawTitle: '', dir: node.dir, children: [], parent: node, of: node, part: i + 2 }));
+  }
+  const referenced = new Set([...fileRefs.values()].map((f) => f.rel));
+  return {
+    root, docs, render, fileRefs, links, excludedLinks, rejectedFiles, allowlist,
+    rejected: rejected.filter((r) => !isExcluded(r.where)),
+    titleIssues: titleIssues.filter((t) => !excluded.has(t.node!)),
+    zips: zips.filter((z) => !existsSync(z.abs.slice(0, -4)) && !isExcluded(z.rel)),
+    excluded: [...excluded].filter(([n, why]) => !n.parent || excluded.get(n.parent) !== why).reduce<Record<string, number>>((counts, [, why]) => ({ ...counts, [why]: (counts[why] ?? 0) + 1 }), {}),
+    top: tops.filter((n) => !excluded.has(n)).map((n) => ({ title: n.title, id: n.hash!, size: count(n) })),
+    unreferenced: [...files.values()].filter((f) => !['.md', '.csv'].includes(ext(f.rel)) && !referenced.has(f.rel) && !rejectedFiles.has(f.rel) && !isExcluded(f.rel)).length,
+    totalFiles: [...files.values()].filter((f) => !['.md', '.csv'].includes(ext(f.rel))).length
+  };
+}
+export type Plan = ReturnType<typeof plan>;
+
+const count = (n: Node): number => 1 + n.children.reduce((sum, c) => sum + count(c), 0);
+
+/** CSV rows become child pages: a row's own exported page when its title matches one, otherwise a page of its properties. */
+function addRows(db: Node) {
+  const [header = [], ...rows] = parseCsv(readFileSync(db.csv!.abs, 'utf8'));
+  const free = [...db.children];
+  (db as Node & { rows?: [string[], Node][] }).rows = rows.filter((r) => r.some(Boolean)).map((cells, i) => {
+    const title = cleanTitle(cells[0] ?? '');
+    const at = free.findIndex((c) => c.kind === 'page' && c.title === title);
+    if (at >= 0) return [cells, free.splice(at, 1)[0]!];
+    const row: Node = { key: `${db.key}#row-${i + 1}`, kind: 'row', title, rawTitle: cells[0] ?? '', dir: db.dir, children: [], parent: db, row: header.map((h, j) => [h, cells[j] ?? '']) };
+    db.children.push(row);
+    return [cells, row];
+  });
+}
+
+function table(db: Node, id: (n: Node) => string | null): string {
+  const [header = []] = parseCsv(readFileSync(db.csv!.abs, 'utf8'));
+  const cell = (value: string) => value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
+  const rows = (db as Node & { rows?: [string[], Node][] }).rows ?? [];
+  const lines = [`| ${header.map(cell).join(' | ')} |`, `| ${header.map(() => '---').join(' | ')} |`];
+  for (const [cells, node] of rows) {
+    const target = id(node);
+    const first = target ? `[${cell(node.title).replace(/[[\]]/g, '\\$&')}](#document-${target})` : cell(cells[0] ?? '');
+    lines.push(`| ${[first, ...header.slice(1).map((_, j) => cell(cells[j + 1] ?? ''))].join(' | ')} |`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+export function parseCsv(text: string): string[][] {
+  const rows: string[][] = []; let row: string[] = []; let field = ''; let quoted = false;
+  text = text.replace(/^﻿/, '');
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (quoted) { if (c === '"' && text[i + 1] === '"') { field += '"'; i++; } else if (c === '"') quoted = false; else field += c; }
+    else if (c === '"') quoted = true;
+    else if (c === ',') { row.push(field); field = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(field); rows.push(row); row = []; field = ''; }
+    else field += c;
+  }
+  if (field || row.length) { row.push(field); rows.push(row); }
+  return rows;
+}
+
+// ponytail: split at line breaks only; a part may end inside a table or code block. Rare: Notion pages over 100,000 chars.
+function split(text: string): string[] {
+  const parts: string[] = [];
+  while (text.length > MAX_BODY) {
+    let at = text.lastIndexOf('\n', MAX_BODY - 1) + 1;
+    if (at <= 0) at = MAX_BODY;
+    parts.push(text.slice(0, at)); text = text.slice(at);
+  }
+  return [...parts, text];
+}
+
+export function report(p: Plan): string {
+  const kinds = (k: Node['kind']) => p.docs.filter((n) => n.kind === k).length;
+  const list = (items: string[]) => items.length ? items.map((i) => `  - ${i}`) : ['  - 없음'];
+  return [
+    `Notion export 점검 (dry-run: 쓰기·네트워크 없음)`,
+    `입력: ${p.root}`,
+    ...p.allowlist ? [`- root allowlist: 일치 root ${p.allowlist.matched}, 미일치 id ${p.allowlist.unmatched.length}${p.allowlist.unmatched.length ? ` (${p.allowlist.unmatched.join(', ')})` : ''}${p.allowlist.matched ? '' : ' — 경고: 일치하는 root가 없어 --apply 를 거부합니다'}`] : [],
+    `- 만들 문서: ${p.docs.length ? p.docs.length + 1 : 0} = 루트 "${ROOT_TITLE}" ${p.docs.length ? 1 : 0} + 페이지 ${kinds('page')} + DB ${kinds('db')} + CSV 전용 행 ${kinds('row')} + 폴더 ${kinds('folder')} + 이어지는 쪽 ${kinds('more')}`,
+    `- DB 행(하위 페이지): ${p.docs.filter((n) => n.parent?.kind === 'db').length}`,
+    `- 올릴 첨부: ${p.fileRefs.size} (export 안 파일 ${p.totalFiles}, 참조 안 된 파일 ${p.unreferenced})`,
+    `- 거부 파일 ${p.rejectedFiles.size}:`, ...list([...p.rejectedFiles].map(([rel, why]) => `${rel} — ${why}`)),
+    `- 깨진·거부 링크 ${p.links.length} (원문 그대로 둠):`, ...list(p.links.map((l) => `${l.where}: ${l.what} — ${l.reason}`)),
+    `- 제외된 페이지로 가는 링크 ${p.excludedLinks} (원문 그대로 둠)`,
+    `- 제목 처리 ${p.titleIssues.length}:`, ...list(p.titleIssues.map((t) => `${t.where} — ${t.reason}`)),
+    `- 제외(하위 포함, 이름은 표시 안 함): ${Object.entries(p.excluded).map(([why, n]) => `${why} ${n}`).join(', ') || '없음'}`,
+    `- 경로 거부 ${p.rejected.length}:`, ...list(p.rejected.map((r) => `${r.where} — ${r.what} ${r.reason}`)),
+    `- 풀지 않은 중첩 zip ${p.zips.length}${p.zips.length ? ' (--apply 불가: --unzip-nested 로 먼저 푸세요)' : ''}:`, ...list(p.zips.map((z) => z.rel)),
+    `- 가져올 최상위 페이지 ${p.top.length} (남이 소유하고 나에게 공유된 페이지인지 확인 후 --exclude 또는 --root-allowlist 로 빼세요):`,
+    ...list(p.top.map((t) => `${t.title} [${t.id}] 하위 포함 ${t.size}`))
+  ].join('\n');
+}
+
+type State = { version: 1; target: string; docs: Record<string, { id?: string; parentId: string | null; title: string; bodyHash?: string }>; files: Record<string, { id: string; documentId: string; done?: boolean }> };
+
+/** Writes the plan through the HTTP API. Every step is recorded before and after it runs, so a rerun picks up where it stopped. */
+export async function apply(p: Plan, options: { baseUrl: string; token: string; stateDir: string; fetch?: typeof fetch; log?: (line: string) => void }) {
+  if (p.zips.length) throw new Error('풀지 않은 중첩 zip이 있습니다. --unzip-nested 로 먼저 푸세요.');
+  if (p.allowlist?.matched === 0) throw new Error('--root-allowlist 와 일치하는 root 페이지가 없습니다. 목록을 확인하세요.');
+  if (!p.docs.length) throw new Error('가져올 페이지가 없습니다.');
+  const base = new URL(options.baseUrl);
+  const send = options.fetch ?? fetch;
+  mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
+  const stateFile = join(options.stateDir, 'mapping.json');
+  const logFile = join(options.stateDir, 'import.log');
+  const log = (line: string) => { appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 }); options.log?.(line); };
+  const state: State = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : { version: 1, target: base.origin, docs: {}, files: {} };
+  if (state.target !== base.origin) throw new Error(`이 매핑은 다른 대상(${state.target})용입니다. --state-dir 를 따로 주세요.`);
+  const save = () => { writeFileSync(stateFile + '.tmp', JSON.stringify(state, null, 1), { mode: 0o600 }); renameSync(stateFile + '.tmp', stateFile); };
+
+  const call = async (method: string, path: string, body?: unknown) => {
+    const form = body instanceof FormData;
+    const response = await send(new URL(path, base).toString(), { method, headers: { authorization: `Bearer ${options.token}`, ...(body && !form ? { 'content-type': 'application/json' } : {}) }, body: form ? body : body === undefined ? undefined : JSON.stringify(body) });
+    const data = await response.json().catch(() => ({})) as Record<string, unknown>;
+    if (!response.ok) throw Object.assign(new Error(`${method} ${new URL(path, base).pathname} → ${response.status} ${typeof data.error === 'string' ? data.error : ''}`.trim()), { status: response.status, detail: data.error });
+    return data;
+  };
+
+  let live: { id: string; title: string; parentId: string | null }[] | undefined;
+  const stats = { created: 0, recovered: 0, reused: 0, uploaded: 0, bodies: 0, unchanged: 0 };
+  const ensureDoc = async (key: string, title: string, parentId: string | null): Promise<string> => {
+    const known = state.docs[key];
+    if (known?.id) { stats.reused++; return known.id; }
+    if (known) {
+      // The last run asked for this page but stopped before writing its id down: adopt the page it made, if any.
+      live ??= await call('GET', '/api/documents') as unknown as typeof live;
+      const mapped = new Set(Object.values(state.docs).map((d) => d.id));
+      const orphan = live!.find((d) => d.parentId === parentId && d.title === title && !mapped.has(d.id));
+      if (orphan) { state.docs[key] = { ...known, id: orphan.id }; save(); stats.recovered++; log(`recovered ${key}`); return orphan.id; }
+    }
+    state.docs[key] = { parentId, title }; save();
+    const { id } = await call('POST', '/api/documents', { title, parentId }) as { id: string };
+    state.docs[key] = { parentId, title, id }; save(); stats.created++; log(`created ${key}`);
+    return id;
+  };
+
+  const rootId = await ensureDoc('', ROOT_TITLE, null);
+  const ids = new Map<Node, string>();
+  for (const node of p.docs) ids.set(node, await ensureDoc(node.key, node.title, node.parent ? ids.get(node.parent)! : rootId));
+
+  for (const node of p.docs) {
+    if (node.kind === 'more') continue;
+    const page = ids.get(node)!;
+    const pending: [string, Entry][] = [];
+    const parts = p.render(node, {
+      doc: (n) => ids.get(n)!,
+      file: (_, file) => {
+        const key = `${node.key}\n${file.rel}`;
+        state.files[key] ??= { id: randomUUID(), documentId: page };
+        if (!state.files[key].done) pending.push([key, file]);
+        return state.files[key].id;
+      }
+    });
+    save();
+    for (const [key, file] of pending) {
+      const entry = state.files[key]!;
+      const form = new FormData();
+      form.set('id', entry.id);
+      form.set('file', new File([readFileSync(file.abs)], posix.basename(file.rel), { type: MIME[ext(file.rel)]! }));
+      try { await call('POST', `/api/documents/${entry.documentId}/files`, form); stats.uploaded++; log(`uploaded ${file.rel}`); }
+      catch (error) {
+        // The id was chosen and recorded by us before the upload, so a duplicate means the earlier attempt landed.
+        if ((error as { detail?: unknown }).detail !== 'Duplicate file id') throw error;
+        log(`already uploaded ${file.rel}`);
+      }
+      entry.done = true; save();
+    }
+    const targets = [node, ...p.docs.filter((d) => d.of === node)];
+    for (const [i, body] of parts.entries()) {
+      const doc = state.docs[targets[i]!.key]!; const hash = sha(body);
+      if (doc.bodyHash === hash) { stats.unchanged++; continue; }
+      await call('PATCH', `/api/documents/${doc.id}`, { body }); doc.bodyHash = hash; save(); stats.bodies++;
+    }
+  }
+  log(`done: created ${stats.created}, recovered ${stats.recovered}, reused ${stats.reused}, uploaded ${stats.uploaded}, bodies written ${stats.bodies}, unchanged ${stats.unchanged}`);
+  return { ...stats, rootId };
+}
+
+/** Extracts each zip inside the export next to itself, after refusing entries that would land outside it or are symlinks. */
+export function unzipNested(input: string, log: (line: string) => void = console.log) {
+  for (let round = 0; round < 5; round++) {
+    const { zips } = walk(input);
+    const todo = zips.filter((z) => !existsSync(z.abs.slice(0, -4)));
+    if (!todo.length) return;
+    for (const zip of todo) {
+      const run = (args: string[]) => {
+        const result = spawnSync('unzip', args, { encoding: 'utf8', maxBuffer: 1 << 28 });
+        if (result.status !== 0) throw new Error(`unzip 실패: ${zip.rel}${result.error ? ' (unzip 명령을 찾을 수 없음)' : ''}`);
+        return result.stdout;
+      };
+      for (const name of run(['-Z1', zip.abs]).split('\n').filter(Boolean)) {
+        const normal = posix.normalize(name);
+        if (name.startsWith('/') || name.includes('\\') || /^[a-z]:/i.test(name) || normal === '..' || normal.startsWith('../')) throw new Error(`${zip.rel}: 폴더 밖을 가리키는 항목이 있어 풀지 않습니다`);
+      }
+      if (/^l[rwxsStT-]{9}\s/m.test(run(['-Z', zip.abs]))) throw new Error(`${zip.rel}: symlink 항목이 있어 풀지 않습니다`);
+      const target = zip.abs.slice(0, -4); const temp = `${target}.partial-${randomUUID().slice(0, 8)}`;
+      mkdirSync(temp);
+      try {
+        run(['-q', '-n', zip.abs, '-d', temp]);
+        const check = (dir: string) => { for (const name of readdirSync(dir)) { const path = join(dir, name); const stat = lstatSync(path); if (stat.isSymbolicLink()) throw new Error(`${zip.rel}: 풀린 결과에 symlink가 있어 버립니다`); if (stat.isDirectory()) check(path); } };
+        check(temp);
+        renameSync(temp, target);
+      } catch (error) { rmSync(temp, { recursive: true, force: true }); throw error; }
+      log(`풀림: ${zip.rel}`);
+    }
+  }
+  throw new Error('zip이 5단계 넘게 중첩되어 멈췄습니다');
+}
+
+export function readList(file: string, label: string): string[] {
+  return readFileSync(file, 'utf8').split(/\r?\n/).map((l) => l.replace(/#.*/, '').trim()).filter(Boolean).map((line, i) => {
+    if (label !== 'allowlist') return line;
+    const id = notionId(line); if (!id) throw new Error(`--root-allowlist ${i + 1}번째 항목이 32자리 Notion id가 아닙니다`);
+    return id;
+  });
+}
+
+async function main() {
+  const { values, positionals } = parseArgs({ allowPositionals: true, options: {
+    apply: { type: 'boolean', default: false }, 'dry-run': { type: 'boolean', default: false }, 'unzip-nested': { type: 'boolean', default: false },
+    exclude: { type: 'string', multiple: true, default: [] }, 'exclude-file': { type: 'string' }, 'root-allowlist': { type: 'string' },
+    'state-dir': { type: 'string' }, url: { type: 'string' }
+  } });
+  const input = positionals[0];
+  if (!input || positionals.length > 1 || values.apply && values['dry-run']) throw new Error('사용법: tsx scripts/import-notion.ts <export 폴더> [--apply] [--exclude <제목|id>] [--exclude-file f] [--root-allowlist f] [--state-dir d] [--unzip-nested]');
+  if (values['unzip-nested']) unzipNested(input);
+  const p = plan(input, {
+    exclude: [...values.exclude!, ...(values['exclude-file'] ? readList(values['exclude-file'], 'exclude') : [])],
+    allowlist: values['root-allowlist'] ? readList(values['root-allowlist'], 'allowlist') : undefined
+  });
+  console.log(report(p));
+  if (!values.apply) { console.log('\n쓰기 없이 끝났습니다. 실제로 가져오려면 YGGDRASIL_URL, YGGDRASIL_PAT 를 두고 --apply 를 붙이세요.'); return; }
+  const baseUrl = values.url ?? process.env.YGGDRASIL_URL; const token = process.env.YGGDRASIL_PAT;
+  if (!baseUrl || !URL.canParse(baseUrl) || !token) throw new Error('--apply 에는 YGGDRASIL_URL(또는 --url)과 YGGDRASIL_PAT 환경 변수가 필요합니다. 토큰은 인자로 받지 않습니다.');
+  const url = new URL(baseUrl);
+  if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error('토큰 보호를 위해 localhost 밖은 https 만 허용합니다.');
+  const stateDir = values['state-dir'] ?? join(homedir(), '.yggdrasil', 'notion-import', sha(`${p.root}\n${url.origin}`).slice(0, 12));
+  console.log(`\n매핑·로그: ${stateDir}`);
+  const result = await apply(p, { baseUrl, token, stateDir, log: (line) => console.log(line) })
+    .catch((error: Error) => { throw new Error(`${error.message}\n같은 명령을 다시 실행하면 이어서 진행합니다.`); });
+  console.log(`루트 문서: #document-${result.rootId} (공유 꺼짐)`);
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  main().catch((error: Error) => { console.error(`중단: ${error.message}`); process.exit(1); });
+}

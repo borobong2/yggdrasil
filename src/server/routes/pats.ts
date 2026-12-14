@@ -1,9 +1,19 @@
-import type { Context, Hono } from 'hono';
+import type { Context, Hono, MiddlewareHandler } from 'hono';
 import { type AppEnv, ownerAuth } from '../auth.js';
-import { issuePat, listPats, revokePat } from '../pats.js';
+import { authenticatePat, issuePat, listPats, revokePat } from '../pats.js';
 import { NotFoundError } from '../work.js';
 
 type AppContext = Context<AppEnv>;
+
+/** A session, or a PAT acting as its owner: for routes that scripts call (repo registration, document import). */
+export const ownerOrPat: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const token = c.req.header('authorization')?.match(/^Bearer (ygpat_.+)$/)?.[1];
+  if (!token) return ownerAuth(c, next);
+  const owner = await authenticatePat(token);
+  if (!owner) return c.json({ error: 'Unauthorized' }, 401);
+  c.set('user', owner);
+  await next();
+};
 
 export function registerPatRoutes(app: Hono<AppEnv>): void {
   app.use('/api/pats/*', ownerAuth);

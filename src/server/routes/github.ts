@@ -1,21 +1,12 @@
-import type { Context, Hono, MiddlewareHandler } from 'hono';
-import { type AppEnv, ownerAuth } from '../auth.js';
+import type { Context, Hono } from 'hono';
+import type { AppEnv } from '../auth.js';
 import { BlockedRepoError, connectRepo, disconnectRepo, handleGitHubEvent, InvalidRepoError, listRepos, verifySignature } from '../github.js';
-import { authenticatePat } from '../pats.js';
+import { ownerOrPat } from './pats.js';
 import { NotFoundError } from '../work.js';
 
 type AppContext = Context<AppEnv>;
 
 // Repo management also accepts a PAT so scripts/connect-repo.sh can register a repo without a browser session.
-const ownerOrPat: MiddlewareHandler<AppEnv> = async (c, next) => {
-  const token = c.req.header('authorization')?.match(/^Bearer (ygpat_.+)$/)?.[1];
-  if (!token) return ownerAuth(c, next);
-  const owner = await authenticatePat(token);
-  if (!owner) return c.json({ error: 'Unauthorized' }, 401);
-  c.set('user', owner);
-  await next();
-};
-
 export function registerGitHubRoutes(app: Hono<AppEnv>): void {
   app.use('/api/github/repos', ownerOrPat);
   app.use('/api/github/repos/*', ownerOrPat);
