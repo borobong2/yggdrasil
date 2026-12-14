@@ -105,11 +105,11 @@ describe('YG-127 Notion DB import: plan', () => {
       expect([...db.uploads.keys()].map((k) => k.replace(/\n.*\//, ' ')).sort()).toEqual([
         `page:${rowId(40)} 기록-40-0.png`, `page:${rowId(40)} 기록-40-1.png`, `page:${rowId(43)} 기록-43-0.png`, `page:${rowId(43)} 기록-43-1.png`, `page:${rowId(43)} 기록-43-2.png`
       ]);
-      // Under the allowlist the two suffix folders cannot be judged: never listed, only the linked files opened alone;
-      // the MP4s are never touched in any mode past the listing a kept folder gets.
-      expect(d.units).toBe(allowlist ? 2 : 0);
-      if (allowlist) expect(seen.filter(([kind, rel]) => kind === 'list' && / [a-z0-9]{9}$/.test(rel))).toEqual([]);
-      expect(seen.filter(([kind, rel]) => kind === 'read' && rel.endsWith('.mp4'))).toEqual([]);
+      // The four folders inside the database's folder (two suffixed, two named like a row) are never listed, with or
+      // without an allowlist: only the linked PNGs are opened, alone; the MP4s are never touched at all.
+      expect(d.units).toBe(4);
+      expect(seen.filter(([, rel]) => rel.startsWith(`${DIR}/`) && rel.slice(DIR.length + 1).includes('/') && !/\.png$/.test(rel))).toEqual([]);
+      expect(seen.filter(([, rel]) => rel.endsWith('.mp4'))).toEqual([]);
       const text = report(d);
       expect(text).toContain('행 페이지 연결 44 (원본 id 0, 제목+속성 44)');
       expect(text).toContain('행이 아닌 페이지(템플릿 등) 1');
@@ -326,7 +326,7 @@ describe('YG-127 Notion DB import: attachments by link (rule R)', () => {
   it('opens a shared folder of the same-title rows by link only, each file on its own row', async () => {
     shareFolder();
     const { result: [p, d], seen } = traced(() => { const p = plan(input, { allowlist: [ROOT] }); return [p, planDatabases(p)] as const; });
-    expect(p.undecidable).toBe(0); expect(d.units).toBe(1); expect(d.blocked).toBe(0);
+    expect(p.undecidable).toBe(0); expect(d.units).toBe(3); expect(d.blocked).toBe(0);
     expect(seen.filter(([kind, rel]) => kind === 'list' && rel === `${DIR}/${SAME}`)).toEqual([]);
     const me = await owner();
     await importAll(p, d, me.token);
@@ -334,6 +334,25 @@ describe('YG-127 Notion DB import: attachments by link (rule R)', () => {
     const owners = new Map(s.files.map((f) => [Buffer.from(objects.get(f.path)!).toString('latin1').slice(8), s.byId.get(f.document_id)!.body.match(/^행 (\d+) /)![1]]));
     expect(Object.fromEntries(owners)).toEqual({ 'synthetic png 40-0': '40', 'synthetic png 40-1': '40', 'synthetic png 43-0': '43', 'synthetic png 43-1': '43', 'synthetic png 43-2': '43' });
     p.cleanup();
+  });
+
+  it('never lists a folder named like a unique row, nor its unlinked files: only what the row links, folder or zip', () => {
+    // "인증 흐름/" bears the name of one row page only; a name still decides nothing inside a database's folder.
+    const folder = join(input, DIR, '인증 흐름');
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('synthetic png 5-1')]);
+    writeFileSync(join(folder, '기록-5-1.png'), png); writeFileSync(join(folder, '형제.png'), png); writeFileSync(join(folder, '형제.md'), '# 형제\n');
+    const page = join(input, DIR, `인증 흐름 ${rowId(5)}.md`);
+    writeFileSync(page, `${readFileSync(page, 'utf8')}\n![b](${encodeURIComponent('인증 흐름')}/${encodeURIComponent('기록-5-1.png')})\n`);
+    const zipped = join(work, 'zipped'); pack(input, zipped);
+    for (const source of [input, zipped]) for (const allowlist of [[ROOT], undefined]) {
+      const { result: [p, d], seen } = traced(() => { const p = plan(source, { allowlist }); return [p, planDatabases(p)] as const; });
+      expect(p.undecidable, source).toBe(0); expect(d.blocked, source).toBe(0);
+      const inFolder = seen.filter(([, rel]) => rel.startsWith(`${DIR}/인증 흐름/`) || rel === `${DIR}/인증 흐름`);
+      expect(inFolder.filter(([kind, rel]) => kind === 'list' || !rel.endsWith('/기록-5-1.png')), `${source} ${allowlist}`).toEqual([]);
+      expect(inFolder.length, source).toBeGreaterThan(0);
+      expect([...d.dbs[0]!.uploads.keys()].filter((k) => k.includes('인증 흐름')), source).toEqual([`page:${rowId(5)}\n${DIR}/인증 흐름/기록-5-1.png`]);
+      p.cleanup();
+    }
   });
 
   it('blocks, and opens nothing, when one page of a shared folder is excluded', () => {
@@ -363,7 +382,7 @@ describe('YG-127 Notion DB import: attachments by link (rule R)', () => {
     const rand = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
     const pick = <T>(items: T[]) => items[Math.floor(rand() * items.length)]!;
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
-    const coverage = { unitReads: 0, blocked: 0, uploads: 0, zips: 0, shared: 0, excludedRows: 0 };
+    const coverage = { unitReads: 0, blocked: 0, uploads: 0, zips: 0, shared: 0, excludedRows: 0, uniqueNamed: 0 };
     for (let round = 0; round < 50; round++) {
       let serial = 0; const hex = () => (++serial).toString(16).padStart(8, '0') + (round + 1).toString(16).padStart(24, 'a');
       const [rid, sid, did] = [hex(), hex(), hex()];
@@ -408,7 +427,8 @@ describe('YG-127 Notion DB import: attachments by link (rule R)', () => {
       const mates = (r: Row) => rows.filter((o) => o.title === r.title);
       const candidates = (r: Row) => (r.kind === 'titled' ? mates(r) : r.kind === 'old' ? [r] : []);
       const folderOut = (r: Row) => candidates(r).some(isExcludedRow);
-      const isUnit = (r: Row) => withAllowlist && !folderOut(r) && (r.kind === 'suffix' || r.kind === 'titled' && mates(r).length > 1);
+      // Every folder inside the database's folder is a unit, whatever its name and with or without an allowlist.
+      const isUnit = (r: Row) => !folderOut(r);
       const bound = rows.filter((r) => !isExcludedRow(r) && !mates(r).some(isExcludedRow));
       const rowOfFolder = (dir: string) => rows.find((r) => `${D}/${r.folder}` === dir);
       const kept = (rel: string) => {
@@ -446,6 +466,7 @@ describe('YG-127 Notion DB import: attachments by link (rule R)', () => {
       if (Object.keys(blocked).length) coverage.blocked++;
       if (zipped) coverage.zips++;
       if (rows.some((r) => r.kind === 'titled' && mates(r).length > 1)) coverage.shared++;
+      if (rows.some((r) => r.kind !== 'suffix' && mates(r).length === 1 && r.own.some((f) => f.endsWith('.png')))) coverage.uniqueNamed++;
       p.cleanup();
     }
     for (const [what, n] of Object.entries(coverage)) expect(n, what).toBeGreaterThan(0);

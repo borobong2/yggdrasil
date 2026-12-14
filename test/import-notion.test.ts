@@ -470,12 +470,16 @@ describe('YG-115 Notion import: nested zips', () => {
     p.cleanup();
   });
 
-  it('counts a database inside another database\'s row as one more database', () => {
+  it('never lists a folder inside a database\'s folder, even one holding another database: it is left to row links', () => {
     const row = join(input, SUB_DIR, `회의록 DB 2a2b3c4d5e6f40718293a4b5c6d7e8f2`, `첫 회의 3a2b3c4d5e6f40718293a4b5c6d7e8f3`);
     writeFileSync(join(row, `할 일 db2b3c4d5e6f40718293a4b5c6d7e8f9.csv`), '이름\n하나\n둘\n');
-    const p = plan(input, { exclude: [OTHER] });
-    expect(p.deferred).toEqual({ dbs: 2, rows: 5 });
-    expect(report(p)).toContain('DB 2개·행 5개');
+    const seen: string[] = []; ioTrace.log = (_kind, rel) => seen.push(rel);
+    let p: ReturnType<typeof plan>;
+    try { p = plan(input, { exclude: [OTHER] }); } finally { ioTrace.log = null; }
+    expect(p.deferred).toEqual({ dbs: 1, rows: 3 });
+    expect(p.undecidable).toBe(0);
+    expect(report(p)).toContain('DB 첨부 폴더 1');
+    expect(seen.filter((rel) => rel.includes('첫 회의 3a2b3c4d5e6f40718293a4b5c6d7e8f3/'))).toEqual([]);
   });
 
   it('removes only its own temp dirs: two plans side by side keep each other\'s files', () => {

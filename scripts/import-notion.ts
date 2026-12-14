@@ -95,8 +95,10 @@ export class NameIndex {
  *   never count. An id-less folder takes the id of the one page of its name beside it ("Title <id>.md"); with no such
  *   page or with several it cannot be judged ('판정 불가': left out, counted, --apply refused); a database's CSV and
  *   _all.csv with one id are one page. An id-less page, and any other file or zip in the top-level page's place, is
- *   left out. Inside a database's folder, such a folder is never listed: the database migration opens only the files
- *   its rows link to, one by one (planOnce's `linked`).
+ *   left out.
+ * - Any folder right inside a database's folder (rows' attachments) is never listed, with or without an allowlist: it
+ *   is '판정 불가' there, and the database migration opens only the files its rows link to, one by one (planOnce's
+ *   `linked`). Its name never decides anything.
  */
 export function judgePath(rel: string, names: NameIndex, rules: Set<string>, allowed?: Set<string>): Verdict {
   const isDir = rel.endsWith('/');
@@ -110,6 +112,12 @@ export function judgePath(rel: string, names: NameIndex, rules: Set<string>, all
   // A database's "Title <id>.csv" and "Title <id>_all.csv" are one page: counted once, by the name they share.
   const pagesFor = (k: number) => [...new Set([...names.in(dirOf(k))].filter((n) => PAGE_FILE.test(n) && titleOf(n.replace(PAGE_FILE, '')) === titleOf(parts[k]!)).map((n) => n.replace(PAGE_FILE, '')))];
   const pageId = (name: string) => name.replace(PAGE_FILE, '').match(HASH)?.[1]?.toLowerCase();
+  // A database's folder has its CSV beside it: "Title <id>/" by "Title <id>.csv", or an id-less "Title/" by
+  // "Title <id>.csv". A folder right inside one (a row's attachments) is never listed, whatever its name: the
+  // database import opens only the files its rows link to (see isDbUnit/linked in planOnce).
+  const isDbFolder = (k: number) => [...names.in(dirOf(k))].some((n) => /\.csv$/i.test(n)
+    && (n.replace(PAGE_FILE, '') === parts[k] || !HASH.test(parts[k]!) && titleOf(n.replace(PAGE_FILE, '')) === titleOf(parts[k]!)));
+  const attachments = parts.findIndex((_, k) => k >= 1 && !isLeaf(k) && isDbFolder(k - 1));
   for (let k = 0; k <= last; k++) {
     if (isLeaf(k) && !PAGE_FILE.test(parts[k]!)) break; // a file's own name is not a page
     const own = base(k).match(HASH)?.[1]?.toLowerCase();
@@ -117,7 +125,7 @@ export function judgePath(rel: string, names: NameIndex, rules: Set<string>, all
     const ids = own ? [own] : isLeaf(k) ? [] : pagesFor(k).map(pageId).filter((id): id is string => !!id);
     if (ids.some((id) => rules.has(id)) || rules.has(titleOf(base(k)))) return { why: '제외 규칙', unit: unit(k) };
   }
-  if (!allowed) return null;
+  if (!allowed) return attachments > 0 ? { why: '판정 불가', unit: unit(attachments) } : null;
   // A folder's own id, or the one it takes from its page: an id, null for an id-less page, or 'unsure'.
   const folderId = (k: number): string | null | 'unsure' => {
     const own = parts[k]!.match(HASH)?.[1]?.toLowerCase();
@@ -135,6 +143,7 @@ export function judgePath(rel: string, names: NameIndex, rules: Set<string>, all
   // Below the top-level page: every id-less folder must still belong to exactly one page, and not to an id-less one.
   for (let k = top + 1; k <= last; k++) {
     if (isLeaf(k)) break;
+    if (k === attachments) return { why: '판정 불가', unit: unit(k) };
     const id = folderId(k);
     if (id === 'unsure') return { why: '판정 불가', unit: unit(k) };
     if (id === null) return { why: 'allowlist 밖', unit: unit(k) };
