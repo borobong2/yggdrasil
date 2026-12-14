@@ -7,6 +7,7 @@ import { crc32, deflateRawSync } from 'node:zlib';
 import { Pool } from 'pg';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apply, cleanTitle, parseCsv, plan, readList, report, ROOT_TITLE } from '../scripts/import-notion.js';
+import { matchRows } from '../scripts/notion-rows.js';
 import { createApp } from '../src/server/app.js';
 import { issuePat } from '../src/server/pats.js';
 import type { FileStorage } from '../src/server/storage.js';
@@ -408,48 +409,77 @@ describe('YG-115 Notion import: nested zips', () => {
     expect(results[1]).toEqual(results[0]);
   });
 
-  it('writes no CSV row it cannot tie to one page for sure, from folders or a part zip alike', async () => {
-    const id = (n: number) => `${n}c2b3c4d5e6f40718293a4b5c6d7e8f${n}`;
-    const db = `${P}/행 DB ${id(9)}`;
-    const files: { name: string; data: string }[] = [
-      { name: `${db}.csv`, data: '이름,속성\nRow/Alpha,EXCL-PROP-1\n허용 행,ALLOW-PROP\nRow Alpha,MISMATCH-PROP\n같은 이름,EXCL-PROP-2\n같은 이름,DUP-PROP\nCSV만 있는 행,CSVONLY-PROP\n' },
-      // Notion dropped "/" from the file name; the heading keeps it. Excluded by id.
-      { name: `${db}/RowAlpha ${id(1)}.md`, data: '# Row/Alpha\n\nEXCL-BODY-1\n' },
-      { name: `${db}/허용 행 ${id(2)}.md`, data: '# 허용 행\n\nALLOW-BODY\n' },
-      // File name and heading disagree.
-      { name: `${db}/Row ${id(3)}.md`, data: '# Row Alpha\n\nMISMATCH-BODY\n' },
-      // Two rows, two pages, one title: the excluded one and an allowed one, in opposite orders.
-      { name: `${db}/같은 이름 ${id(5)}.md`, data: '# 같은 이름\n\nDUP-BODY\n' },
-      { name: `${db}/같은 이름 ${id(4)}.md`, data: '# 같은 이름\n\nEXCL-BODY-2\n' }
-    ];
+  it('ties CSV rows to pages by title and every property, never by ids in cells, from folders or a part zip alike', async () => {
+    const id = (n: number) => n.toString(16).padStart(32, 'c');
+    const url = (title: string, n: number) => `https://www.notion.so/${title}-${id(n)}`;
+    const db = `${P}/행 DB ${id(999)}`;
+    const files: { name: string; data: string }[] = [];
+    const csv = ['이름,날짜,상태,Link'];
+    const row = (title: string, file: string, n: number, date: string, state: string, link: string, body: string, page = true) => {
+      csv.push([title, date, state, link].join(','));
+      if (page) files.push({ name: `${db}/${file} ${id(n)}.md`, data: `# ${title}\n\n날짜: ${date}\n상태: ${state}\nLink: ${link}\n\n${body}\n` });
+    };
+    // Relation cells crossing an excluded and an allowed row: Alpha (excluded) points at Beta, Beta at Alpha.
+    row('Alpha', 'Alpha', 1, '2026-01-01', 'EXCL-STATE', url('Beta', 2), 'ALPHA-BODY');
+    row('Beta', 'Beta', 2, '2026-01-02', '진행', url('Alpha', 1), 'BETA-BODY');
+    // 20 unique rows, each relating to both neighbours.
+    for (let k = 0; k < 20; k++) row(`고유 ${k}`, `고유 ${k}`, 100 + k, `2026-02-${String(k + 1).padStart(2, '0')}`, '완료', `${url(`고유 ${(k + 19) % 20}`, 100 + (k + 19) % 20)} ${url(`고유 ${(k + 1) % 20}`, 100 + (k + 1) % 20)}`, `UNIQUE-BODY-${k}`);
+    // Four rows with one title, told apart by date and state; their files sort in another order than the CSV.
+    for (const [k, n] of [[0, 204], [1, 202], [2, 203], [3, 201]] as const) row('같은 이름', '같은 이름', n, `2026-03-0${k + 1}`, `S${k}`, '', `SAME-BODY-${k}`);
+    // Two rows a page cannot tell apart: both are ambiguous.
+    row('쌍둥이', '쌍둥이', 301, '2026-04-01', '같음', '', 'TWIN-BODY-1');
+    row('쌍둥이', '쌍둥이', 302, '2026-04-01', '같음', '', 'TWIN-BODY-2');
+    // A page whose properties differ from its row: ambiguous.
+    row('어긋남', '어긋남', 401, '2026-05-01', '진행', '', 'DRIFT-BODY');
+    files.at(-1)!.data = files.at(-1)!.data.replace('상태: 진행', '상태: 완료');
+    row('CSV만 있는 행', '', 0, '2026-06-01', 'CSVONLY-STATE', '', '', false);
+    files.unshift({ name: `${db}.csv`, data: csv.join('\n') + '\n' });
     const flat = join(work, 'rows-flat'); const packed = join(work, 'rows-packed');
     for (const f of files) { mkdirSync(join(flat, f.name, '..'), { recursive: true }); writeFileSync(join(flat, f.name), f.data); }
     mkdirSync(packed); writeFileSync(join(packed, 'Part-1.zip'), zip(files));
     const shapes = [];
     for (const source of [flat, packed]) {
-      const p = plan(source, { exclude: [id(1), id(4)] });
-      // Row/Alpha (excluded page), Row Alpha (name ≠ heading), both 같은 이름 rows.
-      expect(p.ambiguousRows).toBe(4);
+      const p = plan(source, { exclude: [id(1)] });
+      expect(p.ambiguousRows).toBe(4); // Alpha, both 쌍둥이, 어긋남
       expect(report(p)).toContain('모호한 DB 행 4');
-      expect(report(p)).not.toMatch(/Row|같은 이름|CSV만|PROP|BODY/);
+      expect(report(p)).not.toMatch(/Alpha|쌍둥이|어긋남|BODY|STATE/);
       const me = await owner();
       await expect(run(p, me.token, join(work, `rows-refused-${shapes.length}`))).rejects.toThrow('4개');
       expect(await documentsOf(me.id)).toEqual([]);
       await apply(p, { baseUrl: 'http://localhost', token: me.token, stateDir: join(work, `rows-${shapes.length}`), fetch: viaApp, dropAmbiguousRows: true });
       p.cleanup();
       const docs = await documentsOf(me.id);
-      const all = docs.map((d) => `${d.title}\n${d.body}`).join('\n');
-      expect(all).not.toMatch(/EXCL|MISMATCH|DUP|Row|같은 이름/);
-      expect(docs.find((d) => d.title === '행 DB')!.body).toContain('| ALLOW-PROP |');
-      expect(docs.find((d) => d.title === '허용 행')!.body).toContain('ALLOW-BODY');
-      expect(docs.find((d) => d.title === 'CSV만 있는 행')!.body).toContain('CSVONLY-PROP');
-      expect(docs.map((d) => d.title).sort()).toEqual(['Notion 이관', 'Private & Shared', '행 DB', '허용 행', 'CSV만 있는 행'].sort());
+      const text = docs.map((d) => `${d.title}\n${d.body}`).join('\n');
+      expect(text).not.toMatch(/ALPHA-BODY|EXCL-STATE|TWIN|DRIFT|2026-01-01|2026-04-01|2026-05-01/);
+      const table = docs.find((d) => d.title === '행 DB')!.body;
+      const line = (title: string, rest: string) => table.split('\n').find((l) => l.startsWith(`| [${title}](#document-`) && l.endsWith(rest));
+      expect(line('Beta', `| 2026-01-02 | 진행 | ${url('Alpha', 1)} |`)).toBeTruthy();
+      for (let k = 0; k < 20; k++) expect(docs.find((d) => d.title === `고유 ${k}`)!.body).toContain(`UNIQUE-BODY-${k}`);
+      // Each same-titled row links to the page holding its own date and state.
+      for (let k = 0; k < 4; k++) {
+        const target = line('같은 이름', `| 2026-03-0${k + 1} | S${k} |  |`)!.match(/#document-([^)]+)/)![1];
+        expect(docs.find((d) => d.id === target)!.body).toContain(`SAME-BODY-${k}`);
+      }
+      expect(docs.find((d) => d.title === 'CSV만 있는 행')!.body).toContain('CSVONLY-STATE');
+      expect(docs.filter((d) => d.title !== 'Notion 이관' && d.title !== P && d.title !== '행 DB').length).toBe(1 + 20 + 4 + 1);
       shapes.push(await shape(me.id));
     }
     expect(shapes[1]).toEqual(shapes[0]);
-    // An excluded page no CSV row names (Notion shortened its name) could be the CSV-only row: that row is held back too.
-    writeFileSync(join(flat, `${db}/전혀 다른 이름 ${id(6)}.md`), '# 전혀 다른 이름\n');
-    expect(plan(flat, { exclude: [id(1), id(4), id(6)] }).ambiguousRows).toBe(5);
+  });
+
+  it('matchRows: a page ties to a row only on its title and every property', () => {
+    const header = ['이름', '상태'];
+    const page = (fileTitle: string, text?: string, excluded = false) => ({ fileTitle, text, excluded });
+    expect(matchRows(header, [['A', '1'], ['A', '2']], [page('A', '# A\n\n상태: 2\n'), page('A', '# A\n\n상태: 1\n')]).map((m) => m.page)).toEqual([1, 0]);
+    // Notion drops "/" from file names; the heading keeps it.
+    expect(matchRows(header, [['A/B', '1']], [page('AB', '# A/B\n\n상태: 1\n')])[0]!.page).toBe(0);
+    // A missing property line equals an empty cell only.
+    expect(matchRows(header, [['A', '']], [page('A', '# A\n\nbody: not a column\n')])[0]!.page).toBe(0);
+    expect(matchRows(header, [['A', '1']], [page('A', '# A\n\nbody\n')])[0]!.ambiguous).toBe(true);
+    // An excluded (unread) candidate makes the row ambiguous; one no row names holds back rows without a page.
+    expect(matchRows(header, [['A', '1']], [page('A', undefined, true)])[0]).toMatchObject({ ambiguous: true, candidates: [0] });
+    expect(matchRows(header, [['C', '1']], [page('Z', undefined, true)])[0]!.ambiguous).toBe(true);
+    expect(matchRows(header, [['C', '1']], [page('Z', '# Z\n')])[0]).toEqual({ candidates: [], ambiguous: false });
   });
 
   it('counts excluded roots the same whether they come as folders or inside a part zip', () => {

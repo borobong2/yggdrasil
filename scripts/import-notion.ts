@@ -17,6 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { crc32, inflateRawSync } from 'node:zlib';
 import { isAllowedFile, MAX_FILE_BYTES } from '../src/server/storage.js';
+import { matchRows } from './notion-rows.js';
 
 export const ROOT_TITLE = 'Notion 이관';
 const UNTITLED = '제목 없음';
@@ -233,34 +234,20 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
     // Ids are shown masked: the list is the user's own and may be pasted into chats or tickets.
     allowlist = { matched: [...allowed].filter((id) => found.has(id)).length, unmatched: [...allowed].filter((id) => !found.has(id)).map((id) => `${id.slice(0, 4)}…`) };
   }
-  // CSV rows to row pages, once exclusion is known, failing closed. A row is paired by a Notion id in its cells, or by
-  // title only when exactly one page fits, its file name and heading agree, no other row shares the title, and the page
-  // is not excluded. Anything less certain makes the row ambiguous: it is written nowhere (no table line, no page, no
-  // files), only counted, and --apply needs --drop-ambiguous-rows to go on without it.
+  // CSV rows to row pages, once exclusion is known, failing closed (see notion-rows.ts). An ambiguous row is written
+  // nowhere (no table line, no page, no files), only counted, and --apply needs --drop-ambiguous-rows to go on.
   let ambiguousRows = 0;
   for (const db of all.filter((n) => n.csv?.abs && !excluded.has(n))) {
     const [header = [], ...rows] = parseCsv(readFileSync(db.csv!.abs, 'utf8'));
     const live = rows.filter((r) => r.some(Boolean));
     const pages = db.children.filter((c) => c.kind === 'page');
-    const keysOf = (c: Node) => new Set([rowKey(c.fileTitle ?? c.rawTitle), ...c.md?.abs ? [rowKey(c.rawTitle)] : []]);
-    const csvCount = new Map<string, number>();
-    for (const cells of live) csvCount.set(rowKey(cells[0] ?? ''), (csvCount.get(rowKey(cells[0] ?? '')) ?? 0) + 1);
-    const resolved = live.map((cells) => {
-      const ids = new Set((cells.join(' ').match(/[0-9a-f]{32}/gi) ?? []).map((id) => id.toLowerCase()));
-      const byId = pages.filter((c) => c.hash && ids.has(c.hash));
-      if (byId.length) return { cells, page: byId.length === 1 ? byId[0] : undefined, candidates: byId, sure: byId.length === 1 };
-      const key = rowKey(cells[0] ?? '');
-      const candidates = pages.filter((c) => keysOf(c).has(key));
-      const page = candidates[0];
-      return { cells, page, candidates, sure: !page || candidates.length === 1 && csvCount.get(key) === 1 && keysOf(page).size === 1 && !excluded.has(page) };
-    });
-    // An excluded row page that no row even names as a candidate could be any CSV-only row.
-    const paired = new Set(resolved.flatMap((r) => r.candidates));
-    const loose = pages.some((c) => excluded.has(c) && !paired.has(c));
+    // Excluded pages stay unread here, as they are inside a zip, so both give the same pairs.
+    const matches = matchRows(header, live, pages.map((c) => ({ fileTitle: c.fileTitle ?? c.rawTitle, excluded: excluded.has(c), text: !excluded.has(c) && c.md?.abs ? readFileSync(c.md.abs, 'utf8') : undefined })));
     db.rows = [];
-    resolved.forEach(({ cells, page, candidates, sure }, i) => {
-      if (sure && page) { db.rows!.push([cells, page]); return; }
-      if (sure && !loose) {
+    matches.forEach(({ page, candidates, ambiguous }, i) => {
+      const cells = live[i]!;
+      if (page !== undefined) { db.rows!.push([cells, pages[page]!]); return; }
+      if (!ambiguous) {
         const title = cleanTitle(cells[0] ?? '');
         const row: Node = { key: `${db.key}#row-${i + 1}`, kind: 'row', title, rawTitle: cells[0] ?? '', dir: db.dir, children: [], parent: db, row: header.map((h, j) => [h, cells[j] ?? '']) };
         checkTitle(row); db.children.push(row); all.push(row); db.rows!.push([cells, row]);
@@ -268,7 +255,8 @@ function planOnce(input: string, options: Filters, overlays: { abs: string; rel:
         return;
       }
       ambiguousRows++;
-      for (const c of candidates) if (!excluded.has(c)) exclude(c, '모호한 DB 행');
+      // Its candidate pages go too, except those another row is surely tied to.
+      for (const c of candidates) if (!excluded.has(pages[c]!) && !matches.some((m) => m.page === c)) exclude(pages[c]!, '모호한 DB 행');
     });
   }
   // A folder left with nothing to import is not created either.
@@ -380,8 +368,6 @@ export type Plan = ReturnType<typeof plan>;
 const count = (n: Node): number => 1 + n.children.reduce((sum, c) => sum + count(c), 0);
 
 /** CSV rows become child pages: a row's own exported page when its title matches one, otherwise a page of its properties. */
-// Notion drops these characters from file names, so a page known only by its file name still matches its CSV row.
-const rowKey = (title: string) => cleanTitle(title).replace(/[/\\:*?"<>|]/g, '').replace(/\s+/g, ' ').trim();
 
 
 function table(db: Node, id: (n: Node) => string | null): string {
