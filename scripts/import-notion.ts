@@ -422,12 +422,13 @@ export async function apply(p: Plan, options: { baseUrl: string; token: string; 
 }
 
 /** Extracts each zip inside the export next to itself, after refusing entries that would land outside it or are symlinks. */
-export function unzipNested(input: string, log: (line: string) => void = console.log) {
+/** Zips under excluded pages are left alone, and nothing printed names a zip with a full Notion id. */
+export function unzipNested(input: string, filters: Parameters<typeof plan>[1] = {}, log: (line: string) => void = console.log) {
   for (let round = 0; round < 5; round++) {
-    const { zips } = walk(input);
-    const todo = zips.filter((z) => !existsSync(z.abs.slice(0, -4)));
+    const todo = plan(input, filters).zips;
     if (!todo.length) return;
-    for (const zip of todo) {
+    for (const { abs, rel: path } of todo) {
+      const zip = { abs, rel: maskIds(path) };
       const run = (args: string[]) => {
         const result = spawnSync('unzip', args, { encoding: 'utf8', maxBuffer: 1 << 28 });
         if (result.status !== 0) throw new Error(`unzip 실패: ${zip.rel}${result.error ? ' (unzip 명령을 찾을 수 없음)' : ''}`);
@@ -469,11 +470,12 @@ async function main() {
   const input = positionals[0];
   // Extracting writes into the export folder, so it is its own step: never part of a dry-run or an import.
   if (!input || positionals.length > 1 || [values.apply, values['dry-run'], values['unzip-nested']].filter(Boolean).length > 1) throw new Error('사용법: tsx scripts/import-notion.ts <export 폴더> [--apply] [--exclude <제목|id>] [--exclude-file f] [--root-allowlist f] [--state-dir d] [--new-root] [--unzip-nested]  (--dry-run, --apply, --unzip-nested 는 함께 쓸 수 없음)');
-  if (values['unzip-nested']) { unzipNested(input); console.log('중첩 zip을 입력 폴더 안에 풀었습니다(문서 쓰기 없음). 이제 dry-run 으로 다시 확인하세요.'); return; }
-  const p = plan(input, {
+  const filters = {
     exclude: [...values.exclude!, ...(values['exclude-file'] ? readList(values['exclude-file'], 'exclude') : [])],
     allowlist: values['root-allowlist'] ? readList(values['root-allowlist'], 'allowlist') : undefined
-  });
+  };
+  if (values['unzip-nested']) { unzipNested(input, filters); console.log('중첩 zip을 입력 폴더 안에 풀었습니다(문서 쓰기 없음, 제외 대상 아래 zip은 건드리지 않음). 이제 dry-run 으로 다시 확인하세요.'); return; }
+  const p = plan(input, filters);
   console.log(report(p));
   if (!values.apply) { console.log('\n쓰기 없이 끝났습니다. 실제로 가져오려면 YGGDRASIL_URL, YGGDRASIL_PAT 를 두고 --apply 를 붙이세요.'); return; }
   const baseUrl = values.url ?? process.env.YGGDRASIL_URL; const token = process.env.YGGDRASIL_PAT;

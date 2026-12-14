@@ -290,7 +290,7 @@ describe('YG-115 Notion import: nested zips', () => {
     const before = plan(input, { exclude: [OTHER] });
     expect(report(before)).toContain('풀지 않은 중첩 zip 1 (--apply 불가');
     await expect(run(before, 'unused')).rejects.toThrow('--unzip-nested');
-    unzipNested(input, () => {});
+    unzipNested(input, {}, () => {});
     expect(plan(input, { exclude: [OTHER] }).docs.map((d) => d.title)).toContain('새 페이지');
   });
 
@@ -311,6 +311,22 @@ describe('YG-115 Notion import: nested zips', () => {
     expect(existsSync(join(input, 'Part-3', 'Part-3', '셋째 9b2b3c4d5e6f40718293a4b5c6d7e8f9.md'))).toBe(true);
   });
 
+  it('leaves zips under excluded pages alone and never prints their names or ids', () => {
+    const excludedZip = join(input, P, `남의 공유 페이지 ${OTHER}`, `첨부 ${OTHER}.zip`);
+    writeFileSync(excludedZip, zip([{ name: '비밀.md', data: '# 비밀\n' }]));
+    writeFileSync(join(input, `Part-4 ${HOME}.zip`), zip([{ name: 'p4/넷째 9c2b3c4d5e6f40718293a4b5c6d7e8f9.md', data: '# 넷째\n' }]));
+    for (const args of [['--root-allowlist', join(work, 'allow.txt')], ['--exclude', OTHER]]) {
+      writeFileSync(join(work, 'allow.txt'), `${HOME}\n`);
+      const before = tree(join(input, P, `남의 공유 페이지 ${OTHER}`));
+      const result = spawnSync(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'scripts/import-notion.ts', input, '--unzip-nested', ...args], { encoding: 'utf8' });
+      expect(result.status).toBe(0);
+      expect(tree(join(input, P, `남의 공유 페이지 ${OTHER}`))).toEqual(before);
+      expect(result.stdout + result.stderr).not.toMatch(new RegExp(`남의|비밀|[0-9a-f]{32}`));
+    }
+    expect(existsSync(excludedZip.slice(0, -4))).toBe(false);
+    expect(existsSync(join(input, `Part-4 ${HOME}`, 'p4'))).toBe(true);
+  });
+
   it.each([
     ['a path leaving the folder', [{ name: 'ok.md', data: 'x' }, { name: 'a/../../escape.md', data: 'x' }], '폴더 밖'],
     ['an absolute path', [{ name: '/tmp/escape.md', data: 'x' }], '폴더 밖'],
@@ -318,7 +334,7 @@ describe('YG-115 Notion import: nested zips', () => {
   ])('refuses a zip with %s and writes nothing', (_, entries, message) => {
     writeFileSync(join(input, 'Evil.zip'), zip(entries));
     const before = tree(work);
-    expect(() => unzipNested(input, () => {})).toThrow(message);
+    expect(() => unzipNested(input, {}, () => {})).toThrow(message);
     expect(tree(work)).toEqual(before);
     expect(existsSync(join(work, 'escape.md'))).toBe(false);
   });
