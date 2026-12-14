@@ -40,6 +40,7 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
   const [, setCellTick] = useState(0);
   // Rows edited or added here stay visible while the view stays as it is, even once a filter no longer holds for them.
   const touched = useRef(new Set<string>());
+  const shownView = useRef<string | null>(null);
   useEffect(() => onCellStatus(databaseId, () => setCellTick((n) => n + 1)), [databaseId]);
 
   async function reload() {
@@ -78,9 +79,11 @@ export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, open
   const shown = withUnsaved(db); // what the user last typed, saved or not
   // The saved view (or the one being saved) only decides what shows: rows, values and documents never change for it.
   const view = cleanView(localView(databaseId) ?? db.view, db.properties);
+  // A view change, from this table or any other showing the database, applies the view to every row again.
+  const viewKey = JSON.stringify(view);
+  if (shownView.current !== viewKey) { if (shownView.current !== null) touched.current.clear(); shownView.current = viewKey; }
   function setView(next: DatabaseView) {
     if (!owner) return;
-    touched.current.clear();
     void saveView(databaseId, cleanView(next, db!.properties), owner).then((saved) => { if (!saved) setError('보기 설정을 저장하지 못했습니다.'); });
   }
   const keep = new Set([...touched.current, ...unsavedCells(databaseId).map((cell) => cell.rowId), ...(openRowId ? [openRowId] : []), ...(editing ? [editing.row] : [])]);

@@ -486,3 +486,29 @@ it('keeps a row whose title edit (through the page save queue) takes it out of a
   await screen.findByRole('table', { name: '작업' });
   expect(shownRows(page.container)).toEqual([rowB]);
 });
+
+it('lets a view change from another block of the same database drop the rows this block was keeping', async () => {
+  const { db } = server();
+  db.view = { ...emptyView(), filters: [{ property: 'title', operator: 'is', value: '같은 제목' }] };
+  const { container } = render(<><DatabaseTable databaseId={dbId} headers={headers} /><DatabaseTable databaseId={dbId} headers={headers} /></>);
+  await waitFor(() => expect(screen.getAllByRole('table', { name: '작업' })).toHaveLength(2));
+  const [first, second] = [...container.querySelectorAll<HTMLElement>('[data-database]:not(table)')];
+  const rowsOf = (block: HTMLElement) => [...block.querySelectorAll('tbody tr[data-row-id]')].map((tr) => tr.getAttribute('data-row-id'));
+  fireEvent.click(within(first!).getAllByRole('button', { name: '같은 제목' })[0]!);
+  const input = within(first!).getByRole('textbox', { name: '제목' });
+  fireEvent.change(input, { target: { value: 'outside' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  await waitFor(() => expect(db.rows[0]!.title).toBe('outside'));
+  await waitFor(() => expect(rowsOf(second!)).toEqual([rowB]));
+  expect(rowsOf(first!)).toEqual([rowA, rowB]); // kept here: just edited in this block
+  fireEvent.click(within(within(second!).getByRole('toolbar', { name: '보기 설정' })).getByRole('button', { name: /^정렬/ }));
+  fireEvent.click(within(second!).getByRole('button', { name: '정렬 추가' }));
+  await waitFor(() => expect(db.view.sorts).toHaveLength(1));
+  await waitFor(() => expect(rowsOf(first!)).toEqual([rowB]));
+  expect(rowsOf(second!)).toEqual([rowB]);
+  expect(first!.querySelector('[data-outside-view]')).toBeNull();
+  cleanup(); // reload: both blocks show what they showed right after the view change
+  const again = render(<><DatabaseTable databaseId={dbId} headers={headers} /><DatabaseTable databaseId={dbId} headers={headers} /></>);
+  await waitFor(() => expect(again.container.querySelectorAll('tbody tr[data-row-id]')).toHaveLength(2));
+  expect([...again.container.querySelectorAll<HTMLElement>('[data-database]:not(table)')].map(rowsOf)).toEqual([[rowB], [rowB]]);
+});
