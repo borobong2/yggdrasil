@@ -5,11 +5,15 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { Pool } from 'pg';
 import { dropScratch, tolerateScratchDrop } from './scratch-db.js';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
+
+// Every test here runs real bash/git/curl subprocesses (2–4.5 s each on a loaded machine), close to vitest's 5 s
+// default; a slow host must not turn a correct run red.
+vi.setConfig({ testTimeout: 30_000 });
 
 // Release logic of scripts/ci/deploy-cloud-run.sh against fake gcloud/git/curl (no GCP, no network),
 // and scripts/ci/smoke.sh against the real app. Async exec: the smoke target server runs in this process.
