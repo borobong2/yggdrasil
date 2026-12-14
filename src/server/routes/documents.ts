@@ -1,12 +1,14 @@
 import type { Context, Hono } from 'hono';
-import { type AppEnv, ownerAuth } from '../auth.js';
+import type { AppEnv } from '../auth.js';
 import { archiveDocument, createDocument, DocumentValidationError, getDocument, linkIssue, listDocuments, listIssueDocuments, listIssueLinks, moveDocument, restoreDocument, shareDocument, updateDocument } from '../documents.js';
 import { NotFoundError } from '../work.js';
+import { ownerOrPat } from './pats.js';
 
 type AppContext = Context<AppEnv>;
 
 export function registerDocumentRoutes(app: Hono<AppEnv>): void {
-  app.use('/api/documents/*', ownerAuth);
+  // PATs too: scripts/import-notion.ts writes pages and files over HTTP (MCP's document tools already accept a PAT).
+  app.use('/api/documents/*', ownerOrPat);
   app.post('/api/documents', async (c) => { const body = await bodyOf(c); const title = text(body.title); const content = body.body === undefined ? '' : bodyText(body.body); const parentId = body.parentId === undefined ? null : optionalUuid(body.parentId); const iconValue = body.icon === undefined ? null : icon(body.icon); const format = body.format === undefined ? 'markdown' : documentFormat(body.format); return !title || content === null || parentId === undefined || iconValue === undefined || format === undefined ? c.json({ error: 'Invalid document' }, 400) : execute(c, () => createDocument(c.get('user').id, title, content, parentId, iconValue, format), 201); });
   // ?issueId=<uuid> lists the live documents linked to that todo (YG-33 TodoDetail chips).
   app.get('/api/documents', (c) => {

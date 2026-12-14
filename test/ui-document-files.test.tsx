@@ -20,7 +20,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 // Documents keep their saved bodies like the server. With `hold`, uploads answer only when `finish` is called.
 function server({ body = 'Hello', status = 201, hold = false } = {}) {
-  const base = { format: 'markdown' as const, parentId: null, position: 0, archivedAt: null, icon: null, shareToken: null, createdAt: '2026-10-01Z', updatedAt: '2026-10-01Z' };
+  const base = { format: 'markdown' as const, parentId: null, position: 0, archivedAt: null, icon: null, shareToken: null, databaseId: null, createdAt: '2026-10-01Z', updatedAt: '2026-10-01Z' };
   const saved: Document[] = [{ ...base, id, title: 'Doc A', body }, { ...base, id: 'b', title: 'Doc B', body: 'Other', position: 1 }];
   const sent: string[] = [];
   const waiting: (() => void)[] = [];

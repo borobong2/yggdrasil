@@ -4,6 +4,11 @@ import { ArrowLeft, ChevronRight, Clock, FileText, Globe, Link, MoveHorizontal, 
 import type { Document, DocumentFormat, Issue } from '../contracts/items.js';
 import { BlockEditor } from './BlockEditor.js';
 import { HtmlDocument } from './HtmlDocument.js';
+import { RowDrawer } from './RowDrawer.js';
+import { RowProperties } from './RowProperties.js';
+import { onCellStatus, retryUnsaved, unsavedCells, updateRowValue } from './database-api.js';
+import type { PropertyValue } from '../contracts/databases.js';
+import type { DatabaseContext } from './BlockEditor.js';
 import { statusLabels } from './format.js';
 import { FileToken, reportUpload, startUpload, useUploadFailure } from './files.js';
 
@@ -19,7 +24,11 @@ const emojis = ['📄', '📝', '📌', '💡', '🎯', '🚀', '🧭', '🗂️
 const statusText: Record<Status, string> = { idle: '', dirty: '저장 대기…', saving: '저장 중…', saved: '저장됨', error: '저장 실패 · 다시 시도' };
 const expandedKey = 'yggdrasil-docs-expanded';
 const wideKey = 'yggdrasil-docs-wide';
-const hashId = () => location.hash.match(/^#document-([0-9a-f-]{36})$/)?.[1] ?? null;
+// `#document-<page>` opens a page; `/row-<id>` adds one of its database rows in the side panel.
+const route = () => location.hash.match(/^#document-([0-9a-f-]{36})(?:\/row-([0-9a-f-]{36}))?$/);
+const hashId = () => route()?.[1] ?? null;
+const hashRow = () => route()?.[2] ?? null;
+const hashFor = (id: string | null, row: string | null = null) => id ? `#document-${id}${row ? `/row-${row}` : ''}` : '#/documents';
 
 export function DocumentsWorkspace({ token }: Props) {
   const [showVisuals, setShowVisuals] = useState(visualRoute);
@@ -27,6 +36,14 @@ export function DocumentsWorkspace({ token }: Props) {
   const [trash, setTrash] = useState<Document[] | null>(null);
   const [issues, setIssues] = useState<Issue[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(hashId);
+  const [rowId, setRowId] = useState<string | null>(hashRow);
+  const [full, setFull] = useState(false);
+  const rowSeq = useRef(0); // the latest row request wins; an older one finishing late does nothing
+  const rowPushed = useRef(false); // the open row added a history entry, so closing goes back over it
+  const rowTrigger = useRef<HTMLElement | null>(null);
+  const shownRow = useRef<string | null>(null);
+  const shown = useRef({ id: selectedId, row: rowId });
+  shown.current = { id: selectedId, row: rowId };
   const [links, setLinks] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(() => { try { return new Set(JSON.parse(localStorage.getItem(expandedKey) ?? '[]')); } catch { return new Set(); } });
   // YG-47: editor keeps a ~800px reading measure; 전체 폭 lets it use the whole area (remembered per browser).
@@ -41,14 +58,23 @@ export function DocumentsWorkspace({ token }: Props) {
   const [drag, setDrag] = useState<{ id: string; over?: string | null; zone?: Zone } | null>(null);
   const pending = useRef(new Map<string, SaveJob>());
   const saving = useRef<Promise<boolean> | null>(null);
+  // The open row's property edits go through the database store shared with its table; leaving waits for them.
+  const valuesOf = useRef<{ databaseId: string; rowId: string } | null>(null);
+  // The open row as its table last read it: deleted there, its failed values cannot save and must not keep the panel
+  // open (they stay in the store, shown again if it is restored). Any other failure keeps the panel open.
+  const goneRow = useRef<string | null>(null);
   const timer = useRef<number | undefined>(undefined);
   const titleInput = useRef<HTMLInputElement>(null);
+  const root = useRef<HTMLElement>(null);
+  // Property and cell inputs commit on blur. Leaving (Back, another row, closing, unload) must not skip that:
+  // blurring first puts the draft into the save queue before it is flushed.
+  const commitDraft = () => { const field = document.activeElement; if ((field instanceof HTMLInputElement || field instanceof HTMLSelectElement) && root.current?.contains(field)) field.blur(); };
   const iconPicker = useRef<HTMLDivElement>(null);
   const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
 
   const selected = documents.find((d) => d.id === selectedId) ?? null;
   const htmlSelected = selected?.format === 'html';
-  const children = (parentId: string | null) => documents.filter((d) => d.parentId === parentId);
+  const children = (parentId: string | null) => documents.filter((d) => d.parentId === parentId && !d.databaseId); // database rows live in their table
   const ancestors = (doc: Document | null): Document[] => { const chain: Document[] = []; for (let d = doc; d?.parentId;) { d = documents.find((x) => x.id === d!.parentId) ?? null; if (d) chain.unshift(d); } return chain; };
   const isInside = (id: string, ancestorId: string) => ancestors(documents.find((d) => d.id === id) ?? null).some((d) => d.id === ancestorId);
 
@@ -64,14 +90,27 @@ export function DocumentsWorkspace({ token }: Props) {
   useEffect(() => { try { localStorage.setItem(expandedKey, JSON.stringify([...expanded])); } catch { /* per-viewer convenience only */ } }, [expanded]);
   useEffect(() => {
     const onHash = async () => {
+      commitDraft();
       const target = location.hash;
+      if (!hashRow()) rowPushed.current = false;
       if (!visualRoute() && !hashId() && target !== '#/documents') return;
       // Do not reload server documents over unsaved local edits when crossing the visual view.
-      if (!await flush() || location.hash !== target) return;
+      if (!await flush()) {
+        // Back/forward already moved the URL; put it back to what is on screen, which stays open with its edits.
+        if (location.hash === target) history.replaceState(null, '', hashFor(shown.current.id, shown.current.row));
+        return;
+      }
+      if (location.hash !== target) return;
       setShowVisuals(visualRoute());
-      const id = hashId(); if (id || target === '#/documents') await open(id);
+      const id = hashId(); if (id || target === '#/documents') await open(id, hashRow());
     };
-    const onLeave = () => { for (const job of pending.current.values()) void fetch(`/api/documents/${job.id}`, { method: 'PATCH', headers: { ...headers, ...json }, body: JSON.stringify(job.changes), keepalive: true }).catch(() => {}); };
+    const onLeave = () => {
+      commitDraft();
+      const send = (path: string, body: unknown) => void fetch(path, { method: 'PATCH', headers: { ...headers, ...json }, body: JSON.stringify(body), keepalive: true }).catch(() => {});
+      for (const job of pending.current.values()) send(`/api/documents/${job.id}`, job.changes);
+      const open = valuesOf.current;
+      if (open) for (const cell of unsavedCells(open.databaseId)) if (cell.rowId === open.rowId && cell.propertyId !== 'title') send(`/api/databases/${open.databaseId}/rows/${open.rowId}`, { values: { [cell.propertyId]: cell.value } });
+    };
     window.addEventListener('hashchange', onHash); window.addEventListener('pagehide', onLeave);
     return () => { window.removeEventListener('hashchange', onHash); window.removeEventListener('pagehide', onLeave); onLeave(); };
   }, [token]);
@@ -91,7 +130,7 @@ export function DocumentsWorkspace({ token }: Props) {
       return flush();
     }
     const job = pending.current.values().next().value;
-    if (!job) return true;
+    if (!job) return valuesSaved();
     pending.current.delete(job.id); setStatus('saving');
     const save = async () => {
       const response = await fetch(`/api/documents/${job.id}`, { method: 'PATCH', headers: { ...headers, ...json }, body: JSON.stringify(job.changes) }).catch(() => null);
@@ -119,13 +158,88 @@ export function DocumentsWorkspace({ token }: Props) {
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => void flush(), 700);
   }
+  /** One property of the open row: saved in order with the table's edits of the same cell (the last edit wins). */
+  function editValue(databaseId: string, rowId: string, propertyId: string, value: PropertyValue | null) {
+    setStatus('saving');
+    void updateRowValue(databaseId, rowId, propertyId, value, { headers }).then((saved) => {
+      if (!saved) return setStatus('error');
+      if (!pending.current.size && !unsavedCells(databaseId).some((cell) => cell.rowId === rowId)) setStatus('saved');
+    });
+  }
+  /** Resolves once the open row has no property edit in flight: true if none failed (a deleted row's never count). */
+  function valuesSaved(): Promise<boolean> {
+    const open = valuesOf.current;
+    if (!open || goneRow.current === open.rowId) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let stop = () => {};
+      const check = () => {
+        const mine = unsavedCells(open.databaseId).filter((cell) => cell.rowId === open.rowId);
+        if (mine.some((cell) => cell.status === 'pending')) return;
+        stop();
+        if (mine.length) setStatus('error');
+        resolve(!mine.length);
+      };
+      stop = onCellStatus(open.databaseId, check);
+      check();
+    });
+  }
+  /** The status line's retry: failed property edits of the open row again, then everything else. */
+  async function retry() {
+    const open = valuesOf.current;
+    if (open) retryUnsaved(open.databaseId);
+    if (await flush()) setStatus('saved');
+  }
 
-  async function open(id: string | null) {
+  async function open(id: string | null, row: string | null = null) {
+    commitDraft();
     if (!await flush()) return;
-    setSelectedId(id); setStatus('idle');
-    history.replaceState(null, '', id ? `#document-${id}` : '#/documents');
+    goneRow.current = null; // a newly shown row is guarded until its table says otherwise
+    setSelectedId(id); setRowId(id ? row : null); setStatus('idle');
+    if (!row) setFull(false);
+    history.replaceState(null, '', hashFor(id, row));
     if (id) setExpanded((current) => new Set([...current, ...ancestors(documents.find((d) => d.id === id) ?? null).map((d) => d.id)]));
   }
+
+  /**
+   * Opens a row of a database on this page in the side panel. What is unsaved is saved first, and a failed save
+   * keeps the current row open (as switching pages does), so a quick A→B never drops or crosses edits.
+   */
+  async function openRow(id: string, trigger?: HTMLElement) {
+    commitDraft();
+    const seq = ++rowSeq.current;
+    if (!await flush() || seq !== rowSeq.current) return;
+    // A row added after the page list loaded: read it once. Never replace a copy we hold: it may carry unsaved edits.
+    if (!documents.some((d) => d.id === id)) {
+      const response = await fetch(`/api/documents/${id}`, { headers }).catch(() => null);
+      const doc: Document | null = response?.ok ? await response.json().catch(() => null) : null;
+      if (seq !== rowSeq.current) return;
+      if (!doc) return setError('행 문서를 열지 못했습니다.');
+      setDocuments((all) => all.some((d) => d.id === doc.id) ? all : [...all, doc]);
+    }
+    const host = hashId();
+    if (!host) return;
+    if (trigger) rowTrigger.current = trigger; // only now: a refused switch keeps focus returning to the open row's button
+    // One history entry for the panel: Back closes it, switching rows replaces it.
+    if (hashRow()) location.replace(hashFor(host, id));
+    else { rowPushed.current = true; location.hash = hashFor(host, id); }
+  }
+  async function closeRow() {
+    commitDraft();
+    rowSeq.current++;
+    if (!await flush()) return; // keep the panel and its edits on screen; the status offers a retry
+    if (!hashRow()) { setRowId(null); setFull(false); return; }
+    if (rowPushed.current) { rowPushed.current = false; history.back(); }
+    else await open(hashId());
+  }
+  // Closing hands focus back to what opened the row, or to that row's open button if the table re-rendered.
+  useEffect(() => {
+    const closed = shownRow.current;
+    shownRow.current = rowId;
+    if (!closed || rowId) return;
+    const trigger = rowTrigger.current?.isConnected ? rowTrigger.current : document.querySelector<HTMLElement>(`[data-open-row="${closed}"]`);
+    rowTrigger.current = null;
+    trigger?.focus({ preventScroll: true });
+  }, [rowId]);
 
   async function create(parentId: string | null) {
     const response = await fetch('/api/documents', { method: 'POST', headers: { ...headers, ...json }, body: JSON.stringify({ title: untitled, parentId, format: newFormat }) });
@@ -172,9 +286,10 @@ export function DocumentsWorkspace({ token }: Props) {
     if (drag.over !== id || drag.zone !== zone) setDrag({ ...drag, over: id, zone });
   }
 
-  async function mention(issueId: string) {
-    if (!selected || links.includes(issueId)) return;
-    const response = await fetch(`/api/documents/${selected.id}/issue-links`, { method: 'POST', headers: { ...headers, ...json }, body: JSON.stringify({ issueId }) });
+  async function mention(issueId: string, documentId = selected?.id) {
+    if (!documentId || documentId === selected?.id && links.includes(issueId)) return;
+    const response = await fetch(`/api/documents/${documentId}/issue-links`, { method: 'POST', headers: { ...headers, ...json }, body: JSON.stringify({ issueId }) });
+    if (documentId !== selected?.id) { if (!response.ok && response.status !== 400) setError('할 일을 연결하지 못했습니다.'); return; }
     if (response.ok || response.status === 400) setLinks((current) => current.includes(issueId) ? current : [...current, issueId]); // 400 = already linked
     else setError('할 일을 연결하지 못했습니다.');
   }
@@ -224,15 +339,24 @@ export function DocumentsWorkspace({ token }: Props) {
     </li>;
   }
 
-  const recent = [...documents].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 4);
+  const openRowDoc = rowId ? documents.find((d) => d.id === rowId && d.parentId === selectedId && d.databaseId) ?? null : null;
+  valuesOf.current = openRowDoc?.databaseId ? { databaseId: openRowDoc.databaseId, rowId: openRowDoc.id } : null;
+  // Tables on the page open rows here and take titles from (and save them through) this workspace.
+  const titles = Object.fromEntries(documents.filter((d) => d.databaseId).map((d) => [d.id, d.title || untitled]));
+  const pageDatabases: DatabaseContext | undefined = selected ? { documentId: selected.id, headers, onOpenRow: (id, trigger) => void openRow(id, trigger), openRowId: rowId, onEditTitle: (id, title) => edit(id, { title }), titles } : undefined;
+  // A database inside the open row: its rows open with that row promoted to the page.
+  const rowDatabases: DatabaseContext | undefined = openRowDoc ? { documentId: openRowDoc.id, headers, onOpenRow: (id) => void open(openRowDoc.id, id), onEditTitle: (id, title) => edit(id, { title }), titles } : undefined;
+  const saveStatus = status === 'error' ? <button type="button" className="underline text-danger" onClick={() => void retry()}>{statusText.error}</button> : statusText[status];
+  const pages = documents.filter((d) => !d.databaseId); // database rows live in their table, not the page list
+  const recent = [...pages].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 4);
   const linked = issues.filter((issue) => links.includes(issue.id));
   if (showVisuals) return <Suspense fallback={<p role="status" className="py-12 text-center text-muted">시각화를 불러오는 중…</p>}><StudyVisuals /></Suspense>;
 
   async function openVisuals() { if (await flush()) { location.hash = '#/documents/visuals'; setShowVisuals(true); } }
 
-  return <section aria-label="문서" className={`grid gap-4 ${htmlSelected ? 'xl:grid-cols-[280px_minmax(0,1fr)]' : 'md:grid-cols-[248px_minmax(0,1fr)] xl:grid-cols-[280px_minmax(0,1fr)]'} md:gap-6`}>
+  return <section ref={root} aria-label="문서" className={`grid gap-4 ${htmlSelected ? 'xl:grid-cols-[280px_minmax(0,1fr)]' : 'md:grid-cols-[248px_minmax(0,1fr)] xl:grid-cols-[280px_minmax(0,1fr)]'} md:gap-6`}>
     <aside aria-label="페이지 목록" className={`h-fit space-y-4 md:sticky md:top-16 ${selected ? htmlSelected ? 'max-xl:hidden' : 'max-md:hidden' : ''}`}>
-      {documents.length > 3 && <div>
+      {pages.length > 3 && <div>
         <h2 className="eyebrow flex items-center gap-1 px-2 pb-1"><Clock className="size-3" />최근</h2>
         <ul>{recent.map((doc) => <li key={doc.id}><button type="button" onClick={() => void open(doc.id)} className="flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-sm text-muted hover:bg-line/50 hover:text-ink">
           <span className="w-4 shrink-0 text-center text-[13px]">{doc.icon ?? '·'}</span><span className="truncate">{doc.title}</span></button></li>)}</ul>
@@ -240,12 +364,12 @@ export function DocumentsWorkspace({ token }: Props) {
       <button type="button" className="btn min-h-11 w-full justify-start" onClick={() => void openVisuals()}>시각화 모음</button>
       <div>
         <div className="flex items-center justify-between px-2 pb-1" onDragOver={(event) => { if (drag) { event.preventDefault(); if (drag.over !== null) setDrag({ ...drag, over: null }); } }} onDrop={(event) => { event.preventDefault(); void drop(null, 'after'); }}>
-          <h2 className="eyebrow">페이지 {documents.length}</h2>
+          <h2 className="eyebrow">페이지 {pages.length}</h2>
           <label className="ml-auto mr-1"><span className="sr-only">새 페이지 형식</span><select aria-label="새 페이지 형식" value={newFormat} onChange={event => setNewFormat(event.target.value as DocumentFormat)} className="h-8 rounded border border-line bg-surface px-1 text-xs"><option value="markdown">Markdown</option><option value="html">HTML</option></select></label>
           <button type="button" className="btn btn-ghost h-7 px-2" onClick={() => void create(null)}><Plus />새 페이지</button>
         </div>
         {loading && <p role="status" className="px-2 py-1 text-xs text-faint">불러오는 중…</p>}
-        {!loading && !documents.length ? <p className="empty">아직 페이지가 없습니다.<br />‘새 페이지’로 생각을 적어 보세요.</p>
+        {!loading && !pages.length ? <p className="empty">아직 페이지가 없습니다.<br />‘새 페이지’로 생각을 적어 보세요.</p>
           : <ul aria-label="페이지 트리">{children(null).map((doc) => row(doc, 0))}</ul>}
       </div>
       <div>
@@ -272,7 +396,7 @@ export function DocumentsWorkspace({ token }: Props) {
             </nav>
             <button type="button" className="btn btn-ghost h-8 px-2 text-xs" onClick={() => void openVisuals()}>시각화 모음</button>
             <span role="status" aria-live="polite" data-save-status className={`ml-auto shrink-0 text-xs ${status === 'error' ? 'text-danger' : ''}`}>
-              {status === 'error' ? <button type="button" className="underline" onClick={() => void flush()}>{statusText.error}</button> : statusText[status]}
+              {saveStatus}
             </span>
             <button type="button" className="btn btn-ghost h-8 shrink-0 px-2 text-xs aria-pressed:text-accent-ink" aria-pressed={!!selected.shareToken} title="로그인 없이 볼 수 있는 읽기 전용 링크 (하위 페이지 포함)" onClick={() => void share(selected)}><Globe />공유</button>
             {selected.shareToken && <button type="button" className="btn btn-ghost h-8 shrink-0 px-2 text-xs" onClick={() => void copyLink(selected.shareToken!)}><Link />{copied === selected.shareToken ? '복사됨' : '링크 복사'}</button>}
@@ -303,7 +427,7 @@ export function DocumentsWorkspace({ token }: Props) {
             <div className="mt-4 md:ml-0">
               {selected.format === 'html'
                 ? <HtmlDocument key={selected.id} body={selected.body} onChange={body => edit(selected.id, { body })} />
-                : <FileToken value={token}><BlockEditor key={selected.id} initial={selected.body} issues={issues} onChange={(body) => edit(selected.id, { body })} onMention={(issueId) => void mention(issueId)} onUpload={(file) => startUpload(selected.id, file, headers)} /></FileToken>}
+                : <FileToken value={token}><BlockEditor key={selected.id} initial={selected.body} issues={issues} onChange={(body) => edit(selected.id, { body })} onMention={(issueId) => void mention(issueId)} onUpload={(file) => startUpload(selected.id, file, headers)} database={pageDatabases} /></FileToken>}
             </div>
             {children(selected.id).length > 0 && <ul aria-label="하위 페이지" className="mb-6 space-y-0.5">{children(selected.id).map((doc) => <li key={doc.id}>
               <button type="button" className="flex items-center gap-2 rounded-md px-1 py-1 text-[15px] underline decoration-line-strong underline-offset-4 hover:bg-sunken" onClick={() => void open(doc.id)}>
@@ -320,5 +444,16 @@ export function DocumentsWorkspace({ token }: Props) {
           </div>
         </article>}
     </div>
+    {selected && rowId && !loading && <RowDrawer row={openRowDoc} full={full} token={token} issues={issues} status={saveStatus}
+      onEdit={(changes) => openRowDoc && edit(openRowDoc.id, changes)} onMention={(issueId) => openRowDoc && void mention(issueId, openRowDoc.id)} onUpload={(file) => startUpload(openRowDoc!.id, file, headers)}
+      database={rowDatabases} onClose={() => void closeRow()} onToggleFull={() => setFull(!full)}
+      properties={openRowDoc?.databaseId && <RowProperties key={openRowDoc.id} databaseId={openRowDoc.databaseId} rowId={openRowDoc.id} auth={{ headers }}
+        onChange={(propertyId, value) => editValue(openRowDoc.databaseId!, openRowDoc.id, propertyId, value)}
+        onPresence={(live) => {
+          if (live) { if (goneRow.current === openRowDoc.id) goneRow.current = null; return; }
+          goneRow.current = openRowDoc.id;
+          if (unsavedCells(openRowDoc.databaseId!).some((cell) => cell.rowId === openRowDoc.id)) setError('행이 삭제되어 저장하지 못한 속성 값이 있습니다. 행을 복구하면 다시 보입니다.');
+          void closeRow();
+        }} />} />}
   </section>;
 }

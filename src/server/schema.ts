@@ -180,6 +180,31 @@ export const documentFiles = pgTable('document_files', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull()
 });
 
+// Databases inside a document: a row is a document (child of the host page) keyed by its id.
+export const databases = pgTable('databases', {
+  id: uuid('id').primaryKey(),
+  ownerId: uuid('owner_id').notNull().references(() => appOwners.ownerId),
+  documentId: uuid('document_id').notNull().references(() => documents.id),
+  title: text('title').notNull().default(''),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull()
+});
+
+export const databaseProperties = pgTable('database_properties', {
+  id: uuid('id').primaryKey(),
+  databaseId: uuid('database_id').notNull().references(() => databases.id, { onDelete: 'cascade' }),
+  name: text('name').notNull(),
+  type: text('type').$type<'text' | 'date' | 'number' | 'status' | 'select' | 'checkbox'>().notNull(),
+  options: jsonb('options').$type<{ id: string; name: string; color: string; group?: 'todo' | 'doing' | 'done' }[]>().notNull().default([]),
+  position: integer('position').notNull().default(0)
+});
+
+export const databaseRows = pgTable('database_rows', {
+  documentId: uuid('document_id').primaryKey().references(() => documents.id),
+  databaseId: uuid('database_id').notNull().references(() => databases.id, { onDelete: 'cascade' }),
+  position: integer('position').notNull().default(0),
+  values: jsonb('values').$type<Record<string, unknown>>().notNull().default({})
+});
+
 export const documentIssueLinks = pgTable('document_issue_links', {
   documentId: uuid('document_id').notNull().references(() => documents.id, { onDelete: 'cascade' }),
   issueId: uuid('issue_id').notNull().references(() => issues.id, { onDelete: 'cascade' }),

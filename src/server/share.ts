@@ -1,7 +1,7 @@
-import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, isNull, notExists, sql } from 'drizzle-orm';
 import type { SharedDocument } from '../contracts/items.js';
 import { getDb } from './db.js';
-import { documents } from './schema.js';
+import { databaseRows, documents } from './schema.js';
 
 const db = getDb();
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -23,9 +23,10 @@ export function getSharedView(token: string, documentId?: string): Promise<Share
     const page = await scope(tx, token, documentId);
     if (!page) return null;
     const children = await tx.select({ id: documents.id, title: documents.title, icon: documents.icon }).from(documents)
-      .where(and(eq(documents.parentId, page.id), eq(documents.ownerId, page.ownerId), isNull(documents.archivedAt)))
+      .where(and(eq(documents.parentId, page.id), eq(documents.ownerId, page.ownerId), isNull(documents.archivedAt), notExists(tx.select().from(databaseRows).where(eq(databaseRows.documentId, documents.id)))))
       .orderBy(asc(documents.position), asc(documents.createdAt), asc(documents.id));
-    return { id: page.id, rootId: page.path[0]?.id ?? page.id, title: page.title, icon: page.icon, format: page.format, body: withoutTodoLinks(page.body), path: page.path, children };
+    const databaseId = (await tx.select({ databaseId: databaseRows.databaseId }).from(databaseRows).where(eq(databaseRows.documentId, page.id)))[0]?.databaseId ?? null;
+    return { id: page.id, rootId: page.path[0]?.id ?? page.id, title: page.title, icon: page.icon, format: page.format, body: withoutTodoLinks(page.body), path: page.path, children, databaseId };
   });
 }
 

@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import type { Context, Hono } from 'hono';
 import type { AppEnv } from '../auth.js';
+import { getSharedDatabase } from '../databases.js';
 import { getSharedFile } from '../document-files.js';
 import { findSharedDocument, getSharedView } from '../share.js';
 import type { FileStorage } from '../storage.js';
@@ -13,6 +14,11 @@ export function registerShareRoutes(app: Hono<AppEnv>, storage?: FileStorage): v
     guard(c);
     if (!storage) return c.json({ error: 'File storage is not configured' }, 503);
     return sendFile(c, storage, await getSharedFile(c.req.param('token'), c.req.param('id')), 'no-store');
+  });
+  app.get('/api/share/:token/databases/:id', async (c) => {
+    guard(c);
+    const found = await getSharedDatabase(c.req.param('token'), c.req.param('id'));
+    return found ? c.json(found) : c.json({ error: 'Not found' }, 404);
   });
   app.get('/api/share/:token/:docId?', async (c) => {
     guard(c);
