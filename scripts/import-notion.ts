@@ -92,8 +92,9 @@ export class NameIndex {
  *   wrapper (an id-less folder right under the root with no page of its name beside it). A top-level "…Part-N.zip" is
  *   only a container. The top-level page is kept when its id is allowlisted, and all under it with it; ids deeper down
  *   never count. An id-less folder takes the id of the one page of its name beside it ("Title <id>.md"); with no such
- *   page or with several it cannot be judged ('판정 불가': left out, counted, --apply refused). An id-less page, and
- *   any other file or zip in the top-level page's place, is left out.
+ *   page or with several it cannot be judged ('판정 불가': left out, counted, --apply refused); a database's CSV and
+ *   _all.csv with one id are one page. An id-less page, and any other file or zip in the top-level page's place, is
+ *   left out.
  */
 export function judgePath(rel: string, names: NameIndex, rules: Set<string>, allowed?: Set<string>): Verdict {
   const isDir = rel.endsWith('/');
@@ -104,7 +105,8 @@ export function judgePath(rel: string, names: NameIndex, rules: Set<string>, all
   const unit = (k: number) => parts.slice(0, k + 1).join('/');
   const dirOf = (k: number) => parts.slice(0, k).join('/');
   // The pages beside folder k that carry its name: "Title <id>.md", "Title.md", "Title <id>.csv", …
-  const pagesFor = (k: number) => [...names.in(dirOf(k))].filter((n) => PAGE_FILE.test(n) && titleOf(n.replace(PAGE_FILE, '')) === titleOf(parts[k]!));
+  // A database's "Title <id>.csv" and "Title <id>_all.csv" are one page: counted once, by the name they share.
+  const pagesFor = (k: number) => [...new Set([...names.in(dirOf(k))].filter((n) => PAGE_FILE.test(n) && titleOf(n.replace(PAGE_FILE, '')) === titleOf(parts[k]!)).map((n) => n.replace(PAGE_FILE, '')))];
   const pageId = (name: string) => name.replace(PAGE_FILE, '').match(HASH)?.[1]?.toLowerCase();
   for (let k = 0; k <= last; k++) {
     if (isLeaf(k) && !PAGE_FILE.test(parts[k]!)) break; // a file's own name is not a page

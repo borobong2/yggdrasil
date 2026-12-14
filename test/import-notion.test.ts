@@ -644,6 +644,23 @@ describe('YG-115 Notion import: rule R and the I/O gate', () => {
     }
   });
 
+  it("takes a database's CSV and _all.csv for one page when they carry the same id, and only then", () => {
+    const db = 'db000000000000000000000000000001'; const other = 'db000000000000000000000000000002';
+    for (const [allId, undecidable] of [[db, 0], [other, 1]] as const) {
+      const source = join(work, `pair-${undecidable}`); const ws = join(source, 'Workspace');
+      mkdirSync(join(ws, '같은 제목', '같은 제목'), { recursive: true });
+      writeFileSync(join(ws, `같은 제목 ${A}.md`), '# 같은 제목\n');
+      writeFileSync(join(ws, '같은 제목', `같은 제목 ${db}.csv`), '이름\n행\n');
+      writeFileSync(join(ws, '같은 제목', `같은 제목 ${allId}_all.csv`), '이름\n행\n');
+      writeFileSync(join(ws, '같은 제목', '같은 제목', 'row 3a2b3c4d5e6f40718293a4b5c6d7e8f3.md'), '# 행\n');
+      const { result: p, seen } = traced(() => plan(source, { allowlist: [A] }));
+      expect(p.undecidable, allId).toBe(undecidable);
+      // Two ids beside one folder: nothing in it is touched.
+      if (undecidable) expect(seen.filter(([, rel]) => rel.startsWith('Workspace/같은 제목/같은 제목/'))).toEqual([]);
+      p.cleanup();
+    }
+  });
+
   it('refuses --apply while a folder cannot be judged, and imports the modern layout once it can', async () => {
     const blocked = join(work, 'blocked'); copyModern(blocked);
     await expect(run(plan(blocked, { allowlist: ALLOW }), 'unused')).rejects.toThrow('판정할 수 없는 폴더가 2개');
