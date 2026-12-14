@@ -142,6 +142,7 @@ export const documents = pgTable('documents', {
   position: integer('position').notNull().default(0),
   archivedAt: timestamp('archived_at', { withTimezone: true }),
   icon: text('icon'),
+  shareToken: text('share_token').unique(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull()
 });

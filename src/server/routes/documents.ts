@@ -1,6 +1,6 @@
 import type { Context, Hono } from 'hono';
 import { type AppEnv, ownerAuth } from '../auth.js';
-import { archiveDocument, createDocument, DocumentValidationError, getDocument, linkIssue, listDocuments, listIssueDocuments, listIssueLinks, moveDocument, restoreDocument, updateDocument } from '../documents.js';
+import { archiveDocument, createDocument, DocumentValidationError, getDocument, linkIssue, listDocuments, listIssueDocuments, listIssueLinks, moveDocument, restoreDocument, shareDocument, updateDocument } from '../documents.js';
 import { NotFoundError } from '../work.js';
 
 type AppContext = Context<AppEnv>;
@@ -27,6 +27,8 @@ export function registerDocumentRoutes(app: Hono<AppEnv>): void {
   });
   app.post('/api/documents/:id/archive', (c) => byId(c, (id) => archiveDocument(c.get('user').id, id)));
   app.post('/api/documents/:id/restore', (c) => byId(c, (id) => restoreDocument(c.get('user').id, id)));
+  app.post('/api/documents/:id/share', (c) => byId(c, (id) => shareDocument(c.get('user').id, id, true)));
+  app.delete('/api/documents/:id/share', (c) => byId(c, (id) => shareDocument(c.get('user').id, id, false)));
   app.get('/api/documents/:id/issue-links', (c) => byId(c, (id) => listIssueLinks(c.get('user').id, id)));
   app.post('/api/documents/:id/issue-links', async (c) => { const id = uuid(c.req.param('id')); const issueId = uuid((await bodyOf(c)).issueId); return !id || !issueId ? c.json({ error: 'Invalid issue link' }, 400) : execute(c, () => linkIssue(c.get('user').id, id, issueId), 201); });
 }

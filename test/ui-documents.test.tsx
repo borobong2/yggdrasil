@@ -6,7 +6,7 @@ import { todo } from './ui-fixtures';
 import type { Document } from '../src/contracts/items';
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const id = '00000000-0000-4000-8000-000000000001';
-const doc = (changes: Partial<Document> = {}): Document => ({ id, title: 'Parent', body: 'Original body', format: 'markdown', parentId: null, position: 0, archivedAt: null, icon: null, createdAt: '2026-10-01Z', updatedAt: '2026-10-01Z', ...changes });
+const doc = (changes: Partial<Document> = {}): Document => ({ id, title: 'Parent', body: 'Original body', format: 'markdown', parentId: null, position: 0, archivedAt: null, icon: null, shareToken: null, createdAt: '2026-10-01Z', updatedAt: '2026-10-01Z', ...changes });
 beforeEach(() => { history.replaceState(null, '', '/'); localStorage.clear(); HTMLElement.prototype.hidePopover = () => {}; });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 function server(options: { fail?: string; html?: boolean } = {}) {

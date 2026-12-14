@@ -19,6 +19,7 @@ import { registerPlanAcceptanceRoutes } from './routes/plan-acceptance.js';
 import { registerGitHubRoutes } from './routes/github.js';
 import { registerBriefingRoutes } from './routes/briefing.js';
 import { registerReviewRoutes } from './routes/review.js';
+import { registerShareRoutes } from './routes/share.js';
 
 export function createApp(provider?: SuggestionProvider, deliveryPlanProvider?: DeliveryPlanProvider) {
   const app = new Hono<AppEnv>();
@@ -40,6 +41,7 @@ export function createApp(provider?: SuggestionProvider, deliveryPlanProvider?: 
   registerGitHubRoutes(app);
   registerBriefingRoutes(app);
   registerReviewRoutes(app);
+  registerShareRoutes(app);
   return app;
 }
 

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { and, asc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import type { Document, DocumentFormat, DocumentIssueLink } from '../contracts/items.js';
 import { getDb } from './db.js';
@@ -79,6 +80,13 @@ export async function updateDocument(ownerId: string, id: string, changes: Parti
   return document(row);
 }
 
+/** Turning sharing on keeps an existing link; turning it off kills it for good. */
+export async function shareDocument(ownerId: string, id: string, shared: boolean): Promise<Document> {
+  await documentRow(ownerId, id);
+  const token = shared ? sql`coalesce(${documents.shareToken}, ${randomBytes(24).toString('base64url')})` : null;
+  return document((await db.update(documents).set({ shareToken: token }).where(and(eq(documents.id, id), eq(documents.ownerId, ownerId))).returning())[0]!);
+}
+
 export async function listIssueLinks(ownerId: string, documentId: string): Promise<DocumentIssueLink[]> {
   await documentRow(ownerId, documentId);
   return (await db.select({ documentId: documentIssueLinks.documentId, issueId: documentIssueLinks.issueId, createdAt: documentIssueLinks.createdAt }).from(documentIssueLinks).innerJoin(documents, eq(documentIssueLinks.documentId, documents.id)).where(and(eq(documentIssueLinks.documentId, documentId), eq(documents.ownerId, ownerId)))).map(linkFor);
@@ -131,7 +139,7 @@ async function documentRow(ownerId: string, id: string) {
 }
 
 function document(row: typeof documents.$inferSelect): Document {
-  return { id: row.id, title: row.title, body: row.body, format: row.format, parentId: row.parentId, position: row.position, archivedAt: row.archivedAt?.toISOString() ?? null, icon: row.icon, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() };
+  return { id: row.id, title: row.title, body: row.body, format: row.format, parentId: row.parentId, position: row.position, archivedAt: row.archivedAt?.toISOString() ?? null, icon: row.icon, shareToken: row.shareToken, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() };
 }
 function linkFor(row: typeof documentIssueLinks.$inferSelect): DocumentIssueLink { return { documentId: row.documentId, issueId: row.issueId, createdAt: row.createdAt.toISOString() }; }
 

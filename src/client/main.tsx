@@ -16,6 +16,7 @@ import { InboxView } from './InboxView.js';
 import { TodayView } from './TodayView.js';
 import { CalendarView } from './CalendarView.js';
 import { ReviewView } from './ReviewView.js';
+import { PublicShare } from './PublicShare.js';
 
 const tabs = [
   { id: 'today', label: '오늘', icon: CalendarCheck },
@@ -141,4 +142,5 @@ function Nav({ tab }: { tab: Tab }) {
   </nav>;
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+// `/s/<token>` is the anonymous read-only view (YG-113): no sign-in, navigation or editor.
+createRoot(document.getElementById('root')!).render(location.pathname.startsWith('/s/') ? <PublicShare /> : <App />);
