@@ -10,7 +10,11 @@ export type EvidenceStatus = 'linked';
 type WorkRecord = { id: string; title: string; createdAt: string; updatedAt: string };
 export type Goal = WorkRecord;
 /** keyPrefix (YG-36): new todos in this epic get the next `PREFIX-n` key unless created with prefix: null. */
-export type Epic = WorkRecord & { goalId: string; keyPrefix: string | null };
+export type Epic = WorkRecord & { goalId: string; keyPrefix: string | null; /** YG-112: null = 미배정 */ projectId: string | null; milestoneId: string | null };
+/** YG-112 */
+export type Project = WorkRecord & { goalId: string };
+/** targetDate: 'YYYY-MM-DD' (Asia/Seoul day) or null. */
+export type Milestone = WorkRecord & { projectId: string; targetDate: string | null };
 /** `dueAllDay`/`scheduledAllDay` (YG-38): the date was given without a time and means that whole Asia/Seoul day (stored at its 00:00). */
 export type Issue = WorkRecord & { epicId: string; status: IssueStatus; position: number; priority: Priority; dueAt: string | null; dueAllDay: boolean;
   hold: Hold | null; holdReason: string | null; scheduledAt: string | null; scheduledAllDay: boolean; targetAt: string | null; targetAllDay: boolean; notes: string; estimateMinutes: number | null; /** YG-43 */ actualMinutes: number | null; source: string | null; key: string | null;
@@ -19,7 +23,8 @@ export type Issue = WorkRecord & { epicId: string; status: IssueStatus; position
   /** YG-42 */ links: IssueLink[] };
 /** YG-42: doc → Yggdrasil document id in `path` or an external `url`; web/pr → `url` (http/https); local → `path`. */
 export type IssueLink = { label: string; url?: string; path?: string; kind: 'doc' | 'web' | 'local' | 'pr' };
-export type Todo = Issue & { area: string; epic: string };
+/** area = Goal title, epic = Epic title; project/milestone (YG-112) are the epic's titles, null when 미배정. */
+export type Todo = Issue & { area: string; epic: string; project: string | null; milestone: string | null };
 export type Weekday = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
 /** YG-28 series rule. Times are Asia/Seoul 'HH:mm'; monthDay past the month's end means its last day. */
 export type Recurrence = { id: string; freq: 'daily' | 'weekly' | 'monthly'; weekdays: Weekday[] | null; monthDay: number | null; time: string | null; paused: boolean };
@@ -67,7 +72,11 @@ export type DocumentIssueLink = { documentId: string; issueId: string; createdAt
 
 export type Progress = { done: number; total: number; ratio: number };
 export type PlanningEpic = Epic & { progress: Progress; issues: Issue[] };
-export type PlanningGoal = Goal & { progress: Progress; epics: PlanningEpic[] };
+export type PlanningMilestone = Milestone & { progress: Progress; epics: PlanningEpic[] };
+/** YG-112: `epics` here are the project's epics without a milestone (마일스톤 미배정). */
+export type PlanningProject = Project & { progress: Progress; milestones: PlanningMilestone[]; epics: PlanningEpic[] };
+/** YG-112: `epics` here are the goal's epics without a project (미배정). Every epic appears exactly once in the tree; goal progress counts each issue once. */
+export type PlanningGoal = Goal & { progress: Progress; projects: PlanningProject[]; epics: PlanningEpic[] };
 
 export type PersonalAccessToken = {
   id: string;

@@ -37,7 +37,7 @@ function tabFromHash(current: Tab): Tab {
   const direct = tabs.find((tab) => hash === `/${tab.id}` || hash.startsWith(`/${tab.id}/`)); // #/calendar/week/2026-10-13
   if (direct) return direct.id;
   if (hash.startsWith('document-')) return 'documents';
-  if (/^(goal|epic|issue)-/.test(hash)) return 'planning';
+  if (/^(goal|project|milestone|epic|issue)-/.test(hash)) return 'planning';
   if (hash.startsWith('capture-')) return 'inbox';
   return current;
 }
