@@ -24,6 +24,7 @@ function server(saved: { type: string; id: string }[] = []) {
     if (url === '/api/space-grants/b' && init?.method === 'PUT') { saved = JSON.parse(String(init.body)).grants; return json({ grants: saved, preview: preview() }); }
     if (url === '/api/space-grants/b') return json({ grants: saved, preview: preview() });
     if (url.startsWith('/api/space-grants/preview')) return json(preview({
+      subjects: [{ type: 'project', id: P1, title: '같은 이름', path: ['게임'] }],
       included: { ...preview().included, projects: { count: 1, items: [{ id: P1, title: '같은 이름' }] }, epics: { count: 1, items: [{ id: E, title: '에픽' }] } },
       publicLinks: [{ id: D2, title: '하위' }], excludedLinks: { count: 1, items: [{ id: 'x', title: '연결 문서' }] } }));
     return json({ error: 'unexpected' }, 500);
@@ -48,6 +49,7 @@ it('lists members, edits only selected ones, and saves the chosen stable ids wit
   // Its epic is covered by the project and cannot be picked on its own.
   await waitFor(() => expect(screen.getAllByRole('checkbox')[2]!.hasAttribute('disabled')).toBe(true));
   expect(screen.getByText('상위 선택에 포함')).toBeTruthy();
+  expect(screen.getByText('프로젝트 · 게임 › 같은 이름')).toBeTruthy(); // the picked one, with its path
   expect(screen.getByText(/범위와 별개로 공개 링크로 노출 중/)).toBeTruthy();
   expect(screen.getByText(/연결만 된 자료는 포함되지 않음/)).toBeTruthy();
   expect(fetcher.mock.calls.some(([url]) => url === `/api/space-grants/preview?subjects=${encodeURIComponent(`project:${P1}`)}`)).toBe(true);

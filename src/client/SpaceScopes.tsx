@@ -155,6 +155,10 @@ function PreviewPanel({ preview, count }: { preview: Preview; count: number }) {
   return <section aria-label="공개 범위 미리보기" className="space-y-2 rounded-md bg-sunken p-3 text-sm">
     <h3 className="font-medium">이 멤버에게 보이는 자료</h3>
     {count === 0 ? <p className="text-muted">선택한 항목이 없어 아무것도 보이지 않습니다.</p> : <>
+      <ul aria-label="선택한 항목" className="flex flex-wrap gap-1">
+        {preview.subjects.map((subject) => <li key={key(subject)} className="badge max-w-full" title={subject.id}>
+          <span className="truncate">{TYPE_LABEL[subject.type]} · {[...subject.path, subject.title ?? '삭제된 항목'].join(' › ')}</span></li>)}
+      </ul>
       <p className="text-muted">현재 {lists.map(([label, list]) => `${label} ${list.count}`).join(' · ')}
         {included.rows + included.databases + included.files > 0 && ` (DB ${included.databases} · 행 ${included.rows} · 첨부 ${included.files})`}</p>
       {lists.filter(([, list]) => list.count > 0).map(([label, list]) => <details key={label}>
