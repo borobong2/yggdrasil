@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
 import { app } from '../src/server/app.js';
+import { SPACE_AWARE } from '../src/server/spaces.js';
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 afterAll(() => pool.end());
@@ -141,8 +142,18 @@ describe('spaces', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
     expect((await mcp(shared)).status).toBe(404);
     expect((await mcp(B)).status).toBe(404);
-    expect((await mcp(A)).status).toBe(200);
-    expect((await mcp()).status).toBe(200);
+    for (const response of [await mcp(A), await mcp()]) {
+      expect(response.status).toBe(200);
+      expect(response.headers.get('x-yggdrasil-space')).toBe(A);
+      expect(response.headers.get('cache-control')).toBe('private, no-store');
+      expect(response.headers.get('vary')).toContain('X-Yggdrasil-Space');
+    }
+    // A PAT whose owner is no longer an active member of their personal space opens nothing.
+    await pool.query('UPDATE space_members SET revoked_at = now() WHERE space_id = $1 AND user_id = $1', [A]);
+    try {
+      expect((await mcp()).status).toBe(404);
+      expect((await call(pat, '/api/documents')).status).toBe(404);
+    } finally { await pool.query('UPDATE space_members SET revoked_at = NULL WHERE space_id = $1 AND user_id = $1', [A]); }
   });
 
   it('opens bulk todo edits to the space owner only', async () => {
@@ -156,6 +167,41 @@ describe('spaces', () => {
     expect(await status()).not.toBe('done');
     expect((await bulk(tokenA, shared)).status).toBe(200);
     expect(await status()).toBe('done');
+  });
+
+  it('answers in a shared space only on listed routes: every other authenticated route is 404 there', async () => {
+    const shared = await createSpace(tokenA, '전수 공간');
+    await pool.query("INSERT INTO space_members (space_id, user_id, email, role, scope) VALUES ($1, $2, '', 'editor', 'all')", [shared, B]);
+    const publicRoute = /^\/api\/(health|config|share\/|webhooks\/github|briefing\/run|spaces$)/;
+    const routes = [...new Map(app.routes.filter((r) => r.method !== 'ALL' && /^\/(api|files)\//.test(r.path) && !publicRoute.test(r.path))
+      .map((r) => [`${r.method} ${r.path}`, r])).values()];
+    const shape = (path: string) => path.replace(/:[^/]+/g, ':');
+    // No stale entries: each listed route is a real route.
+    for (const entry of SPACE_AWARE) expect(routes.some((r) => r.method === entry.method && shape(r.path) === shape(entry.path)), entry.path).toBe(true);
+    let listed = 0;
+    for (const { method, path } of routes) {
+      const concrete = path.replace(/:[^/]+/g, () => crypto.randomUUID());
+      const isListed = SPACE_AWARE.find((entry) => entry.method === method && entry.pattern.test(concrete));
+      const owner = await call(tokenA, concrete, { space: shared, method, body: method === 'GET' || method === 'DELETE' ? undefined : {} });
+      const member = await call(tokenB, concrete, { space: shared, method, body: method === 'GET' || method === 'DELETE' ? undefined : {} });
+      if (isListed) {
+        listed++;
+        // Past the space check (the handler may still say 400/404 for these made-up ids).
+        expect(owner.headers.get('x-yggdrasil-space'), `${method} ${path}`).toBe(shared);
+        if (isListed.who === 'owner') expect([member.status, member.headers.get('x-yggdrasil-space')], `${method} ${path}`).toEqual([404, null]);
+      } else {
+        expect([owner.status, owner.headers.get('x-yggdrasil-space')], `${method} ${path}`).toEqual([404, null]);
+        expect([member.status, member.headers.get('x-yggdrasil-space')], `${method} ${path}`).toEqual([404, null]);
+      }
+    }
+    expect(listed).toBe(SPACE_AWARE.length);
+  });
+
+  it('answers 404 to a space header on endpoints without a user (webhook, scheduled briefing) before any other check', async () => {
+    for (const path of ['/api/webhooks/github', '/api/briefing/run']) {
+      expect((await app.request(path, { method: 'POST', headers: { 'X-Yggdrasil-Space': crypto.randomUUID() } })).status, path).toBe(404);
+      expect((await app.request(path, { method: 'POST' })).status, path).not.toBe(404);
+    }
   });
 
   it('records the acting user on activity and the space as owner', async () => {

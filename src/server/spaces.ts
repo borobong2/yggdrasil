@@ -18,19 +18,62 @@ const PERSONAL_NAME = '개인 공간';
 /** The authenticated actor of the current request; activity rows record it (owner_id records the space). */
 export const requestActor = new AsyncLocalStorage<string>();
 
-// Personal-only: inbox and AI planning, PATs, GitHub, briefing, review. Their handlers use user.id, and
-// they run only in the actor's own personal space, so a shared-space header (or a member of someone's personal space)
-// gets 404 here. /mcp checks the same in its own route (it authenticates PATs itself).
-const PERSONAL_ONLY = [/^\/api\/captures(\/|$)/, /^\/api\/delivery-plan-proposals\//, /^\/api\/pats(\/|$)/, /^\/api\/github\//,
-  /^\/api\/briefing\//, /^\/api\/review\//];
-// Default deny: only these accept a member that is not the space's owner. Every other data route serves owners only,
-// until a route checks a member's role and scope itself and is added here.
-const SPACE_AWARE = new Set(['GET /api/spaces/current']);
+// Default deny. In the actor's own personal space every route works as before. In any other space (shared, or someone
+// else's personal space) only these method + path routes answer; everything else is 404: inbox and AI planning, PATs,
+// GitHub, briefing, review, and any route added later until it is listed here. `owner` routes are data routes moved to
+// the space (their handlers pass space.id as ownerId) and serve the space's owner only; `member` routes check a
+// member's role and scope themselves. /mcp is personal-only through personalSpace (it authenticates PATs itself).
+const spaceRoute = (spec: string, who: 'owner' | 'member' = 'owner') => {
+  const [method, path] = spec.split(' ') as [string, string];
+  return { method, path, who, pattern: new RegExp(`^${path.replace(/:[^/]+/g, '[^/]+')}$`) };
+};
+export const SPACE_AWARE = [
+  spaceRoute('GET /api/spaces/current', 'member'),
+  ...[
+    'GET /api/activities',
+    'GET /api/planning/tree', 'GET /api/search',
+    'POST /api/goals', 'GET /api/goals', 'GET /api/goals/:id', 'PATCH /api/goals/:id', 'DELETE /api/goals/:id',
+    'POST /api/projects', 'GET /api/projects', 'PATCH /api/projects/:id',
+    'POST /api/milestones', 'GET /api/milestones', 'PATCH /api/milestones/:id',
+    'POST /api/epics', 'GET /api/epics', 'GET /api/epics/:id', 'PATCH /api/epics/:id', 'DELETE /api/epics/:id',
+    'POST /api/issues', 'GET /api/issues', 'GET /api/issues/:id', 'PATCH /api/issues/:id', 'DELETE /api/issues/:id', 'PATCH /api/issues/:id/move',
+    'POST /api/issues/:id/evidence', 'GET /api/issues/:id/evidence', 'DELETE /api/issues/:id/evidence/:evidenceId',
+    'POST /api/todos', 'PATCH /api/todos/:id', 'POST /api/todos/bulk', 'GET /api/todos/today', 'GET /api/todos/stale',
+    'POST /api/todos/:id/promote', 'POST /api/todos/:id/archive', 'POST /api/todos/:id/unarchive', 'POST /api/todos/:id/complete',
+    'GET /api/calendar', 'GET /api/ticket-prefixes', 'PUT /api/ticket-prefixes/:epicId',
+    'POST /api/documents', 'GET /api/documents', 'GET /api/documents/:id', 'PATCH /api/documents/:id', 'POST /api/documents/:id/move',
+    'POST /api/documents/:id/archive', 'POST /api/documents/:id/restore', 'POST /api/documents/:id/share', 'DELETE /api/documents/:id/share',
+    'GET /api/documents/:id/issue-links', 'POST /api/documents/:id/issue-links', 'POST /api/documents/:id/files', 'GET /files/:id',
+    'POST /api/documents/:id/databases', 'GET /api/databases/:id', 'PATCH /api/databases/:id', 'POST /api/databases/:id/properties',
+    'PATCH /api/databases/:id/properties/:propertyId', 'DELETE /api/databases/:id/properties/:propertyId',
+    'POST /api/databases/:id/rows', 'PATCH /api/databases/:id/rows/:rowId'
+  ].map((spec) => spaceRoute(spec))
+];
 // User-level, not tied to the current space: they must work even when the header names a space the user cannot open
 // (the client lists spaces on its "cannot open this space" screen) or when the user has no personal space.
 const USER_LEVEL = new Set(['GET /api/spaces', 'POST /api/spaces']);
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Response headers for anything resolved per space: never cached across users or spaces. */
+export function privateHeaders(headers: { set(name: string, value: string): void } | ((name: string, value: string) => void), space?: string) {
+  const set = typeof headers === 'function' ? headers : headers.set.bind(headers);
+  set('Cache-Control', 'private, no-store');
+  set('Vary', `Authorization, ${SPACE_HEADER}`);
+  if (space) set(SPACE_HEADER, space);
+}
+
+/** The space a request's header names (absent = the personal space), if the user is an active member of it. */
+async function headerSpace(user: User, header: string | undefined): Promise<Space | undefined> {
+  if (header === undefined) return resolveSpace(user, user.id);
+  return uuid.test(header) ? resolveSpace(user, header.toLowerCase()) : undefined;
+}
+
+/** For personal-only endpoints outside spaceAuth (/mcp): the actor's own personal space, or undefined (answer 404). */
+export async function personalSpace(user: User, header: string | undefined): Promise<Space | undefined> {
+  const space = await headerSpace(user, header);
+  return space?.personal ? space : undefined;
+}
 
 /**
  * Runs after the user is authenticated (ownerAuth, ownerOrPat): resolves X-Yggdrasil-Space (absent = the personal
@@ -38,22 +81,22 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  */
 export async function spaceAuth(c: Context<AppEnv>, next: Next, viaPat = false) {
   if (c.get('space')) return next(); // both a path and a sub-path middleware matched
-  c.header('Cache-Control', 'private, no-store');
-  c.header('Vary', `Authorization, ${SPACE_HEADER}`);
+  privateHeaders((name, value) => c.header(name, value));
   const user = c.get('user');
   const route = `${c.req.method} ${c.req.path}`;
   if (USER_LEVEL.has(route) && !viaPat) return requestActor.run(user.id, next);
-  const header = c.req.header(SPACE_HEADER);
-  const space = header === undefined ? await resolveSpace(user, user.id) : uuid.test(header) ? await resolveSpace(user, header.toLowerCase()) : undefined;
-  if (!space || !allows(c.req.path, route, space, viaPat)) return c.json({ error: 'Not found' }, 404);
+  const space = await headerSpace(user, c.req.header(SPACE_HEADER));
+  if (!space || !allows(c.req.method, c.req.path, space, viaPat)) return c.json({ error: 'Not found' }, 404);
   c.set('space', space);
   c.header(SPACE_HEADER, space.id);
   return requestActor.run(user.id, next);
 }
 
-function allows(path: string, route: string, space: Space, viaPat: boolean): boolean {
-  if (viaPat || PERSONAL_ONLY.some((pattern) => pattern.test(path))) return space.personal;
-  return SPACE_AWARE.has(route) || space.isOwner;
+function allows(method: string, path: string, space: Space, viaPat: boolean): boolean {
+  if (viaPat) return space.personal; // a PAT works in its owner's personal space only
+  if (space.personal) return true;
+  const entry = SPACE_AWARE.find((item) => item.method === method && item.pattern.test(path));
+  return Boolean(entry) && (entry!.who === 'member' || space.isOwner);
 }
 
 export async function resolveSpace(user: User, id: string): Promise<Space | undefined> {

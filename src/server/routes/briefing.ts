@@ -2,6 +2,7 @@ import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { type AppEnv, ownerAuth } from '../auth.js';
 import { briefingOwner, BriefingSendError, getBriefingSettings, missingConfig, runBriefing, secretMatches, SEND_TIME, updateBriefingSettings } from '../briefing.js';
+import { SPACE_HEADER } from '../spaces.js';
 
 const settingsInput = z.object({ enabled: z.boolean(), sendTime: z.string().regex(SEND_TIME) }).partial().strict();
 
@@ -24,6 +25,7 @@ export function registerBriefingRoutes(app: Hono<AppEnv>): void {
 
   // Public: every 30 min from Cloud Scheduler. ?force=1 sends regardless of time/enabled/already-sent (manual test with the secret).
   app.post('/api/briefing/run', async (c) => {
+    if (c.req.header(SPACE_HEADER) !== undefined) return c.json({ error: 'Not found' }, 404); // no user, no space
     const secret = process.env.BRIEFING_SECRET?.trim();
     if (!secret) return notConfigured(c, ['BRIEFING_SECRET']);
     if (!secretMatches(secret, c.req.header('x-briefing-secret'))) return c.json({ error: 'Unauthorized' }, 401);
