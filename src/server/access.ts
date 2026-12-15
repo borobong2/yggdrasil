@@ -14,9 +14,10 @@ import { issues } from './schema.js';
  * - document: the page and every page below it (database rows are child pages), their databases and files.
  * Title-only ancestors (breadcrumbs) are not readable here: canRead says false for them.
  * Links are not followed: an issue in scope does not open the documents linked to it, nor the reverse.
- * Trash (contract v1.3): an archived page under a granted page stays in scope (the trash shows it, an editor can
- * restore it), but what hangs off a page (databases with their properties and rows, files) counts only while its host
- * page is live: trashing the host takes them out, restoring brings them back. A restore that puts a page back at the
+ * Trash (contract v1.3, v1.4): an archived page under a granted page stays in scope (the trash shows it, an editor can
+ * restore it), but with scope selected what hangs off a page (databases with their properties and rows, files)
+ * counts only while its host page is live: trashing the host takes them out, restoring brings them back. Scope all
+ * (and the owner) is the whole space, trash included (v1.4). A restore that puts a page back at the
  * top level takes it out of scope.
  */
 export type SpaceCtx = { spaceId: string; userId: string; role: 'owner' | 'editor' | 'viewer'; scope: 'all' | 'selected' };
@@ -104,7 +105,7 @@ export async function canRead(ctx: SpaceCtx, subject: Subject): Promise<boolean>
     const table = sql.raw(type === 'database' ? 'databases' : 'document_files');
     const { rows } = await db().execute<{ document_id: string; live: boolean }>(sql`SELECT x.document_id, h.archived_at IS NULL AS live
       FROM ${table} x JOIN documents h ON h.id = x.document_id WHERE x.id = ${id} AND x.owner_id = ${ctx.spaceId}`);
-    if (!rows[0] || !all && !rows[0].live) return false;
+    if (!rows[0] || !all && !rows[0].live) return false; // live host: selected only (v1.4: scope all includes trash)
     return canRead(ctx, { type: 'document', id: rows[0].document_id });
   }
   if (type !== 'document') return false;

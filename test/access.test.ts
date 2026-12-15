@@ -193,6 +193,10 @@ describe('access (YG-138 scope semantics)', () => {
     expect(await canRead(ctx(), { type: 'document', id: host.id })).toBe(true); // the trashed page itself stays (trash view)
     expect((await readableDocumentIds(ctx()) as Set<string>).has(row.id)).toBe(false);
     expect(await canRead(ctx('owner', 'all'), hanging()[0]!)).toBe(true); // the owner still reaches it
+    // v1.4: scope all is the whole space, trash included.
+    expect(await Promise.all(hanging().map((s) => canRead(ctx('editor', 'all'), s)))).toEqual([true, true, true]);
+    expect(await canWrite(ctx('editor', 'all'), hanging()[0]!)).toBe(true);
+    expect(await canWrite(ctx('viewer', 'all'), hanging()[0]!)).toBe(false);
     await restoreDocument(S, host.id);
     expect(await reads()).toEqual([true, true, true]);
     expect((await readableDocumentIds(ctx()) as Set<string>).has(row.id)).toBe(true);
