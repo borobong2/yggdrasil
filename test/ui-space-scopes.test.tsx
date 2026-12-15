@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
+import { useState } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { SpaceMembers } from '../src/client/SpaceMembers';
 import { SpaceScopes } from '../src/client/SpaceScopes';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -78,4 +80,37 @@ it('reports a member list it cannot load', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => json({ error: 'Not found' }, 404)));
   render(<SpaceScopes token="" />);
   expect((await screen.findByRole('alert')).textContent).toBe('멤버 목록을 불러오지 못했습니다.');
+});
+
+it('follows member changes made in SpaceMembers: scope all closes the editor, selected opens it again, revocation removes the row', async () => {
+  // The settings tab wiring (main.tsx): SpaceMembers' onChange bumps SpaceScopes' revision.
+  const people = [{ userId: 'o', email: 'owner@x', role: 'owner', scope: 'all', grantCount: 0 }, { userId: 'b', email: 'b@x', role: 'editor', scope: 'selected', grantCount: 0 }];
+  const base = server();
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/spaces/current/members') return json(people);
+    if (url === '/api/spaces/current/invites' || url === '/api/spaces/current/audit') return json([]);
+    if (url === '/api/spaces/current/members/b' && init?.method === 'PATCH') { Object.assign(people[1]!, JSON.parse(String(init.body))); return json(people[1]); }
+    if (url === '/api/spaces/current/members/b' && init?.method === 'DELETE') { people.pop(); return new Response(null, { status: 204 }); }
+    return base(url, init);
+  }));
+  function Settings() {
+    const [revision, setRevision] = useState(0);
+    return <><SpaceMembers token="" space={{ id: 's', kind: 'shared', name: 'S', role: 'owner', personal: false }} onChange={() => setRevision((value) => value + 1)} /><SpaceScopes token="" revision={revision} /></>;
+  }
+  render(<Settings />);
+  fireEvent.click(await screen.findByRole('button', { name: '범위 편집' }));
+  await screen.findByText('선택한 항목이 없어 아무것도 보이지 않습니다.');
+  fireEvent.change(screen.getByLabelText('b@x 범위'), { target: { value: 'all' } });
+  fireEvent.click(await screen.findByRole('button', { name: '전체 공개' }));
+  // The editor and its "nothing visible" preview go away at once; the row says 공간 전체.
+  await waitFor(() => expect(screen.queryByText('선택한 항목이 없어 아무것도 보이지 않습니다.')).toBeNull());
+  expect(screen.queryByRole('button', { name: '범위 편집' })).toBeNull();
+  expect(screen.getByRole('region', { name: '멤버별 공개 범위' }).textContent).toContain('공간 전체');
+  fireEvent.change(screen.getByLabelText('b@x 범위'), { target: { value: 'selected' } });
+  fireEvent.click(await screen.findByRole('button', { name: '범위 편집' })); // no reload needed
+  await screen.findByText('선택한 항목이 없어 아무것도 보이지 않습니다.');
+  fireEvent.click(screen.getAllByRole('button', { name: '회수' })[0]!);
+  fireEvent.click(await screen.findByRole('button', { name: '회수' }));
+  await waitFor(() => expect(screen.queryByText('b@x')).toBeNull());
+  expect(screen.queryByText('선택한 항목이 없어 아무것도 보이지 않습니다.')).toBeNull();
 });

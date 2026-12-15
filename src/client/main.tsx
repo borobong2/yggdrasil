@@ -70,6 +70,7 @@ function App() {
 function SignedIn({ auth, tab, activityRevision, refreshActivity }: { auth: ReturnType<typeof useAuth>; tab: Tab; activityRevision: number; refreshActivity: () => void }) {
   const { token } = auth;
   const current: CurrentSpace = useCurrentSpace(token, Boolean(auth.config || auth.session));
+  const [membersRevision, setMembersRevision] = useState(0); // a member change in SpaceMembers reloads SpaceScopes
   if (!auth.config && !auth.session || current.status === 'loading') return <main className="grid min-h-dvh place-items-center text-sm text-muted">
     {auth.error ? <p role="alert" className="alert">{auth.error}</p> : <p role="status">불러오는 중…</p>}
   </main>;
@@ -104,7 +105,7 @@ function SignedIn({ auth, tab, activityRevision, refreshActivity }: { auth: Retu
         {tab === 'board' && <div className="space-y-6"><BoardView token={token} onActivity={refreshActivity} /><EvidenceList token={token} onActivity={refreshActivity} /></div>}
         {tab === 'activity' && <ActivityTimeline token={token} revision={activityRevision} />}
         {tab === 'review' && <ReviewView token={token} onActivity={refreshActivity} />}
-        {tab === 'settings' && <div className="max-w-2xl space-y-4"><SessionPanel auth={auth} />{space.role === 'owner' && <SpaceMembers token={token} space={space} />}{space.role === 'owner' && <SpaceScopes token={token} />}{space.personal && <><PatSettings token={token} /><GitHubSettings token={token} /></>}<TicketPrefixSettings token={token} />{space.personal && <BriefingSettings token={token} />}</div>}
+        {tab === 'settings' && <div className="max-w-2xl space-y-4"><SessionPanel auth={auth} />{space.role === 'owner' && <SpaceMembers token={token} space={space} onChange={() => setMembersRevision((value) => value + 1)} />}{space.role === 'owner' && <SpaceScopes token={token} revision={membersRevision} />}{space.personal && <><PatSettings token={token} /><GitHubSettings token={token} /></>}<TicketPrefixSettings token={token} />{space.personal && <BriefingSettings token={token} />}</div>}
       </main>
     </div>
     <MobileNav tab={tab} shown={shown} more={<SpaceSwitcher token={token} space={space} />} />

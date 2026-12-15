@@ -30,7 +30,8 @@ async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-export function SpaceScopes({ token }: { token: string }) {
+/** `revision` changes when members change elsewhere (role, scope, revocation): the list reloads. */
+export function SpaceScopes({ token, revision = 0 }: { token: string; revision?: number }) {
   const headers = useMemo((): Record<string, string> => token ? { authorization: `Bearer ${token}` } : {}, [token]);
   const [members, setMembers] = useState<Member[] | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -38,9 +39,14 @@ export function SpaceScopes({ token }: { token: string }) {
 
   useEffect(() => {
     getJson<Member[]>('/api/spaces/current/members', { headers })
-      .then((list) => setMembers(list.filter((member) => member.role !== 'owner')))
+      .then((list) => {
+        const others = list.filter((member) => member.role !== 'owner');
+        setMembers(others);
+        // A member who left scope 'selected' (or the space) closes their editor; it reopens fresh from the server.
+        setOpen((current) => others.some((member) => member.userId === current && member.scope === 'selected') ? current : null);
+      })
       .catch(() => setError('멤버 목록을 불러오지 못했습니다.'));
-  }, [headers]);
+  }, [headers, revision]);
 
   return <section aria-label="멤버별 공개 범위" className="card p-4">
     <h2 className="flex items-center gap-2 text-lg font-semibold"><ShieldCheck className="size-4" />멤버별 공개 범위</h2>
@@ -59,7 +65,7 @@ export function SpaceScopes({ token }: { token: string }) {
               {open === member.userId ? '닫기' : '범위 편집'}</button>}
         </div>
         {member.scope === 'all' && <p className="mt-1 text-xs text-faint">이 공간의 모든 자료를 봅니다. 지정 항목만 보이게 하려면 멤버 설정에서 범위를 '지정 항목만'으로 바꾸세요.</p>}
-        {open === member.userId && <ScopeEditor key={member.userId} member={member} headers={headers} />}
+        {open === member.userId && member.scope === 'selected' && <ScopeEditor key={member.userId} member={member} headers={headers} />}
       </li>)}
     </ul>
   </section>;
