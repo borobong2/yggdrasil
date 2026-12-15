@@ -53,8 +53,8 @@ describe('space grants API (owner only)', () => {
     expect(included.issues.items.map((item: { title: string }) => item.title)).toEqual(['I1']);
     expect(included.documents.items.map((item: { title: string }) => item.title)).toEqual(['D1', 'D2']);
     expect(body.preview.publicLinks).toEqual([{ id: id.D2, title: 'D2' }]); // X has a link too but is out of scope
-    expect(body.preview.excludedLinks.items).toEqual(expect.arrayContaining([{ id: id.X, title: 'X' }, { id: id.I4, title: 'I4' }]));
-    expect(body.preview.excludedLinks.count).toBe(2);
+    expect(body.preview.excludedLinks).toBe(2); // X (linked to I1) and I4 (linked to D2): counted, never named
+    expect(JSON.stringify(body.preview)).not.toMatch(new RegExp(`${id.X}|${id.I4}|"X"|"I4"`));
     expect(await saved()).toEqual([{ subject_type: 'document', subject_id: id.D1 }, { subject_type: 'project', subject_id: id.P1 }]);
     const audit = await pool.query("SELECT actor_id, target_user_id, payload FROM space_audit WHERE space_id = $1 AND kind = 'member.grant'", [S]);
     expect(audit.rows.at(-1)).toMatchObject({ actor_id: A, target_user_id: B });
@@ -62,6 +62,24 @@ describe('space grants API (owner only)', () => {
     const read = await (await call(tokenA, `/api/space-grants/${B}`, { space: S })).json();
     expect(read.grants).toEqual(body.grants);
     expect((await pool.query('SELECT share_token FROM documents WHERE id = $1', [id.D2])).rows[0].share_token).toBeTruthy();
+  });
+
+  it('counts databases and files on live pages only: trash and restore move them out and back', async () => {
+    const child = (await createDocument(S, 'child with db', '', id.D1!)).id;
+    for (const page of [id.D1!, child]) {
+      await pool.query('INSERT INTO databases (id, owner_id, document_id) VALUES ($1, $2, $3)', [crypto.randomUUID(), S, page]);
+      const file = crypto.randomUUID();
+      await pool.query("INSERT INTO document_files (id, owner_id, document_id, path, mime, size) VALUES ($1, $2, $3, $4, 'text/plain', 1)", [file, S, page, `test/${file}`]);
+    }
+    const counts = async () => { const { included } = await (await call(tokenA, `/api/space-grants/preview?subjects=document:${id.D1}`, { space: S })).json();
+      return [included.documents.count, included.databases, included.files]; };
+    expect(await counts()).toEqual([3, 2, 2]);
+    expect((await call(tokenA, `/api/documents/${child}/archive`, { space: S, method: 'POST' })).status).toBe(200);
+    expect(await counts()).toEqual([2, 1, 1]);
+    expect((await call(tokenA, `/api/documents/${child}/restore`, { space: S, method: 'POST' })).status).toBe(200);
+    expect(await counts()).toEqual([3, 2, 2]);
+    await pool.query('DELETE FROM document_files WHERE owner_id = $1', [S]); await pool.query('DELETE FROM databases WHERE owner_id = $1', [S]);
+    await pool.query('DELETE FROM documents WHERE id = $1', [child]);
   });
 
   it('rejects names, other spaces\' ids, unknown types and oversize lists, and keeps the saved grants', async () => {

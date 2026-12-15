@@ -9,7 +9,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 const G = '10000000-0000-4000-8000-000000000001', P1 = '10000000-0000-4000-8000-000000000002', P2 = '10000000-0000-4000-8000-000000000003';
 const E = '10000000-0000-4000-8000-000000000004', D1 = '10000000-0000-4000-8000-000000000005', D2 = '10000000-0000-4000-8000-000000000006';
 const empty = { count: 0, items: [] };
-const preview = (over: Record<string, unknown> = {}) => ({ subjects: [], included: { goals: empty, projects: empty, milestones: empty, epics: empty, issues: empty, documents: empty, rows: 0, databases: 0, files: 0 }, publicLinks: [], excludedLinks: empty, ...over });
+const preview = (over: Record<string, unknown> = {}) => ({ subjects: [], included: { goals: empty, projects: empty, milestones: empty, epics: empty, issues: empty, documents: empty, rows: 0, databases: 0, files: 0 }, publicLinks: [], excludedLinks: 0, ...over });
 const tree = [{ id: G, title: '게임', projects: [
   { id: P1, title: '같은 이름', milestones: [], epics: [{ id: E, title: '에픽', issues: [] }] }, { id: P2, title: '같은 이름', milestones: [], epics: [] }], epics: [] }];
 const docs = [{ id: D1, title: '문서', parentId: null, position: 0, databaseId: null, archivedAt: null }, { id: D2, title: '하위', parentId: D1, position: 0, databaseId: null, archivedAt: null },
@@ -26,7 +26,7 @@ function server(saved: { type: string; id: string }[] = []) {
     if (url.startsWith('/api/space-grants/preview')) return json(preview({
       subjects: [{ type: 'project', id: P1, title: '같은 이름', path: ['게임'] }],
       included: { ...preview().included, projects: { count: 1, items: [{ id: P1, title: '같은 이름' }] }, epics: { count: 1, items: [{ id: E, title: '에픽' }] } },
-      publicLinks: [{ id: D2, title: '하위' }], excludedLinks: { count: 1, items: [{ id: 'x', title: '연결 문서' }] } }));
+      publicLinks: [{ id: D2, title: '하위' }], excludedLinks: 1 }));
     return json({ error: 'unexpected' }, 500);
   });
 }

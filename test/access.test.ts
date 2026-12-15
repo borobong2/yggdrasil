@@ -205,7 +205,8 @@ describe('access (YG-138 scope semantics)', () => {
       expect(await canCreateUnder(ctx('editor'), s)).toBe(false);
     }
     expect(await canCreateUnder(ctx('editor'), null)).toBe(false);
-    expect(await canCreateUnder(ctx('editor', 'all'), null)).toBe(true);
+    expect(await canCreateUnder(ctx('editor', 'all'), null)).toBe(false); // §7: editors never create at the top level
+    expect(await canCreateUnder(ctx('editor', 'all'), subject('goal', 'G2'))).toBe(true);
     expect(await canCreateUnder(ctx('viewer', 'all'), null)).toBe(false);
     expect(await canWrite(ctx('viewer', 'all'), subject('document', 'D1'))).toBe(false);
     expect(await canWrite(ctx('owner', 'all'), subject('document', 'X'))).toBe(true);

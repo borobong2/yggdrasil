@@ -116,11 +116,12 @@ export async function canWrite(ctx: SpaceCtx, subject: Subject): Promise<boolean
 /**
  * Whether the member may create something under `parent` (a project under a goal, an epic under a project or milestone,
  * an issue under an epic, a page, database or file under a page, a row in a database), or at the top level (null):
- * only with the whole space. Moving out of scope is creating under a parent outside it, so it is refused too.
+ * the owner only (contract §7: an editor never creates at the top level, even with scope all). Moving out of scope or
+ * to the top level is creating there, so it is refused too.
  */
 export async function canCreateUnder(ctx: SpaceCtx, parent: Subject | null): Promise<boolean> {
   if (ctx.role === 'viewer') return false;
-  return parent === null ? whole(ctx) : canRead(ctx, parent);
+  return parent === null ? ctx.role === 'owner' : canRead(ctx, parent);
 }
 
 async function exists(query: SQL): Promise<boolean> {

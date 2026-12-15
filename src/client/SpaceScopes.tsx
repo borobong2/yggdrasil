@@ -14,7 +14,7 @@ type Preview = {
   subjects: (Grant & { title: string | null; path: string[] })[];
   included: Record<'goals' | 'projects' | 'milestones' | 'epics' | 'issues' | 'documents', Listed> & { rows: number; databases: number; files: number };
   publicLinks: Item[];
-  excludedLinks: Listed;
+  excludedLinks: number;
 };
 /** A candidate row: `under` is the chain of candidate keys above it (a selected one covers this row). */
 type Candidate = Grant & { title: string; depth: number; under: string[] };
@@ -170,10 +170,9 @@ function PreviewPanel({ preview, count }: { preview: Preview; count: number }) {
       </details>)}
       <p className="text-muted">선택한 영역·프로젝트·에픽·문서 아래에 <strong className="text-ink">이후 새로 생기는 하위 항목도 자동으로 포함</strong>됩니다. 상위 영역·프로젝트는 경로 제목만 보입니다.</p>
     </>}
-    {preview.excludedLinks.count > 0 && <div>
-      <p className="flex items-center gap-1 font-medium"><Link2 className="size-3.5" />연결만 된 자료는 포함되지 않음 ({preview.excludedLinks.count})</p>
-      <p className="text-muted">이슈↔문서 링크로 연결된 범위 밖 자료는 따라가지 않습니다: {preview.excludedLinks.items.map((item) => item.title || '제목 없음').join(', ')}
-        {preview.excludedLinks.count > preview.excludedLinks.items.length && ` 외 ${preview.excludedLinks.count - preview.excludedLinks.items.length}개`}</p>
+    {preview.excludedLinks > 0 && <div>
+      <p className="flex items-center gap-1 font-medium"><Link2 className="size-3.5" />연결만 된 자료는 포함되지 않음</p>
+      <p className="text-muted">이슈↔문서 링크로 연결된 범위 밖 자료 {preview.excludedLinks}건은 따라가지 않습니다. 이 멤버에게 보이지 않습니다.</p>
     </div>}
     {preview.publicLinks.length > 0 && <div role="note" className="rounded-md border border-warn/40 bg-warn-soft p-2">
       <p className="flex items-center gap-1 font-medium"><TriangleAlert className="size-3.5 text-warn" />범위와 별개로 공개 링크로 노출 중 ({preview.publicLinks.length})</p>

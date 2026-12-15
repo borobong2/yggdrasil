@@ -14,8 +14,9 @@ export type GrantPreview = {
   included: Record<'goals' | 'projects' | 'milestones' | 'epics' | 'issues' | 'documents', Listed> & { rows: number; databases: number; files: number };
   /** Pages in scope that already have a public link: anyone with the link can read them, whatever the scope. */
   publicLinks: Item[];
-  /** Linked across the scope boundary: the other side stays out of scope (links are not followed). */
-  excludedLinks: Listed;
+  /** How many items are linked across the scope boundary and stay out (links are not followed). A count only: no
+   * id or title of anything outside the scope goes into the preview. */
+  excludedLinks: number;
 };
 
 const db = () => getDb();
@@ -62,8 +63,10 @@ export async function previewGrants(spaceId: string, grants: GrantTarget[]): Pro
   const pages = ids.length ? await db().select({ id: documents.id, title: documents.title, shareToken: documents.shareToken, row: databaseRows.documentId })
     .from(documents).leftJoin(databaseRows, eq(databaseRows.documentId, documents.id))
     .where(and(inArray(documents.id, ids), isNull(documents.archivedAt))).orderBy(documents.createdAt, documents.id) : [];
-  const count = async (table: typeof databases | typeof documentFiles) => ids.length
-    ? (await db().select({ n: sql<number>`count(*)::int` }).from(table).where(and(eq(table.ownerId, spaceId), inArray(table.documentId, ids))))[0]!.n : 0;
+  // Like the page lists: databases and files on live pages only (a trashed page's come back with it).
+  const live = pages.map((page) => page.id);
+  const count = async (table: typeof databases | typeof documentFiles) => live.length
+    ? (await db().select({ n: sql<number>`count(*)::int` }).from(table).where(and(eq(table.ownerId, spaceId), inArray(table.documentId, live))))[0]!.n : 0;
   const issueRows = await planning('issue', true);
   return {
     subjects: await describe(spaceId, grants),
@@ -73,22 +76,22 @@ export async function previewGrants(spaceId: string, grants: GrantTarget[]): Pro
       rows: pages.filter((page) => page.row).length, databases: await count(databases), files: await count(documentFiles)
     },
     publicLinks: pages.filter((page) => page.shareToken).map(({ id, title }) => ({ id, title })),
-    excludedLinks: listed(await excludedLinks(spaceId, new Set(ids), new Set((await planningRows(spaceId, 'issue', source)).map((row) => row.id))))
+    excludedLinks: (await excludedLinks(spaceId, new Set(ids), new Set((await planningRows(spaceId, 'issue', source)).map((row) => row.id)))).length
   };
 }
 
 /** Each link with one side in scope and the other outside: the outside side, which the member will not get. */
-async function excludedLinks(spaceId: string, pages: Set<string>, inIssues: Set<string>): Promise<Item[]> {
+async function excludedLinks(spaceId: string, pages: Set<string>, inIssues: Set<string>): Promise<string[]> {
   if (!pages.size && !inIssues.size) return [];
-  const links = await db().select({ documentId: documents.id, documentTitle: documents.title, issueId: issues.id, issueTitle: issues.title })
+  const links = await db().select({ documentId: documents.id, issueId: issues.id })
     .from(documentIssueLinks).innerJoin(documents, eq(documents.id, documentIssueLinks.documentId)).innerJoin(issues, eq(issues.id, documentIssueLinks.issueId))
     .where(and(eq(documents.ownerId, spaceId), eq(issues.ownerId, spaceId), isNull(documents.archivedAt), isNull(issues.archivedAt)));
-  const out = new Map<string, Item>();
+  const out = new Set<string>();
   for (const link of links) {
-    if (pages.has(link.documentId) && !inIssues.has(link.issueId)) out.set(`issue:${link.issueId}`, { id: link.issueId, title: link.issueTitle });
-    if (inIssues.has(link.issueId) && !pages.has(link.documentId)) out.set(`document:${link.documentId}`, { id: link.documentId, title: link.documentTitle });
+    if (pages.has(link.documentId) && !inIssues.has(link.issueId)) out.add(`issue:${link.issueId}`);
+    if (inIssues.has(link.issueId) && !pages.has(link.documentId)) out.add(`document:${link.documentId}`);
   }
-  return [...out.values()];
+  return [...out];
 }
 
 /** Each grant's current title and breadcrumb (goal › project, or the page's ancestors); a vanished subject has title null. */
