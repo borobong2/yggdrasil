@@ -48,8 +48,23 @@ export function switchSpace(id: string | null) {
 
 // Public, not per user or space: no header sent or checked (like the public share links).
 const PUBLIC = /^\/api\/(share\/|config$|health$)/;
-// User-level: answered without a space (the list and creation of the user's spaces).
-const SPACELESS = '/api/spaces';
+// User-level: answered without a space (the list and creation of the user's spaces, accepting an invite).
+const SPACELESS = /^\/api\/spaces(\/invites\/accept)?$/;
+
+// An invite link is `#invite/<token>`. The token moves to sessionStorage at once (out of the URL and history), so it
+// survives the sign-in redirect in this tab, and is offered for acceptance once signed in.
+const INVITE_KEY = 'yggdrasil.invite';
+const INVITE = /^#invite\/([A-Za-z0-9_-]{20,200})$/;
+
+/** Call once on load, before installSpace. */
+export function takeInvite() {
+  const token = location.hash.match(INVITE)?.[1];
+  if (!token) return;
+  try { sessionStorage.setItem(INVITE_KEY, token); } catch { /* without storage the link cannot outlive sign-in */ }
+  history.replaceState(null, '', `${location.pathname}${location.search}`);
+}
+export function pendingInvite(): string | null { try { return sessionStorage.getItem(INVITE_KEY); } catch { return null; } }
+export function clearInvite() { try { sessionStorage.removeItem(INVITE_KEY); } catch { /* nothing kept */ } }
 
 /** Call once before rendering the signed-in app. */
 export function installSpace() {
@@ -69,6 +84,10 @@ export function installSpace() {
   // Registered before any view's listener. A hash in another space (a link, a bookmark, Back/Forward) reloads the tab
   // into that space at that URL; views never see it.
   window.addEventListener('hashchange', (event) => {
+    if (INVITE.test(location.hash)) { // an invite link opened in this tab: reload, and takeInvite offers it
+      event.stopImmediatePropagation();
+      return location.reload();
+    }
     const target = location.hash.match(PREFIX)?.[1]?.toLowerCase() ?? null;
     if (target === spaceId) return;
     event.stopImmediatePropagation();
@@ -92,7 +111,7 @@ export function installSpace() {
     const expected = space ?? personalId;
     // Data is shown only when the server says it is this tab's space: a success without the header is dropped too.
     // An error (404 for a space the user cannot open, 401 …) carries no data and passes through.
-    if (response.ok && url.pathname !== SPACELESS ? !answered || answered !== expected : answered && expected && answered !== expected) {
+    if (response.ok && !SPACELESS.test(url.pathname) ? !answered || answered !== expected : answered && expected && answered !== expected) {
       throw new TypeError('Response from another space');
     }
     return response;

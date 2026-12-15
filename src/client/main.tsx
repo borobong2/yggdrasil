@@ -17,7 +17,8 @@ import { TodayView } from './TodayView.js';
 import { CalendarView } from './CalendarView.js';
 import { ReviewView } from './ReviewView.js';
 import { PublicShare } from './PublicShare.js';
-import { appHash, installSpace } from './space.js';
+import { appHash, installSpace, pendingInvite, takeInvite } from './space.js';
+import { InviteAccept, SpaceMembers } from './SpaceMembers.js';
 import { type CurrentSpace, SpaceSwitcher, SpaceUnavailable, useCurrentSpace } from './SpaceSwitcher.js';
 
 const tabs = [
@@ -60,6 +61,8 @@ function App() {
   useEffect(() => { window.scrollTo(0, 0); }, [tab]);
 
   if (auth.config?.supabaseUrl && !auth.session) return <LoginScreen auth={auth} />;
+  const invite = pendingInvite();
+  if (invite && (auth.config || auth.session)) return <InviteAccept token={auth.token} invite={invite} email={auth.session?.user?.email} />;
   return <SignedIn auth={auth} tab={tab} activityRevision={activityRevision} refreshActivity={refreshActivity} />;
 }
 
@@ -100,7 +103,7 @@ function SignedIn({ auth, tab, activityRevision, refreshActivity }: { auth: Retu
         {tab === 'board' && <div className="space-y-6"><BoardView token={token} onActivity={refreshActivity} /><EvidenceList token={token} onActivity={refreshActivity} /></div>}
         {tab === 'activity' && <ActivityTimeline token={token} revision={activityRevision} />}
         {tab === 'review' && <ReviewView token={token} onActivity={refreshActivity} />}
-        {tab === 'settings' && <div className="max-w-2xl space-y-4"><SessionPanel auth={auth} />{space.personal && <><PatSettings token={token} /><GitHubSettings token={token} /></>}<TicketPrefixSettings token={token} />{space.personal && <BriefingSettings token={token} />}</div>}
+        {tab === 'settings' && <div className="max-w-2xl space-y-4"><SessionPanel auth={auth} />{space.role === 'owner' && <SpaceMembers token={token} space={space} />}{space.personal && <><PatSettings token={token} /><GitHubSettings token={token} /></>}<TicketPrefixSettings token={token} />{space.personal && <BriefingSettings token={token} />}</div>}
       </main>
     </div>
     <MobileNav tab={tab} shown={shown} more={<SpaceSwitcher token={token} space={space} />} />
@@ -160,5 +163,5 @@ function Nav({ tab, shown }: { tab: Tab; shown: readonly (typeof tabs)[number][]
 
 // `/s/<token>` is the anonymous read-only view (YG-113): no sign-in, navigation or editor.
 const isPublic = location.pathname.startsWith('/s/');
-if (!isPublic) installSpace();
+if (!isPublic) { takeInvite(); installSpace(); }
 createRoot(document.getElementById('root')!).render(isPublic ? <PublicShare /> : <App />);

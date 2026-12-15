@@ -1,14 +1,19 @@
 import type { MiddlewareHandler } from 'hono';
+import { isInvitedOrMember } from './members.js';
 import { type Space, spaceAuth } from './spaces.js';
 
-/** The authenticated actor. `email` (lowercase) is known for Supabase sessions only. */
-export type User = { id: string; email?: string };
+/**
+ * The authenticated actor. `email` (lowercase) is known for Supabase sessions (and test users given one). `guest`: not
+ * on YGGDRASIL_ALLOWED_EMAILS, signed in only as an invitee or member: no personal space, no new spaces, no PATs.
+ */
+export type User = { id: string; email?: string; guest?: true };
 export type AppEnv = { Variables: { user: User; space: Space } };
 
-const testOwners = new Map<string, User>();
+const testOwners = new Map<string, { user: User; confirmed: boolean }>();
 
-export function installTestOwner(token: string, user: User): void {
-  if (process.env.NODE_ENV === 'test') testOwners.set(token, user);
+/** A test-only bearer token. A user with an email is admitted like a Supabase user (`confirmed` = verified email). */
+export function installTestOwner(token: string, user: User, { confirmed = true }: { confirmed?: boolean } = {}): void {
+  if (process.env.NODE_ENV === 'test') testOwners.set(token, { user, confirmed });
 }
 
 export async function requireUser(request: Request): Promise<User> {
@@ -21,7 +26,8 @@ export async function requireUser(request: Request): Promise<User> {
     }
     throw new UnauthorizedError();
   }
-  if (testOwners.has(token)) return testOwners.get(token)!;
+  const test = testOwners.get(token);
+  if (test) return test.user.email ? admit(test.user.id, test.user.email, test.confirmed) : test.user;
 
   const url = process.env.SUPABASE_URL;
   const key = process.env.SUPABASE_ANON_KEY;
@@ -32,9 +38,21 @@ export async function requireUser(request: Request): Promise<User> {
   });
   if (!response.ok) throw new UnauthorizedError();
 
-  const user = (await response.json()) as { id?: unknown; email?: unknown };
-  if (typeof user.id !== 'string' || !user.id || !isAllowedEmail(user.email)) throw new UnauthorizedError();
-  return { id: user.id, ...(typeof user.email === 'string' ? { email: user.email.toLowerCase() } : {}) };
+  const user = (await response.json()) as { id?: unknown; email?: unknown; email_confirmed_at?: unknown };
+  if (typeof user.id !== 'string' || !user.id) throw new UnauthorizedError();
+  if (typeof user.email !== 'string') {
+    if (!isAllowedEmail(user.email)) throw new UnauthorizedError();
+    return { id: user.id };
+  }
+  return admit(user.id, user.email.toLowerCase(), Boolean(user.email_confirmed_at));
+}
+
+// Allowed emails sign in as before. Anyone else needs a verified email that a live invite names, or an active
+// membership; they sign in as a guest. Checked on every request (no session cache): a revoke or expiry applies at once.
+async function admit(id: string, email: string, confirmed: boolean): Promise<User> {
+  if (isAllowedEmail(email)) return { id, email };
+  if (confirmed && await isInvitedOrMember(id, email)) return { id, email, guest: true };
+  throw new UnauthorizedError();
 }
 
 // YGGDRASIL_ALLOWED_EMAILS is comma-separated and case-insensitive. An empty list denies everyone in

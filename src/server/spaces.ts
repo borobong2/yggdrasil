@@ -28,6 +28,11 @@ export const requestActor = new AsyncLocalStorage<string>();
 // uses the route that will handle the request, so a new static sibling of a listed `:id` route is not let through.
 export const SPACE_AWARE = new Map<string, 'owner' | 'member'>([
   ['GET /api/spaces/current', 'member'],
+  // Member management of the space: owner only (the handlers check isOwner again).
+  ...([
+    'GET /api/spaces/current/members', 'PATCH /api/spaces/current/members/:userId', 'DELETE /api/spaces/current/members/:userId',
+    'GET /api/spaces/current/invites', 'POST /api/spaces/current/invites', 'DELETE /api/spaces/current/invites/:id', 'GET /api/spaces/current/audit'
+  ] as const).map((route): [string, 'owner'] => [route, 'owner']),
   ...([
     'GET /api/activities',
     'GET /api/planning/tree', 'GET /api/search',
@@ -50,7 +55,8 @@ export const SPACE_AWARE = new Map<string, 'owner' | 'member'>([
 ]);
 // User-level, not tied to the current space: they must work even when the header names a space the user cannot open
 // (the client lists spaces on its "cannot open this space" screen) or when the user has no personal space.
-const USER_LEVEL = new Set(['GET /api/spaces', 'POST /api/spaces']);
+// Accepting an invite is user-level too: the invite names its space, and the invitee is not a member yet.
+const USER_LEVEL = new Set(['GET /api/spaces', 'POST /api/spaces', 'POST /api/spaces/invites/accept']);
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -101,14 +107,16 @@ function allows(route: string, space: Space, viaPat: boolean): boolean {
 }
 
 export async function resolveSpace(user: User, id: string): Promise<Space | undefined> {
+  if (user.guest && id === user.id) return undefined; // a guest has no personal space, even one made while allowed
   const found = await membership(user.id, id);
   if (found || id !== user.id) return found;
   await ensurePersonalSpace(user);
   return membership(user.id, id);
 }
 
-/** Lazily creates the user's personal space (id = user id, over the data they already own) and its owner row. */
+/** Lazily creates the user's personal space (id = user id, over the data they already own) and its owner row. Not for guests. */
 export async function ensurePersonalSpace(user: User): Promise<void> {
+  if (user.guest) return;
   await getDb().transaction(async (tx) => {
     await tx.insert(spaces).values({ id: user.id, kind: 'personal', name: PERSONAL_NAME, createdBy: user.id }).onConflictDoNothing();
     await tx.insert(spaceMembers).values({ spaceId: user.id, userId: user.id, email: user.email ?? '', role: 'owner', scope: 'all' }).onConflictDoNothing();
@@ -138,7 +146,7 @@ export async function listSpaces(user: User): Promise<SpaceSummary[]> {
     .from(spaceMembers).innerJoin(spaces, eq(spaces.id, spaceMembers.spaceId))
     .where(and(eq(spaceMembers.userId, user.id), isNull(spaceMembers.revokedAt), isNull(spaces.archivedAt)))
     .orderBy(sql`${spaces.id} = ${user.id} desc`, asc(spaces.createdAt), asc(spaces.id));
-  return rows.map((row) => summary(space(user.id, row)));
+  return rows.filter((row) => !(user.guest && row.id === user.id)).map((row) => summary(space(user.id, row)));
 }
 
 /** A new shared space; its creator is the owner. app_owners gets the id too (documents and databases reference it). */
