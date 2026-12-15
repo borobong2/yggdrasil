@@ -22,6 +22,7 @@ One Cloud Run service + Supabase, plus a daily local `pg_dump`: see the [deploy 
 ## Local database
 
 Run `docker compose up -d postgres`, then `DATABASE_URL=postgres://yggdrasil:yggdrasil@127.0.0.1:54330/yggdrasil npm run db:migrate`. For local browser use only, set `YGGDRASIL_DEV_OWNER_ID` to a UUID; it is ignored in production and bearer tokens still take precedence.
+To try several people locally (spaces, invites, roles), set `YGGDRASIL_DEV_USERS="token:uuid:email,…"`: each bearer token signs in as that synthetic user with a verified email, through the same allowlist and invite rules as a Supabase user. It is ignored entirely when `NODE_ENV=production`. Use made-up addresses (e.g. `@example.test`) and random tokens; nothing is sent anywhere.
 
 ## Run tests
 
