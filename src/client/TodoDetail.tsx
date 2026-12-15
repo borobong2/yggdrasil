@@ -4,7 +4,7 @@ import type { Hold, Issue, Priority, Recurrence, Weekday } from '../contracts/it
 import { recurrenceLabel, weekdayLabels, weekdays } from '../contracts/recurrence.js';
 import { statusLabels } from './format.js';
 import { ACCESS_LOST_TEXT, accessLost, isViewer } from './space.js';
-import { draftFor, dropDraft, keepDraft } from './drafts.js';
+import { draftDiffering, dropDraft, keepDraft } from './drafts.js';
 import { formatDateTime } from './format.js';
 import { TodoLinks } from './LinkChips.js';
 
@@ -36,7 +36,7 @@ export function TodoDetail({ issue, area, headers, onClose, onSaved }: { issue: 
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial.current);
   // YG-139: what is typed is kept in this browser until saved (a 401 closes the dialog with the session), and offered back.
   const saved = `issue:${issue.id}`;
-  const [kept, setKept] = useState(() => { const found = draftFor(saved); return found && JSON.stringify(found.changes) !== JSON.stringify(draft) ? found : null; });
+  const [kept, setKept] = useState(() => draftDiffering(saved, draft));
   useEffect(() => { if (dirty) keepDraft(saved, draft); }, [draft]);
   const saving = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -61,7 +61,7 @@ export function TodoDetail({ issue, area, headers, onClose, onSaved }: { issue: 
   function mayDiscard() {
     return !saving.current && (!dirty || window.confirm('저장하지 않은 변경을 버릴까요? 취소하면 계속 편집합니다.'));
   }
-  function close() { if (mayDiscard()) { if (dirty) dropDraft(saved); onClose(); } }
+  function close() { if (mayDiscard()) { if (dirty) dropDraft(saved, draft); onClose(); } }
 
   async function send(url: string, init: RequestInit) {
     if (saving.current) return;
@@ -82,7 +82,7 @@ export function TodoDetail({ issue, area, headers, onClose, onSaved }: { issue: 
       // YG-139: refused as a member (revoked, or out of scope now): say so and keep the dialog, with what was typed, open.
       if (accessLost(response.status)) throw new Error(`${ACCESS_LOST_TEXT}. 입력한 내용은 이 창에 남아 있습니다.`);
       if (!response.ok) throw new Error('저장하지 못했습니다. 다시 시도하세요.');
-      dropDraft(saved);
+      dropDraft(saved, draft); // only what this save sent: another tab's newer typing stays
       onSaved(await response.json());
       onClose();
     } catch (failure) { setError(failure instanceof Error ? failure.message : '저장하지 못했습니다.'); }
@@ -131,7 +131,7 @@ export function TodoDetail({ issue, area, headers, onClose, onSaved }: { issue: 
       <fieldset disabled={busy || isViewer()} className="min-w-0 flex-1 space-y-3 px-4 py-4">
         {kept && !isViewer() && <p role="status" className="alert flex flex-wrap items-center gap-2">
           <span className="min-w-0 flex-1">저장하지 못한 변경이 이 브라우저에 남아 있습니다 ({formatDateTime(kept.at)}).</span>
-          <button type="button" className="btn h-7 px-2 text-xs" onClick={() => { set(kept.changes as Draft); setKept(null); }}>변경 복원</button>
+          <button type="button" className="btn h-7 px-2 text-xs" onClick={() => { set(kept.changes as Partial<Draft>); setKept(null); }}>변경 복원</button>
           <button type="button" className="btn btn-ghost h-7 px-2 text-xs" onClick={() => { dropDraft(saved); setKept(null); }}>버리기</button></p>}
         <label className="block"><span className="label" id="todo-label-title">제목</span>
           <input className="field" required maxLength={200} {...field('title', 'title')} value={draft.title} onChange={(event) => set({ title: event.target.value })} />{fieldError('title')}</label>

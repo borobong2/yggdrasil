@@ -24,4 +24,19 @@ export function keepDraft(key: string, changes: Record<string, unknown>) {
   write([...list.filter((draft) => !mine(draft, key)), { user, space: spaceId, key, changes: { ...old?.changes, ...changes }, at: new Date().toISOString() }]);
 }
 export function draftFor(key: string): Draft | null { return all().find((draft) => mine(draft, key)) ?? null; }
-export function dropDraft(key: string) { write(all().filter((draft) => !mine(draft, key))); }
+/**
+ * After a save: drops only the fields whose kept value is what that save sent. Tabs share the store, so a field another
+ * tab changed since (newer, unsaved) stays. Without `saved` (the user's 버리기) the whole draft goes.
+ */
+export function dropDraft(key: string, saved?: Record<string, unknown>) {
+  const list = all();
+  const draft = list.find((item) => mine(item, key));
+  if (!draft) return;
+  const rest = saved ? Object.fromEntries(Object.entries(draft.changes).filter(([field, value]) => !(field in saved) || JSON.stringify(saved[field]) !== JSON.stringify(value))) : {};
+  write(Object.keys(rest).length ? list.map((item) => item === draft ? { ...draft, changes: rest } : item) : list.filter((item) => item !== draft));
+}
+/** The kept fields that differ from what is shown now; null when there are none. */
+export function draftDiffering(key: string, current: Record<string, unknown>): Draft | null {
+  const draft = draftFor(key);
+  return draft && Object.entries(draft.changes).some(([field, value]) => JSON.stringify(current[field]) !== JSON.stringify(value)) ? draft : null;
+}

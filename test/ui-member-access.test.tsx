@@ -7,7 +7,7 @@ import { TodoDetail } from '../src/client/TodoDetail';
 import { SpaceMembers } from '../src/client/SpaceMembers';
 import { SpaceScopes } from '../src/client/SpaceScopes';
 import { setRole } from '../src/client/space';
-import { draftFor, keepDraft, setDraftUser } from '../src/client/drafts';
+import { draftFor, dropDraft, keepDraft, setDraftUser } from '../src/client/drafts';
 import { todo } from './ui-fixtures';
 import type { Document } from '../src/contracts/items';
 
@@ -142,4 +142,24 @@ it('keeps a todo dialog\'s typing when the session closes it, and offers it back
   expect((screen.getByLabelText('제목') as HTMLInputElement).value).not.toBe('닫히기 전 입력');
   fireEvent.click(await screen.findByText('변경 복원'));
   expect((screen.getByLabelText('제목') as HTMLInputElement).value).toBe('닫히기 전 입력');
+});
+
+it('a late save from one tab clears only what it sent: another tab\'s newer kept edit stays', async () => {
+  setDraftUser('editor@x');
+  let answer: (response: Response) => void = () => {};
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
+    if (init?.method === 'PATCH') return new Promise<Response>((resolve) => { answer = resolve; });
+    return json(path === '/api/issues' ? [] : path.endsWith('/issue-links') ? [] : docs);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  render(<DocumentsWorkspace token="" />);
+  fireEvent.click(within(await screen.findByLabelText('페이지 트리')).getByText('받은 문서'));
+  fireEvent.change(await screen.findByLabelText('제목'), { target: { value: '첫 탭 제목' } });
+  await waitFor(() => expect(fetcher.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(true), { timeout: 3000 });
+  keepDraft('document:granted', { title: '둘째 탭 제목' }); // the other tab, typing after this save left
+  answer(json({ ...docs[0], title: '첫 탭 제목' }));
+  await screen.findByText('저장됨');
+  expect(draftFor('document:granted')?.changes).toEqual({ title: '둘째 탭 제목' });
+  dropDraft('document:granted', { title: '둘째 탭 제목' }); // that tab's own save, later: now it goes
+  expect(draftFor('document:granted')).toBeNull();
 });

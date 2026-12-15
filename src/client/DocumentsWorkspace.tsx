@@ -13,7 +13,7 @@ import { formatDateTime, statusLabels } from './format.js';
 import { FileToken, reportUpload, startUpload, useUploadFailure } from './files.js';
 import { ACCESS_LOST_TEXT, accessLost, appHash, isSpaceOwner, isViewer, replaceHash, spaceHash } from './space.js';
 import { DatabaseTable } from './DatabaseTable.js';
-import { draftFor, dropDraft, keepDraft } from './drafts.js';
+import { draftDiffering, dropDraft, keepDraft } from './drafts.js';
 import { ReadOnlyBody } from './PublicShare.js';
 
 type Props = { token: string };
@@ -114,7 +114,7 @@ export function DocumentsWorkspace({ token }: Props) {
     const onLeave = () => {
       commitDraft();
       const send = (path: string, body: unknown, saved?: () => void) => void fetch(path, { method: 'PATCH', headers: { ...headers, ...json }, body: JSON.stringify(body), keepalive: true }).then((response) => { if (response.ok) saved?.(); }, () => {});
-      for (const job of pending.current.values()) send(`/api/documents/${job.id}`, job.changes, () => dropDraft(`document:${job.id}`));
+      for (const job of pending.current.values()) send(`/api/documents/${job.id}`, job.changes, () => dropDraft(`document:${job.id}`, job.changes));
       const open = valuesOf.current;
       if (open) for (const cell of unsavedCells(open.databaseId)) if (cell.rowId === open.rowId && cell.propertyId !== 'title') send(`/api/databases/${open.databaseId}/rows/${open.rowId}`, { values: { [cell.propertyId]: cell.value } });
     };
@@ -147,7 +147,7 @@ export function DocumentsWorkspace({ token }: Props) {
         setStatus(accessLost(response?.status) ? 'denied' : 'error'); return false;
       }
       const saved: Document = await response.json();
-      if (!pending.current.has(job.id)) dropDraft(`document:${job.id}`);
+      dropDraft(`document:${job.id}`, job.changes); // only what this save sent: a newer edit (this tab or another) stays
       setDocuments((all) => all.map((d) => d.id === saved.id ? { ...d, updatedAt: saved.updatedAt } : d));
       if (!pending.current.size) setStatus('saved');
       return true;
@@ -358,8 +358,7 @@ export function DocumentsWorkspace({ token }: Props) {
   const saveStatus = status === 'error' || status === 'denied' ? <button type="button" className="underline text-danger" onClick={() => void retry()}>{statusText[status]}</button> : statusText[status];
   const viewer = isViewer();
   // An edit this browser kept but the server never took (signed out, or access lost then): offered back, not applied.
-  const kept = selected && !viewer && !pending.current.has(selected.id) ? draftFor(`document:${selected.id}`) : null;
-  const offered = kept && Object.entries(kept.changes).some(([key, value]) => selected![key as keyof Document] !== value) ? kept : null;
+  const offered = selected && !viewer && !pending.current.has(selected.id) ? draftDiffering(`document:${selected.id}`, selected) : null;
   function restoreDraft() { if (!selected || !offered) return; edit(selected.id, offered.changes); setRestored((n) => n + 1); }
   function discardDraft() { if (!selected) return; dropDraft(`document:${selected.id}`); setRestored((n) => n + 1); }
   const pages = documents.filter((d) => !d.databaseId); // database rows live in their table, not the page list
