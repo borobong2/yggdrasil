@@ -12,9 +12,11 @@ function all(): Draft[] { try { return JSON.parse(localStorage.getItem(STORE) ??
 function write(list: Draft[]) { try { if (list.length) localStorage.setItem(STORE, JSON.stringify(list)); else localStorage.removeItem(STORE); } catch { /* without storage only the screen keeps it */ } }
 const mine = (draft: Draft, key: string) => draft.user === user && draft.space === spaceId && draft.key === key;
 
-/** The signed-in user (their email): another user's drafts are discarded. */
+/** The signed-in user (their email): another user's drafts are discarded. Signed out ('') is nobody, not someone
+ * else: a 401 or a revoked last membership keeps every draft for its user's next sign-in. */
 export function setDraftUser(value: string) {
   user = value;
+  if (!value) return;
   const list = all();
   if (list.some((draft) => draft.user !== value)) write(list.filter((draft) => draft.user === value));
 }

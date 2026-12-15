@@ -29,6 +29,8 @@ export async function requireUser(request: Request): Promise<User> {
   }
   const test = testOwners.get(token);
   if (test) return test.user.email ? admit(test.user.id, test.user.email, test.confirmed) : test.user;
+  const development = developmentUser(token);
+  if (development) return admit(development.id, development.email, true);
 
   const url = process.env.SUPABASE_URL;
   const key = process.env.SUPABASE_ANON_KEY;
@@ -56,6 +58,17 @@ async function admit(id: string, email: string, confirmed: boolean): Promise<Use
   if (isAllowedEmail(email)) return { id, email, ...verified };
   if (confirmed && await isInvitedOrMember(id, email)) return { id, email, ...verified, guest: true };
   throw new UnauthorizedError();
+}
+
+// Local multi-user demos only: YGGDRASIL_DEV_USERS="token:uuid:email,…" maps bearer tokens to synthetic users, who are
+// admitted exactly like verified Supabase users (allowlist, invites, guests). Ignored entirely when NODE_ENV=production.
+function developmentUser(token: string): { id: string; email: string } | undefined {
+  if (process.env.NODE_ENV === 'production') return undefined;
+  for (const entry of (process.env.YGGDRASIL_DEV_USERS ?? '').split(',')) {
+    const [key, id, email, ...rest] = entry.trim().split(':');
+    if (key && key === token && id && isUuid(id) && email?.includes('@') && rest.length === 0) return { id, email: email.toLowerCase() };
+  }
+  return undefined;
 }
 
 // YGGDRASIL_ALLOWED_EMAILS is comma-separated and case-insensitive. An empty list denies everyone in
