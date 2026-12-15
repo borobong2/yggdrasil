@@ -8,7 +8,7 @@ import { formatDue, HoldBadge, isOverdue, PriorityBadge } from './format.js';
 import { calendarBlockMinutes, timeLanes } from './calendar-layout.js';
 import { CalendarCreate } from './CalendarCreate.js';
 import { TodoDetail } from './TodoDetail.js';
-import { appHash, replaceHash } from './space.js';
+import { appHash, replaceHash, spaceHash } from './space.js';
 
 // YG-30 calendar. Position lives in the hash (#/calendar/<mode>/<day>); data comes from GET /api/calendar for the visible range.
 const modeLabels: Record<CalendarMode, string> = { month: '월', week: '주', '3day': '3일', day: '일', list: '목록' };
@@ -110,7 +110,7 @@ export function CalendarView({ token, onActivity }: { token: string; onActivity?
   reload.current = load;
   useEffect(() => { void load(); return () => { request.current++; }; }, [queryKey]);
 
-  const go = (nextMode: CalendarMode, nextDay: string) => { location.hash = `#/calendar/${nextMode}/${nextDay}`; };
+  const go = (nextMode: CalendarMode, nextDay: string) => { location.hash = spaceHash(`#/calendar/${nextMode}/${nextDay}`); };
 
   // Places a todo in the right list for the current range after a local or server change.
   const place = (view: Calendar, todo: Todo): Calendar => {

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
-import { type Role, setPersonalId, type SpaceSummary, spaceId, switchSpace } from './space.js';
+import { type Role, type SpaceSummary, spaceId, switchSpace } from './space.js';
 
 const roleLabel: Record<Role, string> = { owner: '소유자', editor: '편집자', viewer: '열람자' };
 const auth = (token: string): Record<string, string> => token ? { authorization: `Bearer ${token}` } : {};
@@ -17,9 +17,7 @@ export function useCurrentSpace(token: string, ready: boolean): CurrentSpace {
       const response = await fetch('/api/spaces/current', { headers: auth(token) }).catch(() => null);
       if (!live) return;
       if (response?.ok) {
-        const space = await response.json() as SpaceSummary;
-        if (space.personal) setPersonalId(space.id);
-        return setState({ status: 'ok', space });
+        return setState({ status: 'ok', space: await response.json() as SpaceSummary });
       }
       if (response?.status === 404 && !spaceId) {
         const listed = await fetch('/api/spaces', { headers: auth(token) }).catch(() => null);

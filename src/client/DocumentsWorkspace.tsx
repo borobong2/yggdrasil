@@ -353,7 +353,7 @@ export function DocumentsWorkspace({ token }: Props) {
   const linked = issues.filter((issue) => links.includes(issue.id));
   if (showVisuals) return <Suspense fallback={<p role="status" className="py-12 text-center text-muted">시각화를 불러오는 중…</p>}><StudyVisuals /></Suspense>;
 
-  async function openVisuals() { if (await flush()) { location.hash = '#/documents/visuals'; setShowVisuals(true); } }
+  async function openVisuals() { if (await flush()) { location.hash = spaceHash('#/documents/visuals'); setShowVisuals(true); } }
 
   return <section ref={root} aria-label="문서" className={`grid gap-4 ${htmlSelected ? 'xl:grid-cols-[280px_minmax(0,1fr)]' : 'md:grid-cols-[248px_minmax(0,1fr)] xl:grid-cols-[280px_minmax(0,1fr)]'} md:gap-6`}>
     <aside aria-label="페이지 목록" className={`h-fit space-y-4 md:sticky md:top-16 ${selected ? htmlSelected ? 'max-xl:hidden' : 'max-md:hidden' : ''}`}>

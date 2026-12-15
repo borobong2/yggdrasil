@@ -5,7 +5,7 @@ import { ArrowLeft, ArrowRight, Pause, Play } from 'lucide-react';
 import { studyVisuals, visualForHash, stepAtFrame, frameForStep, FRAMES_PER_STEP, VISUAL_FPS } from './study-visuals.js';
 import type { StudyVisual } from './study-visuals.js';
 import { StudyVisualScene, VisualDiagram } from './StudyVisualScene.js';
-import { appHash } from './space.js';
+import { appHash, spaceHash } from './space.js';
 
 export default function StudyVisuals() {
  const [hash,setHash]=useState(()=>appHash());
@@ -13,7 +13,7 @@ export default function StudyVisuals() {
  const visual=visualForHash(hash);
  if(visual) return <VisualLesson key={visual.id} visual={visual}/>;
  return <section aria-label="시각화 모음" className="mx-auto max-w-5xl">
-  <button type="button" className="btn btn-ghost mb-5 min-h-11" onClick={()=>{location.hash='#/documents';}}><ArrowLeft/>문서로</button>
+  <button type="button" className="btn btn-ghost mb-5 min-h-11" onClick={()=>{location.hash=spaceHash('#/documents');}}><ArrowLeft/>문서로</button>
   <h2 className="text-[28px] font-semibold tracking-tight">작게 보는 개념</h2>
   <p className="mt-2 max-w-xl text-base leading-7 text-muted">한 개념씩 그림을 움직여 보세요. 직접 단계를 넘기거나 짧게 전체 재생할 수 있습니다.</p>
   {hash!=='#/documents/visuals'&&<p role="status" className="mt-3 text-sm text-muted">이 항목은 없습니다. 아래 모음에서 골라주세요.</p>}
@@ -36,7 +36,7 @@ function VisualLesson({visual}:{visual:StudyVisual}) {
  },[visual]);
  function go(next:number){player.current?.pause();player.current?.seekTo(frameForStep(next,visual));setStep(Math.max(0,Math.min(visual.steps.length-1,next)));}
  return <section aria-label={`${visual.title} 학습`} className="mx-auto max-w-3xl">
-  <div className="mb-5 flex items-center justify-between gap-3"><button type="button" className="btn btn-ghost min-h-11" onClick={()=>{location.hash='#/documents/visuals';}}><ArrowLeft/>모음으로</button><span className="text-sm tabular-nums text-muted" aria-live="polite">{step+1} / {visual.steps.length}단계</span></div>
+  <div className="mb-5 flex items-center justify-between gap-3"><button type="button" className="btn btn-ghost min-h-11" onClick={()=>{location.hash=spaceHash('#/documents/visuals');}}><ArrowLeft/>모음으로</button><span className="text-sm tabular-nums text-muted" aria-live="polite">{step+1} / {visual.steps.length}단계</span></div>
   <h2 className="text-[28px] font-semibold tracking-tight">{visual.title}</h2>
   <p className="mb-5 mt-1 text-sm leading-6 text-muted">{visual.description}</p>
   <div className="overflow-hidden rounded-xl border border-line bg-surface" data-visual-player>

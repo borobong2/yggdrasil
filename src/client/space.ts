@@ -22,9 +22,8 @@ function initialSpace(): string | null {
 }
 
 export let spaceId: string | null = null;
-/** The personal space's id once known: personal-space responses are checked against it. */
+/** The personal space's id, learned from the server's answer to /api/spaces/current in a personal tab. */
 let personalId: string | null = null;
-export function setPersonalId(id: string) { personalId = id; }
 
 /** location.hash without the space prefix: what views route on. */
 export function appHash(): string {
@@ -32,7 +31,7 @@ export function appHash(): string {
   return match ? match[2] ? `#${match[2]}` : '' : location.hash;
 }
 
-/** The URL hash for an app hash in this tab's space. */
+/** The URL hash for an app hash in this tab's space. Every in-app navigation goes through it. */
 export function spaceHash(hash: string): string {
   return spaceId ? `#s/${spaceId}/${hash.replace(/^#/, '')}` : hash;
 }
@@ -40,28 +39,47 @@ export function spaceHash(hash: string): string {
 /** Replace the current history entry's hash, keeping the space prefix. */
 export function replaceHash(hash: string) { history.replaceState(null, '', spaceHash(hash)); }
 
+/** Open another space (null = personal) at its start page: a new history entry, then a reload. */
 export function switchSpace(id: string | null) {
   remember(id);
   history.pushState(null, '', `${location.pathname}${location.search}${id ? `#s/${id}/` : ''}`);
   location.reload();
 }
 
+// Public, not per user or space: no header sent or checked (like the public share links).
+const PUBLIC = /^\/api\/(share\/|config$|health$)/;
+// User-level: answered without a space (the list and creation of the user's spaces).
+const SPACELESS = '/api/spaces';
+
 /** Call once before rendering the signed-in app. */
 export function installSpace() {
   spaceId = initialSpace();
   remember(spaceId);
   if (spaceId && !PREFIX.test(location.hash)) replaceHash(location.hash);
-  // Registered before any view's listener, so views read an already normalized hash.
-  window.addEventListener('hashchange', () => {
-    const prefixed = location.hash.match(PREFIX)?.[1]?.toLowerCase() ?? null;
-    if (prefixed && prefixed !== spaceId) return switchSpace(prefixed); // a link into another space
-    if (!prefixed && spaceId) replaceHash(location.hash); // in-app navigation (href="#/today") stays in this space
+  // In-app links are written without the prefix (href="#/today"): give them this tab's prefix before they are followed,
+  // copied or opened in a new tab. So an unprefixed hash arriving later is a personal-space link (or Back to one).
+  const prefixLink = (event: Event) => {
+    const link = event.target instanceof Element ? event.target.closest('a[href^="#"]') : null;
+    const href = link?.getAttribute('href');
+    if (link && href && spaceId && !PREFIX.test(href)) link.setAttribute('href', spaceHash(href));
+  };
+  document.addEventListener('pointerdown', prefixLink, true);
+  document.addEventListener('focusin', prefixLink, true);
+  document.addEventListener('click', prefixLink, true);
+  // Registered before any view's listener. A hash in another space (a link, a bookmark, Back/Forward) reloads the tab
+  // into that space at that URL; views never see it.
+  window.addEventListener('hashchange', (event) => {
+    const target = location.hash.match(PREFIX)?.[1]?.toLowerCase() ?? null;
+    if (target === spaceId) return;
+    event.stopImmediatePropagation();
+    remember(target);
+    location.reload();
   });
 
   const original = window.fetch.bind(window);
   window.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-    if (url.origin !== location.origin || !/^\/(api|files)\//.test(url.pathname) || url.pathname.startsWith('/api/share/')) return original(input, init);
+    if (url.origin !== location.origin || !/^\/(api|files)\//.test(url.pathname) || PUBLIC.test(url.pathname)) return original(input, init);
     const space = spaceId;
     let response: Response;
     if (space) {
@@ -69,10 +87,14 @@ export function installSpace() {
       headers.set(SPACE_HEADER, space);
       response = await original(input, { ...init, headers });
     } else response = await original(input, init);
-    // A response resolved in another space than this tab's is dropped, never shown.
-    const answered = response.headers.get(SPACE_HEADER);
+    const answered = response.headers.get(SPACE_HEADER)?.toLowerCase() ?? null;
+    if (!space && !personalId && url.pathname === '/api/spaces/current' && response.ok) personalId = answered;
     const expected = space ?? personalId;
-    if (answered && expected && answered !== expected) throw new TypeError('Response from another space');
+    // Data is shown only when the server says it is this tab's space: a success without the header is dropped too.
+    // An error (404 for a space the user cannot open, 401 …) carries no data and passes through.
+    if (response.ok && url.pathname !== SPACELESS ? !answered || answered !== expected : answered && expected && answered !== expected) {
+      throw new TypeError('Response from another space');
+    }
     return response;
   };
 }

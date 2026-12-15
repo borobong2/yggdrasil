@@ -4,7 +4,7 @@ import type { Todo } from '../contracts/items.js';
 import { addDays, reviewDocumentTitle, weekStart, type WeekReview } from '../contracts/review.js';
 import { DueBadge, PriorityBadge } from './format.js';
 import { TodoDetail } from './TodoDetail.js';
-import { appHash } from './space.js';
+import { appHash, spaceHash } from './space.js';
 
 // YG-43 주간 회고. The week lives in the hash (#/review/2026-10-12) so prev/next and reload keep it.
 const weekFromHash = () => appHash().match(/^#\/review\/(\d{4}-\d{2}-\d{2})$/)?.[1];
@@ -35,18 +35,18 @@ export function ReviewView({ token, onActivity }: { token: string; onActivity?: 
   }
   useEffect(() => { setReview(null); void load(start); }, [token, start]);
 
-  const go = (days: number) => { location.hash = `#/review/${addDays(start, days)}`; };
+  const go = (days: number) => { location.hash = spaceHash(`#/review/${addDays(start, days)}`); };
   const thisWeek = weekStart(new Date());
 
   async function openDocument() {
     if (!review) return;
-    if (review.documentId) { location.hash = `#document-${review.documentId}`; return; }
+    if (review.documentId) { location.hash = spaceHash(`#document-${review.documentId}`); return; }
     setBusy(true);
     try {
       const body = `## 잘된 것\n\n- \n\n## 아쉬운 것\n\n- \n\n## 다음 주에 바꿀 것\n\n- \n`;
       const response = await fetch('/api/documents', { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ title: reviewDocumentTitle(review.start), body }) });
       if (!response.ok) throw new Error();
-      location.hash = `#document-${(await response.json() as { id: string }).id}`;
+      location.hash = spaceHash(`#document-${(await response.json() as { id: string }).id}`);
     } catch { setError('회고 문서를 만들지 못했습니다.'); setBusy(false); }
   }
 
