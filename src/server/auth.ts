@@ -1,7 +1,9 @@
 import type { MiddlewareHandler } from 'hono';
+import { type Space, spaceAuth } from './spaces.js';
 
-export type User = { id: string };
-export type AppEnv = { Variables: { user: User } };
+/** The authenticated actor. `email` (lowercase) is known for Supabase sessions only. */
+export type User = { id: string; email?: string };
+export type AppEnv = { Variables: { user: User; space: Space } };
 
 const testOwners = new Map<string, User>();
 
@@ -32,7 +34,7 @@ export async function requireUser(request: Request): Promise<User> {
 
   const user = (await response.json()) as { id?: unknown; email?: unknown };
   if (typeof user.id !== 'string' || !user.id || !isAllowedEmail(user.email)) throw new UnauthorizedError();
-  return { id: user.id };
+  return { id: user.id, ...(typeof user.email === 'string' ? { email: user.email.toLowerCase() } : {}) };
 }
 
 // YGGDRASIL_ALLOWED_EMAILS is comma-separated and case-insensitive. An empty list denies everyone in
@@ -50,7 +52,7 @@ export const ownerAuth: MiddlewareHandler<AppEnv> = async (context, next) => {
     if (error instanceof UnauthorizedError) return context.json({ error: 'Unauthorized' }, 401);
     throw error;
   }
-  await next();
+  return spaceAuth(context, next);
 };
 
 class UnauthorizedError extends Error {}

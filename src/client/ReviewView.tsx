@@ -4,9 +4,10 @@ import type { Todo } from '../contracts/items.js';
 import { addDays, reviewDocumentTitle, weekStart, type WeekReview } from '../contracts/review.js';
 import { DueBadge, PriorityBadge } from './format.js';
 import { TodoDetail } from './TodoDetail.js';
+import { appHash } from './space.js';
 
 // YG-43 주간 회고. The week lives in the hash (#/review/2026-10-12) so prev/next and reload keep it.
-const weekFromHash = () => location.hash.match(/^#\/review\/(\d{4}-\d{2}-\d{2})$/)?.[1];
+const weekFromHash = () => appHash().match(/^#\/review\/(\d{4}-\d{2}-\d{2})$/)?.[1];
 const short = (day: string) => { const [, m, d] = day.split('-').map(Number); return `${m}/${d}`; };
 const minutes = (value: number | null) => value ? `${value}분` : '—';
 const done = (todo: Todo) => new Date(todo.completedAt!).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric', weekday: 'short', timeZone: 'Asia/Seoul' });

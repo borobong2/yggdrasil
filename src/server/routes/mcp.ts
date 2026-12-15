@@ -4,12 +4,16 @@ import type { AppEnv } from '../auth.js';
 import type { DeliveryPlanProvider } from '../openai.js';
 import { authenticatePat } from '../pats.js';
 import { createMcpServer } from '../mcp.js';
+import { SPACE_HEADER } from '../spaces.js';
 
 export function registerMcpRoutes(app: Hono<AppEnv>, provider?: DeliveryPlanProvider): void {
   app.all('/mcp', async (context) => {
     const token = context.req.header('authorization')?.match(/^Bearer (.+)$/i)?.[1];
     const owner = token ? await authenticatePat(token) : undefined;
     if (!owner) return context.json({ error: 'Unauthorized' }, 401);
+    // Personal-only: a PAT acts in its owner's personal space; any other space header is a space it cannot open.
+    const space = context.req.header(SPACE_HEADER);
+    if (space !== undefined && space.toLowerCase() !== owner.id) return context.json({ error: 'Not found' }, 404);
     const origin = context.req.header('origin');
     if (origin) {
       const source = URL.canParse(origin) ? new URL(origin) : undefined;

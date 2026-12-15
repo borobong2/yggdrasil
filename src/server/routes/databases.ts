@@ -9,7 +9,7 @@ import { ownerOrPat } from './pats.js';
 export function registerDatabaseRoutes(app: Hono<AppEnv>): void {
   // PATs too: scripts/notion-db-import.ts writes databases over HTTP, as the Notion import writes documents.
   app.use('/api/databases/*', ownerOrPat);
-  const owner = (c: Context<AppEnv>) => c.get('user').id;
+  const owner = (c: Context<AppEnv>) => c.get('space').id;
   // Auth for this one (session or PAT) comes from the document routes' `/api/documents/*`. An `id` key given is checked
   // as one, null included: only a body without it gets a new id.
   app.post('/api/documents/:id/databases', async (c) => { const body = await bodyOf(c); return execute(c, () => createDatabase(owner(c), c.req.param('id'), typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '', 'id' in body ? body.id : undefined), 201); });

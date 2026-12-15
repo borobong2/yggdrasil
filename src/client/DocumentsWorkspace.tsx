@@ -11,12 +11,13 @@ import type { PropertyValue } from '../contracts/databases.js';
 import type { DatabaseContext } from './BlockEditor.js';
 import { statusLabels } from './format.js';
 import { FileToken, reportUpload, startUpload, useUploadFailure } from './files.js';
+import { appHash, replaceHash, spaceHash } from './space.js';
 
 type Props = { token: string };
 type Status = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
 type SaveJob = { id: string; changes: Record<string, unknown> };
 type Zone = 'before' | 'after' | 'inside';
-const visualRoute = () => location.hash === '#/documents/visuals' || location.hash.startsWith('#/documents/visuals/');
+const visualRoute = () => appHash() === '#/documents/visuals' || appHash().startsWith('#/documents/visuals/');
 const StudyVisuals = lazy(() => import('./StudyVisuals.js').catch(() => ({ default: () => <div role="alert" className="alert">시각화를 불러오지 못했습니다. <button type="button" className="underline" onClick={() => location.reload()}>다시 불러오기</button></div> })));
 const json = { 'content-type': 'application/json' };
 const untitled = '제목 없음';
@@ -25,7 +26,7 @@ const statusText: Record<Status, string> = { idle: '', dirty: '저장 대기…'
 const expandedKey = 'yggdrasil-docs-expanded';
 const wideKey = 'yggdrasil-docs-wide';
 // `#document-<page>` opens a page; `/row-<id>` adds one of its database rows in the side panel.
-const route = () => location.hash.match(/^#document-([0-9a-f-]{36})(?:\/row-([0-9a-f-]{36}))?$/);
+const route = () => appHash().match(/^#document-([0-9a-f-]{36})(?:\/row-([0-9a-f-]{36}))?$/);
 const hashId = () => route()?.[1] ?? null;
 const hashRow = () => route()?.[2] ?? null;
 const hashFor = (id: string | null, row: string | null = null) => id ? `#document-${id}${row ? `/row-${row}` : ''}` : '#/documents';
@@ -91,18 +92,18 @@ export function DocumentsWorkspace({ token }: Props) {
   useEffect(() => {
     const onHash = async () => {
       commitDraft();
-      const target = location.hash;
+      const target = location.hash; const app = appHash();
       if (!hashRow()) rowPushed.current = false;
-      if (!visualRoute() && !hashId() && target !== '#/documents') return;
+      if (!visualRoute() && !hashId() && app !== '#/documents') return;
       // Do not reload server documents over unsaved local edits when crossing the visual view.
       if (!await flush()) {
         // Back/forward already moved the URL; put it back to what is on screen, which stays open with its edits.
-        if (location.hash === target) history.replaceState(null, '', hashFor(shown.current.id, shown.current.row));
+        if (location.hash === target) replaceHash(hashFor(shown.current.id, shown.current.row));
         return;
       }
       if (location.hash !== target) return;
       setShowVisuals(visualRoute());
-      const id = hashId(); if (id || target === '#/documents') await open(id, hashRow());
+      const id = hashId(); if (id || app === '#/documents') await open(id, hashRow());
     };
     const onLeave = () => {
       commitDraft();
@@ -196,7 +197,7 @@ export function DocumentsWorkspace({ token }: Props) {
     goneRow.current = null; // a newly shown row is guarded until its table says otherwise
     setSelectedId(id); setRowId(id ? row : null); setStatus('idle');
     if (!row) setFull(false);
-    history.replaceState(null, '', hashFor(id, row));
+    replaceHash(hashFor(id, row));
     if (id) setExpanded((current) => new Set([...current, ...ancestors(documents.find((d) => d.id === id) ?? null).map((d) => d.id)]));
   }
 
@@ -220,8 +221,8 @@ export function DocumentsWorkspace({ token }: Props) {
     if (!host) return;
     if (trigger) rowTrigger.current = trigger; // only now: a refused switch keeps focus returning to the open row's button
     // One history entry for the panel: Back closes it, switching rows replaces it.
-    if (hashRow()) location.replace(hashFor(host, id));
-    else { rowPushed.current = true; location.hash = hashFor(host, id); }
+    if (hashRow()) location.replace(spaceHash(hashFor(host, id)));
+    else { rowPushed.current = true; location.hash = spaceHash(hashFor(host, id)); }
   }
   async function closeRow() {
     commitDraft();

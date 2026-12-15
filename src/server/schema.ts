@@ -254,3 +254,58 @@ export const briefingSettings = pgTable('briefing_settings', {
   sendTime: text('send_time').notNull().default('07:00'),
   lastSentDate: date('last_sent_date', { mode: 'string' })
 });
+
+// Spaces (drizzle/0027). A space id is the owner_id value of every table above; a personal space's id is its user's id.
+export const spaces = pgTable('spaces', {
+  id: uuid('id').primaryKey(),
+  kind: text('kind').$type<'personal' | 'shared'>().notNull(),
+  name: text('name').notNull(),
+  createdBy: uuid('created_by').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  archivedAt: timestamp('archived_at', { withTimezone: true })
+});
+
+export const spaceMembers = pgTable('space_members', {
+  spaceId: uuid('space_id').notNull().references(() => spaces.id, { onDelete: 'cascade' }),
+  userId: uuid('user_id').notNull(),
+  email: text('email').notNull(),
+  role: text('role').$type<'owner' | 'editor' | 'viewer'>().notNull(),
+  scope: text('scope').$type<'all' | 'selected'>().notNull().default('selected'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  revokedAt: timestamp('revoked_at', { withTimezone: true })
+}, (table) => [primaryKey({ columns: [table.spaceId, table.userId] })]);
+
+export const spaceGrants = pgTable('space_grants', {
+  spaceId: uuid('space_id').notNull().references(() => spaces.id, { onDelete: 'cascade' }),
+  userId: uuid('user_id').notNull(),
+  subjectType: text('subject_type').$type<'goal' | 'project' | 'epic' | 'document'>().notNull(),
+  subjectId: uuid('subject_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull()
+}, (table) => [primaryKey({ columns: [table.spaceId, table.userId, table.subjectType, table.subjectId] })]);
+
+export const spaceInvites = pgTable('space_invites', {
+  id: uuid('id').primaryKey(),
+  spaceId: uuid('space_id').notNull().references(() => spaces.id, { onDelete: 'cascade' }),
+  email: text('email').notNull(),
+  role: text('role').$type<'editor' | 'viewer'>().notNull(),
+  scope: text('scope').$type<'all' | 'selected'>().notNull().default('selected'),
+  grants: jsonb('grants').$type<{ type: 'goal' | 'project' | 'epic' | 'document'; id: string }[]>().notNull().default([]),
+  tokenHash: text('token_hash').notNull().unique(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  createdBy: uuid('created_by').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  acceptedAt: timestamp('accepted_at', { withTimezone: true }),
+  acceptedBy: uuid('accepted_by'),
+  revokedAt: timestamp('revoked_at', { withTimezone: true })
+});
+
+export const spaceAudit = pgTable('space_audit', {
+  id: uuid('id').primaryKey(),
+  spaceId: uuid('space_id').notNull().references(() => spaces.id, { onDelete: 'cascade' }),
+  actorId: uuid('actor_id').notNull(),
+  kind: text('kind').notNull(),
+  targetUserId: uuid('target_user_id'),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull()
+});

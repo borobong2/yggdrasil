@@ -1,0 +1,109 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import type { Context, Next } from 'hono';
+import type { AppEnv, User } from './auth.js';
+import { getDb } from './db.js';
+import { appOwners, spaceMembers, spaces } from './schema.js';
+
+export type Role = 'owner' | 'editor' | 'viewer';
+/** The data namespace a request works in: its id is the owner_id every data table stores. */
+export type Space = { id: string; kind: 'personal' | 'shared'; name: string; role: Role; scope: 'all' | 'selected'; isOwner: boolean;
+  /** The actor's own personal space (id = actor id, actor is its active owner): the only space personal-only routes accept. */
+  personal: boolean };
+export type SpaceSummary = Pick<Space, 'id' | 'kind' | 'name' | 'role' | 'personal'>;
+
+export const SPACE_HEADER = 'X-Yggdrasil-Space';
+const PERSONAL_NAME = '개인 공간';
+
+/** The authenticated actor of the current request; activity rows record it (owner_id records the space). */
+export const requestActor = new AsyncLocalStorage<string>();
+
+// Personal-only: inbox and AI planning, PATs, GitHub, briefing, review, bulk todo edits. Their handlers use user.id, and
+// they run only in the actor's own personal space, so a shared-space header (or a member of someone's personal space)
+// gets 404 here. /mcp checks the same in its own route (it authenticates PATs itself).
+const PERSONAL_ONLY = [/^\/api\/captures(\/|$)/, /^\/api\/delivery-plan-proposals\//, /^\/api\/pats(\/|$)/, /^\/api\/github\//,
+  /^\/api\/briefing\//, /^\/api\/review\//, /^\/api\/todos\/bulk$/];
+// Default deny: only these accept a member that is not the space's owner. Every other data route serves owners only,
+// until a route checks a member's role and scope itself and is added here.
+const SPACE_AWARE = new Set(['GET /api/spaces/current']);
+// User-level, not tied to the current space: they must work even when the header names a space the user cannot open
+// (the client lists spaces on its "cannot open this space" screen) or when the user has no personal space.
+const USER_LEVEL = new Set(['GET /api/spaces', 'POST /api/spaces']);
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Runs after the user is authenticated (ownerAuth, ownerOrPat): resolves X-Yggdrasil-Space (absent = the personal
+ * space) to an active membership, or answers 404 without saying whether the space exists.
+ */
+export async function spaceAuth(c: Context<AppEnv>, next: Next, viaPat = false) {
+  if (c.get('space')) return next(); // both a path and a sub-path middleware matched
+  c.header('Cache-Control', 'private, no-store');
+  c.header('Vary', `Authorization, ${SPACE_HEADER}`);
+  const user = c.get('user');
+  const route = `${c.req.method} ${c.req.path}`;
+  if (USER_LEVEL.has(route) && !viaPat) return requestActor.run(user.id, next);
+  const header = c.req.header(SPACE_HEADER);
+  const space = header === undefined ? await resolveSpace(user, user.id) : uuid.test(header) ? await resolveSpace(user, header.toLowerCase()) : undefined;
+  if (!space || !allows(c.req.path, route, space, viaPat)) return c.json({ error: 'Not found' }, 404);
+  c.set('space', space);
+  c.header(SPACE_HEADER, space.id);
+  return requestActor.run(user.id, next);
+}
+
+function allows(path: string, route: string, space: Space, viaPat: boolean): boolean {
+  if (viaPat || PERSONAL_ONLY.some((pattern) => pattern.test(path))) return space.personal;
+  return SPACE_AWARE.has(route) || space.isOwner;
+}
+
+export async function resolveSpace(user: User, id: string): Promise<Space | undefined> {
+  const found = await membership(user.id, id);
+  if (found || id !== user.id) return found;
+  await ensurePersonalSpace(user);
+  return membership(user.id, id);
+}
+
+/** Lazily creates the user's personal space (id = user id, over the data they already own) and its owner row. */
+export async function ensurePersonalSpace(user: User): Promise<void> {
+  await getDb().transaction(async (tx) => {
+    await tx.insert(spaces).values({ id: user.id, kind: 'personal', name: PERSONAL_NAME, createdBy: user.id }).onConflictDoNothing();
+    await tx.insert(spaceMembers).values({ spaceId: user.id, userId: user.id, email: user.email ?? '', role: 'owner', scope: 'all' }).onConflictDoNothing();
+  });
+}
+
+async function membership(userId: string, spaceId: string): Promise<Space | undefined> {
+  const [row] = await getDb().select({ id: spaces.id, kind: spaces.kind, name: spaces.name, role: spaceMembers.role, scope: spaceMembers.scope })
+    .from(spaceMembers).innerJoin(spaces, eq(spaces.id, spaceMembers.spaceId))
+    .where(and(eq(spaceMembers.spaceId, spaceId), eq(spaceMembers.userId, userId), isNull(spaceMembers.revokedAt), isNull(spaces.archivedAt)));
+  return row && space(userId, row);
+}
+
+function space(userId: string, row: Omit<Space, 'isOwner' | 'personal'>): Space {
+  const isOwner = row.role === 'owner';
+  return { ...row, isOwner, personal: isOwner && row.id === userId };
+}
+
+export function summary({ id, kind, name, role, personal }: Space): SpaceSummary {
+  return { id, kind, name, role, personal };
+}
+
+/** Every space the user is an active member of: their personal space first, then by creation. */
+export async function listSpaces(user: User): Promise<SpaceSummary[]> {
+  await ensurePersonalSpace(user);
+  const rows = await getDb().select({ id: spaces.id, kind: spaces.kind, name: spaces.name, role: spaceMembers.role, scope: spaceMembers.scope })
+    .from(spaceMembers).innerJoin(spaces, eq(spaces.id, spaceMembers.spaceId))
+    .where(and(eq(spaceMembers.userId, user.id), isNull(spaceMembers.revokedAt), isNull(spaces.archivedAt)))
+    .orderBy(sql`${spaces.id} = ${user.id} desc`, asc(spaces.createdAt), asc(spaces.id));
+  return rows.map((row) => summary(space(user.id, row)));
+}
+
+/** A new shared space; its creator is the owner. app_owners gets the id too (documents and databases reference it). */
+export async function createSpace(user: User, name: string): Promise<SpaceSummary> {
+  const id = crypto.randomUUID();
+  await getDb().transaction(async (tx) => {
+    await tx.insert(spaces).values({ id, kind: 'shared', name, createdBy: user.id });
+    await tx.insert(appOwners).values({ ownerId: id }).onConflictDoNothing();
+    await tx.insert(spaceMembers).values({ spaceId: id, userId: user.id, email: user.email ?? '', role: 'owner', scope: 'all' });
+  });
+  return { id, kind: 'shared', name, role: 'owner', personal: false };
+}

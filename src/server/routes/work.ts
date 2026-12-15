@@ -9,57 +9,57 @@ type AppContext = Context<AppEnv>;
 
 export function registerWorkRoutes(app: Hono<AppEnv>): void {
   app.use('/api/goals/*', ownerAuth); app.use('/api/epics/*', ownerAuth); app.use('/api/issues/*', ownerAuth); app.use('/api/projects/*', ownerAuth); app.use('/api/milestones/*', ownerAuth);
-  app.post('/api/goals', async (c) => { const body = await bodyOf(c); const title = text(body.title); return !title ? c.json({ error: 'Invalid work item' }, 400) : execute(c, () => createGoal(c.get('user').id, title), 201); });
-  app.get('/api/goals', async (c) => c.json(await listGoals(c.get('user').id)));
-  app.get('/api/goals/:id', (c) => byId(c, (id) => getGoal(c.get('user').id, id)));
-  app.patch('/api/goals/:id', async (c) => titleUpdate(c, (id, title) => updateGoal(c.get('user').id, id, title)));
-  app.delete('/api/goals/:id', (c) => destroy(c, (id) => deleteGoal(c.get('user').id, id)));
+  app.post('/api/goals', async (c) => { const body = await bodyOf(c); const title = text(body.title); return !title ? c.json({ error: 'Invalid work item' }, 400) : execute(c, () => createGoal(c.get('space').id, title), 201); });
+  app.get('/api/goals', async (c) => c.json(await listGoals(c.get('space').id)));
+  app.get('/api/goals/:id', (c) => byId(c, (id) => getGoal(c.get('space').id, id)));
+  app.patch('/api/goals/:id', async (c) => titleUpdate(c, (id, title) => updateGoal(c.get('space').id, id, title)));
+  app.delete('/api/goals/:id', (c) => destroy(c, (id) => deleteGoal(c.get('space').id, id)));
 
   // YG-112: projects in a goal, milestones (optional targetDate 'YYYY-MM-DD') in a project.
-  app.post('/api/projects', async (c) => { const body = await bodyOf(c); const title = text(body.title); const goalId = uuid(body.goalId); return !title || !goalId ? c.json({ error: 'Invalid work item' }, 400) : execute(c, () => createProject(c.get('user').id, goalId, title), 201); });
-  app.get('/api/projects', async (c) => c.json(await listProjects(c.get('user').id)));
-  app.patch('/api/projects/:id', async (c) => titleUpdate(c, (id, title) => updateProject(c.get('user').id, id, title)));
+  app.post('/api/projects', async (c) => { const body = await bodyOf(c); const title = text(body.title); const goalId = uuid(body.goalId); return !title || !goalId ? c.json({ error: 'Invalid work item' }, 400) : execute(c, () => createProject(c.get('space').id, goalId, title), 201); });
+  app.get('/api/projects', async (c) => c.json(await listProjects(c.get('space').id)));
+  app.patch('/api/projects/:id', async (c) => titleUpdate(c, (id, title) => updateProject(c.get('space').id, id, title)));
   app.post('/api/milestones', async (c) => {
     const body = await bodyOf(c); const title = text(body.title); const projectId = uuid(body.projectId); const targetDate = body.targetDate === undefined ? null : day(body.targetDate);
-    return !title || !projectId || targetDate === undefined ? c.json({ error: 'Invalid work item' }, 400) : execute(c, () => createMilestone(c.get('user').id, projectId, title, targetDate), 201);
+    return !title || !projectId || targetDate === undefined ? c.json({ error: 'Invalid work item' }, 400) : execute(c, () => createMilestone(c.get('space').id, projectId, title, targetDate), 201);
   });
-  app.get('/api/milestones', async (c) => c.json(await listMilestones(c.get('user').id)));
+  app.get('/api/milestones', async (c) => c.json(await listMilestones(c.get('space').id)));
   app.patch('/api/milestones/:id', async (c) => {
     const body = await bodyOf(c); const id = uuid(c.req.param('id')); const title = body.title === undefined ? undefined : text(body.title); const targetDate = body.targetDate === undefined ? undefined : day(body.targetDate);
     if (!id || title === null || body.targetDate !== undefined && targetDate === undefined || title === undefined && targetDate === undefined) return c.json({ error: 'Invalid work item' }, 400);
-    return execute(c, () => updateMilestone(c.get('user').id, id, { ...(title ? { title } : {}), ...(targetDate !== undefined ? { targetDate } : {}) }), 200);
+    return execute(c, () => updateMilestone(c.get('space').id, id, { ...(title ? { title } : {}), ...(targetDate !== undefined ? { targetDate } : {}) }), 200);
   });
 
   // An epic is created in a goal (미배정) or straight into a project/milestone; PATCH renames and/or moves it (null = 미배정).
   app.post('/api/epics', async (c) => {
     const body = await bodyOf(c); const title = text(body.title); const goalId = optionalId(body.goalId); const projectId = optionalId(body.projectId); const milestoneId = optionalId(body.milestoneId);
     return !title || goalId === false || projectId === false || milestoneId === false || !goalId && !projectId && !milestoneId ? c.json({ error: 'Invalid work item' }, 400)
-      : execute(c, () => createEpic(c.get('user').id, goalId ?? null, title, { ...(projectId ? { projectId } : {}), ...(milestoneId ? { milestoneId } : {}) }), 201);
+      : execute(c, () => createEpic(c.get('space').id, goalId ?? null, title, { ...(projectId ? { projectId } : {}), ...(milestoneId ? { milestoneId } : {}) }), 201);
   });
-  app.get('/api/epics', async (c) => c.json(await listEpics(c.get('user').id)));
-  app.get('/api/epics/:id', (c) => byId(c, (id) => getEpic(c.get('user').id, id)));
+  app.get('/api/epics', async (c) => c.json(await listEpics(c.get('space').id)));
+  app.get('/api/epics/:id', (c) => byId(c, (id) => getEpic(c.get('space').id, id)));
   app.patch('/api/epics/:id', async (c) => {
     const body = await bodyOf(c); const id = uuid(c.req.param('id')); const title = body.title === undefined ? undefined : text(body.title);
     const projectId = body.projectId === null ? null : optionalId(body.projectId); const milestoneId = body.milestoneId === null ? null : optionalId(body.milestoneId);
     if (!id || title === null || projectId === false || milestoneId === false || title === undefined && projectId === undefined && milestoneId === undefined) return c.json({ error: 'Invalid work item' }, 400);
-    return execute(c, () => updateEpic(c.get('user').id, id, { ...(title ? { title } : {}), ...(projectId !== undefined ? { projectId } : {}), ...(milestoneId !== undefined ? { milestoneId } : {}) }), 200);
+    return execute(c, () => updateEpic(c.get('space').id, id, { ...(title ? { title } : {}), ...(projectId !== undefined ? { projectId } : {}), ...(milestoneId !== undefined ? { milestoneId } : {}) }), 200);
   });
-  app.delete('/api/epics/:id', (c) => destroy(c, (id) => deleteEpic(c.get('user').id, id)));
+  app.delete('/api/epics/:id', (c) => destroy(c, (id) => deleteEpic(c.get('space').id, id)));
 
   app.post('/api/issues', async (c) => {
     const body = await bodyOf(c); const title = text(body.title); const epicId = uuid(body.epicId); const priority = body.priority === undefined ? 'p3' : choice(body.priority, priorities); const dueAt = body.dueAt === undefined ? null : date(body.dueAt);
     // YG-36: omitted/'' = the epic's default prefix, null = no key.
     const prefix = body.prefix === undefined || body.prefix === '' ? undefined : body.prefix === null ? null : typeof body.prefix === 'string' && /^[A-Za-z][A-Za-z0-9]{0,9}$/.test(body.prefix.trim()) ? body.prefix.trim() : false;
-    return !title || !epicId || !priority || dueAt === undefined || prefix === false ? c.json({ error: 'Invalid issue' }, 400) : execute(c, () => createIssue(c.get('user').id, epicId, title, priority, dueAt, prefix), 201);
+    return !title || !epicId || !priority || dueAt === undefined || prefix === false ? c.json({ error: 'Invalid issue' }, 400) : execute(c, () => createIssue(c.get('space').id, epicId, title, priority, dueAt, prefix), 201);
   });
-  app.get('/api/issues', async (c) => c.json(await listIssues(c.get('user').id)));
-  app.get('/api/issues/:id', (c) => byId(c, (id) => getIssue(c.get('user').id, id)));
+  app.get('/api/issues', async (c) => c.json(await listIssues(c.get('space').id)));
+  app.get('/api/issues/:id', (c) => byId(c, (id) => getIssue(c.get('space').id, id)));
   app.patch('/api/issues/:id', async (c) => {
     const body = await bodyOf(c); const id = uuid(c.req.param('id')); const title = body.title === undefined ? undefined : text(body.title); const status = body.status === undefined ? undefined : choice(body.status, statuses); const priority = body.priority === undefined ? undefined : choice(body.priority, priorities); const dueAt = body.dueAt === undefined ? undefined : date(body.dueAt);
     if (!id || body.title !== undefined && !title || body.status !== undefined && !status || body.priority !== undefined && !priority || body.dueAt !== undefined && dueAt === undefined || body.title === undefined && body.status === undefined && body.priority === undefined && body.dueAt === undefined) return c.json({ error: 'Invalid issue' }, 400);
-    return execute(c, () => updateIssue(c.get('user').id, id, { ...(title ? { title } : {}), ...(status ? { status } : {}), ...(priority ? { priority } : {}), ...(dueAt !== undefined ? { dueAt } : {}) }), 200);
+    return execute(c, () => updateIssue(c.get('space').id, id, { ...(title ? { title } : {}), ...(status ? { status } : {}), ...(priority ? { priority } : {}), ...(dueAt !== undefined ? { dueAt } : {}) }), 200);
   });
-  app.delete('/api/issues/:id', (c) => destroy(c, (id) => deleteIssue(c.get('user').id, id)));
+  app.delete('/api/issues/:id', (c) => destroy(c, (id) => deleteIssue(c.get('space').id, id)));
 }
 
 async function bodyOf(c: AppContext): Promise<Record<string, unknown>> { return c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>)); }

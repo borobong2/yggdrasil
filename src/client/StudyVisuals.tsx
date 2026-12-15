@@ -5,10 +5,11 @@ import { ArrowLeft, ArrowRight, Pause, Play } from 'lucide-react';
 import { studyVisuals, visualForHash, stepAtFrame, frameForStep, FRAMES_PER_STEP, VISUAL_FPS } from './study-visuals.js';
 import type { StudyVisual } from './study-visuals.js';
 import { StudyVisualScene, VisualDiagram } from './StudyVisualScene.js';
+import { appHash } from './space.js';
 
 export default function StudyVisuals() {
- const [hash,setHash]=useState(()=>location.hash);
- useEffect(()=>{const update=()=>setHash(location.hash);window.addEventListener('hashchange',update);return()=>window.removeEventListener('hashchange',update);},[]);
+ const [hash,setHash]=useState(()=>appHash());
+ useEffect(()=>{const update=()=>setHash(appHash());window.addEventListener('hashchange',update);return()=>window.removeEventListener('hashchange',update);},[]);
  const visual=visualForHash(hash);
  if(visual) return <VisualLesson key={visual.id} visual={visual}/>;
  return <section aria-label="시각화 모음" className="mx-auto max-w-5xl">
