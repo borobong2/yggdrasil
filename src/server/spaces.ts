@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import type { Context, Next } from 'hono';
+import { matchedRoutes } from 'hono/route';
 import type { AppEnv, User } from './auth.js';
 import { getDb } from './db.js';
 import { appOwners, spaceMembers, spaces } from './schema.js';
@@ -23,13 +24,11 @@ export const requestActor = new AsyncLocalStorage<string>();
 // GitHub, briefing, review, and any route added later until it is listed here. `owner` routes are data routes moved to
 // the space (their handlers pass space.id as ownerId) and serve the space's owner only; `member` routes check a
 // member's role and scope themselves. /mcp is personal-only through personalSpace (it authenticates PATs itself).
-const spaceRoute = (spec: string, who: 'owner' | 'member' = 'owner') => {
-  const [method, path] = spec.split(' ') as [string, string];
-  return { method, path, who, pattern: new RegExp(`^${path.replace(/:[^/]+/g, '[^/]+')}$`) };
-};
-export const SPACE_AWARE = [
-  spaceRoute('GET /api/spaces/current', 'member'),
-  ...[
+// Keys are the registered route templates, exactly as the route files write them (param names included): the check
+// uses the route that will handle the request, so a new static sibling of a listed `:id` route is not let through.
+export const SPACE_AWARE = new Map<string, 'owner' | 'member'>([
+  ['GET /api/spaces/current', 'member'],
+  ...([
     'GET /api/activities',
     'GET /api/planning/tree', 'GET /api/search',
     'POST /api/goals', 'GET /api/goals', 'GET /api/goals/:id', 'PATCH /api/goals/:id', 'DELETE /api/goals/:id',
@@ -37,7 +36,7 @@ export const SPACE_AWARE = [
     'POST /api/milestones', 'GET /api/milestones', 'PATCH /api/milestones/:id',
     'POST /api/epics', 'GET /api/epics', 'GET /api/epics/:id', 'PATCH /api/epics/:id', 'DELETE /api/epics/:id',
     'POST /api/issues', 'GET /api/issues', 'GET /api/issues/:id', 'PATCH /api/issues/:id', 'DELETE /api/issues/:id', 'PATCH /api/issues/:id/move',
-    'POST /api/issues/:id/evidence', 'GET /api/issues/:id/evidence', 'DELETE /api/issues/:id/evidence/:evidenceId',
+    'POST /api/issues/:issueId/evidence', 'GET /api/issues/:issueId/evidence', 'DELETE /api/issues/:issueId/evidence/:id',
     'POST /api/todos', 'PATCH /api/todos/:id', 'POST /api/todos/bulk', 'GET /api/todos/today', 'GET /api/todos/stale',
     'POST /api/todos/:id/promote', 'POST /api/todos/:id/archive', 'POST /api/todos/:id/unarchive', 'POST /api/todos/:id/complete',
     'GET /api/calendar', 'GET /api/ticket-prefixes', 'PUT /api/ticket-prefixes/:epicId',
@@ -47,8 +46,8 @@ export const SPACE_AWARE = [
     'POST /api/documents/:id/databases', 'GET /api/databases/:id', 'PATCH /api/databases/:id', 'POST /api/databases/:id/properties',
     'PATCH /api/databases/:id/properties/:propertyId', 'DELETE /api/databases/:id/properties/:propertyId',
     'POST /api/databases/:id/rows', 'PATCH /api/databases/:id/rows/:rowId'
-  ].map((spec) => spaceRoute(spec))
-];
+  ] as const).map((route): [string, 'owner'] => [route, 'owner'])
+]);
 // User-level, not tied to the current space: they must work even when the header names a space the user cannot open
 // (the client lists spaces on its "cannot open this space" screen) or when the user has no personal space.
 const USER_LEVEL = new Set(['GET /api/spaces', 'POST /api/spaces']);
@@ -86,17 +85,19 @@ export async function spaceAuth(c: Context<AppEnv>, next: Next, viaPat = false) 
   const route = `${c.req.method} ${c.req.path}`;
   if (USER_LEVEL.has(route) && !viaPat) return requestActor.run(user.id, next);
   const space = await headerSpace(user, c.req.header(SPACE_HEADER));
-  if (!space || !allows(c.req.method, c.req.path, space, viaPat)) return c.json({ error: 'Not found' }, 404);
+  // The route that handles this request: the first registered for this method (app.use middleware is 'ALL').
+  const handler = matchedRoutes(c).find((matched) => matched.method === c.req.method)?.path;
+  if (!space || !allows(`${c.req.method} ${handler}`, space, viaPat)) return c.json({ error: 'Not found' }, 404);
   c.set('space', space);
   c.header(SPACE_HEADER, space.id);
   return requestActor.run(user.id, next);
 }
 
-function allows(method: string, path: string, space: Space, viaPat: boolean): boolean {
+function allows(route: string, space: Space, viaPat: boolean): boolean {
   if (viaPat) return space.personal; // a PAT works in its owner's personal space only
   if (space.personal) return true;
-  const entry = SPACE_AWARE.find((item) => item.method === method && item.pattern.test(path));
-  return Boolean(entry) && (entry!.who === 'member' || space.isOwner);
+  const who = SPACE_AWARE.get(route);
+  return who === 'member' || who === 'owner' && space.isOwner;
 }
 
 export async function resolveSpace(user: User, id: string): Promise<Space | undefined> {

@@ -12,7 +12,7 @@
 - `X-Yggdrasil-Space: <uuid>`. 없으면 개인 공간. 활성 멤버 행(미회수, 공간 미보관)이 없거나 uuid가 아니면 **404**(존재 비노출).
 - 응답: `Cache-Control: private, no-store`, `Vary: Authorization, X-Yggdrasil-Space`, `X-Yggdrasil-Space: <해석된 공간>` (`/mcp` 포함).
 - 행위자 자신의 개인 공간(`id = 행위자`, 활성 owner)에서는 모든 라우트가 전과 같다.
-- 기본 거부: 그 밖의 공간(공유 공간, 남의 개인 공간)에서는 `SPACE_AWARE`에 메서드+경로로 등록된 라우트만 응답, 나머지 → 404. 등록 = 공간으로 옮긴 데이터 라우트(소유자만)와 `GET /api/spaces/current`(멤버). 인박스·AI 계획, PAT, GitHub, 브리핑, 회고와 새로 추가되는 라우트는 등록 전까지 개인 전용.
+- 기본 거부: 그 밖의 공간(공유 공간, 남의 개인 공간)에서는 `SPACE_AWARE`에 등록된 라우트만 응답, 나머지 → 404. 판정 키는 요청을 실제로 처리할 라우트의 메서드+등록 템플릿(`hono/route` `matchedRoutes`)이라, 등록된 `:id` 라우트와 겹치는 미등록 정적 형제 라우트도 404. 등록 = 공간으로 옮긴 데이터 라우트(소유자만)와 `GET /api/spaces/current`(멤버). 인박스·AI 계획, PAT, GitHub, 브리핑, 회고와 새로 추가되는 라우트는 등록 전까지 개인 전용.
 - PAT: 모든 라우트에서 소유자 개인 공간만(`/mcp`는 활성 owner 멤버까지 확인). 다른 공간 헤더 → 404. `/api/spaces*`는 세션 전용.
 - 사용자 없는 엔드포인트(GitHub webhook, 예약 브리핑 실행)는 공간 헤더가 있으면 다른 검사 전에 404.
 - `GET /api/spaces`(내 공간 목록, 개인 먼저), `POST /api/spaces {name}`은 사용자 수준: 공간 헤더를 보지 않는다.

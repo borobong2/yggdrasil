@@ -1,6 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
 import { app } from '../src/server/app.js';
+import { Hono } from 'hono';
+import type { AppEnv } from '../src/server/auth.js';
+import { registerDocumentRoutes } from '../src/server/routes/documents.js';
+import { ownerOrPat } from '../src/server/routes/pats.js';
 import { SPACE_AWARE } from '../src/server/spaces.js';
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -175,26 +179,36 @@ describe('spaces', () => {
     const publicRoute = /^\/api\/(health|config|share\/|webhooks\/github|briefing\/run|spaces$)/;
     const routes = [...new Map(app.routes.filter((r) => r.method !== 'ALL' && /^\/(api|files)\//.test(r.path) && !publicRoute.test(r.path))
       .map((r) => [`${r.method} ${r.path}`, r])).values()];
-    const shape = (path: string) => path.replace(/:[^/]+/g, ':');
-    // No stale entries: each listed route is a real route.
-    for (const entry of SPACE_AWARE) expect(routes.some((r) => r.method === entry.method && shape(r.path) === shape(entry.path)), entry.path).toBe(true);
-    let listed = 0;
-    for (const { method, path } of routes) {
+    const keys = new Set(routes.map((r) => `${r.method} ${r.path}`));
+    // No stale entries: each listed template is exactly a registered route.
+    for (const key of SPACE_AWARE.keys()) expect(keys.has(key), key).toBe(true);
+    for (const key of keys) {
+      const [method, path] = key.split(' ') as [string, string];
       const concrete = path.replace(/:[^/]+/g, () => crypto.randomUUID());
-      const isListed = SPACE_AWARE.find((entry) => entry.method === method && entry.pattern.test(concrete));
-      const owner = await call(tokenA, concrete, { space: shared, method, body: method === 'GET' || method === 'DELETE' ? undefined : {} });
-      const member = await call(tokenB, concrete, { space: shared, method, body: method === 'GET' || method === 'DELETE' ? undefined : {} });
-      if (isListed) {
-        listed++;
+      const who = SPACE_AWARE.get(key);
+      const body = method === 'GET' || method === 'DELETE' ? undefined : {};
+      const owner = await call(tokenA, concrete, { space: shared, method, body });
+      const member = await call(tokenB, concrete, { space: shared, method, body });
+      if (who) {
         // Past the space check (the handler may still say 400/404 for these made-up ids).
-        expect(owner.headers.get('x-yggdrasil-space'), `${method} ${path}`).toBe(shared);
-        if (isListed.who === 'owner') expect([member.status, member.headers.get('x-yggdrasil-space')], `${method} ${path}`).toEqual([404, null]);
+        expect(owner.headers.get('x-yggdrasil-space'), key).toBe(shared);
+        if (who === 'owner') expect([member.status, member.headers.get('x-yggdrasil-space')], key).toEqual([404, null]);
       } else {
-        expect([owner.status, owner.headers.get('x-yggdrasil-space')], `${method} ${path}`).toEqual([404, null]);
-        expect([member.status, member.headers.get('x-yggdrasil-space')], `${method} ${path}`).toEqual([404, null]);
+        expect([owner.status, owner.headers.get('x-yggdrasil-space')], key).toEqual([404, null]);
+        expect([member.status, member.headers.get('x-yggdrasil-space')], key).toEqual([404, null]);
       }
     }
-    expect(listed).toBe(SPACE_AWARE.length);
+  });
+
+  it('decides by the route that handles the request: an unlisted static sibling of a listed :id route is 404', async () => {
+    const shared = await createSpace(tokenA, '형제 경로');
+    const probe = new Hono<AppEnv>();
+    probe.get('/api/documents/summary', ownerOrPat, (c) => c.json({ owner: c.get('user').id }));
+    registerDocumentRoutes(probe);
+    const request = (path: string, space?: string) => probe.request(path, { headers: { authorization: tokenA, ...(space ? { 'X-Yggdrasil-Space': space } : {}) } });
+    expect((await request('/api/documents/summary', shared)).status).toBe(404);
+    expect((await request('/api/documents/summary')).status).toBe(200); // personal-only by default
+    expect((await request(`/api/documents/${crypto.randomUUID()}`, shared)).headers.get('x-yggdrasil-space')).toBe(shared);
   });
 
   it('answers 404 to a space header on endpoints without a user (webhook, scheduled briefing) before any other check', async () => {
