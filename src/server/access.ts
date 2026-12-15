@@ -47,9 +47,9 @@ const epicIn = (source: GrantSource, e: string) =>
 const planning = {
   goal: { from: sql`goals x`, in: (source: GrantSource) => granted(source, 'goal', sql`x.id`) },
   project: { from: sql`projects x`, in: (source: GrantSource) => sql`(${granted(source, 'project', sql`x.id`)} OR ${granted(source, 'goal', sql`x.goal_id`)})` },
-  milestone: { from: sql`milestones x JOIN projects p ON p.id = x.project_id`, in: (source: GrantSource) => sql`(${granted(source, 'project', sql`p.id`)} OR ${granted(source, 'goal', sql`p.goal_id`)})` },
+  milestone: { from: sql`milestones x JOIN projects p ON p.id = x.project_id AND p.owner_id = x.owner_id`, in: (source: GrantSource) => sql`(${granted(source, 'project', sql`p.id`)} OR ${granted(source, 'goal', sql`p.goal_id`)})` },
   epic: { from: sql`epics x`, in: (source: GrantSource) => epicIn(source, 'x') },
-  issue: { from: sql`issues x JOIN epics e ON e.id = x.epic_id`, in: (source: GrantSource) => epicIn(source, 'e') }
+  issue: { from: sql`issues x JOIN epics e ON e.id = x.epic_id AND e.owner_id = x.owner_id`, in: (source: GrantSource) => epicIn(source, 'e') }
 } as const;
 export type PlanningType = keyof typeof planning;
 

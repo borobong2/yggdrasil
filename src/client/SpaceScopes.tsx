@@ -130,7 +130,7 @@ function ScopeEditor({ member, headers }: { member: Member; headers: Record<stri
             const inputId = `scope-${member.userId}-${key(row)}`;
             return <li key={key(row)} className="flex min-h-9 items-center gap-2 px-2" style={{ paddingLeft: 8 + Math.min(row.depth, 6) * 16 }}>
               <Checkbox id={inputId} checked={checked} disabled={covered} onCheckedChange={() => toggle(row)} />
-              <label htmlFor={inputId} className="flex min-w-0 flex-1 items-center gap-2 text-sm">
+              <label htmlFor={inputId} title={`${TYPE_LABEL[row.type]} · ${row.id}`} className="flex min-w-0 flex-1 items-center gap-2 text-sm">
                 <span className="badge shrink-0">{TYPE_LABEL[row.type]}</span>
                 <span className="truncate">{row.title || '제목 없음'}</span>
                 {covered && <span className="shrink-0 text-xs text-faint">상위 선택에 포함</span>}

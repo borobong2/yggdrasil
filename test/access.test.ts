@@ -131,6 +131,12 @@ describe('access (YG-138 scope semantics)', () => {
     expect(await issueKeys(ctx())).toEqual([]);
     expect(await docKeys(ctx())).toEqual([]);
     expect(await readable(ctx(), [['goal', 'TG'], ['epic', 'TE'], ['issue', 'TI'], ['document', 'TD']])).toEqual([]);
+    // Even a row in S that points at T's epic (no composite FK stops it) is not opened through T's grants.
+    const forged = crypto.randomUUID();
+    await pool.query("INSERT INTO issues (id, owner_id, epic_id, title) VALUES ($1, $2, $3, 'forged')", [forged, S, id.TE]);
+    expect(await canRead(ctx(), { type: 'issue', id: forged })).toBe(false);
+    expect(await issueKeys(ctx())).toEqual([]);
+    await pool.query('DELETE FROM issues WHERE id = $1', [forged]);
   });
 
   it('document: the page and everything below (rows, databases, files); links are not followed', async () => {
