@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { LogOut } from 'lucide-react';
 import { UNAUTHORIZED } from './space.js';
 
@@ -54,8 +54,6 @@ export function useAuth() {
   const [session, setSession] = useState<Session | null>(readSession);
   const [error, setError] = useState('');
   const token = session?.access_token ?? '';
-  const signedIn = useRef(false);
-  signedIn.current = Boolean(session);
 
   function apply(next: Session | null) {
     storeSession(next);
@@ -84,16 +82,17 @@ export function useAuth() {
   // A 401 from the API: sign-in no longer holds (session expired, or access ended, e.g. a guest's last membership was
   // revoked). Drop the session once, so every view unmounts and the login screen shows; nothing retries on its own.
   useEffect(() => {
-    // Decided by this tab's own session: another tab of the same user may already have cleared the shared storage.
+    // Always this tab's own session too, whatever the shared storage holds: another tab may have cleared it already.
     const ended = () => {
-      if (!signedIn.current) return;
-      signedIn.current = false;
       storeSession(null);
       setSession(null);
       setError('로그인이 끝났거나 접근 권한이 없어졌습니다. 다시 로그인하세요.');
     };
+    // Another tab signed out (or cleared the session on its own 401): this tab follows.
+    const elsewhere = (event: StorageEvent) => { if (event.key === SESSION_KEY && event.newValue === null) setSession(null); };
     window.addEventListener(UNAUTHORIZED, ended);
-    return () => window.removeEventListener(UNAUTHORIZED, ended);
+    window.addEventListener('storage', elsewhere);
+    return () => { window.removeEventListener(UNAUTHORIZED, ended); window.removeEventListener('storage', elsewhere); };
   }, []);
 
   // Refresh one minute before expiry (immediately if already expired).

@@ -136,3 +136,17 @@ it('signs this tab out on a 401 even when another tab already cleared the shared
   await waitFor(() => expect(result.current.session).toBeNull());
   expect(result.current.error).toContain('다시 로그인하세요');
 });
+
+it('follows another tab signing out through the storage event', async () => {
+  const { renderHook, act } = await import('@testing-library/react');
+  localStorage.setItem('yggdrasil-auth', JSON.stringify({ access_token: 'ok', refresh_token: 'r', expires_at: Math.floor(Date.now() / 1000) + 3600, user: { email: 'b@example.com' } }));
+  vi.stubGlobal('fetch', vi.fn(async () => json({ supabaseUrl: 'https://example.supabase.co', supabaseAnonKey: 'anon' })));
+  const { useAuth } = await import('../src/client/LoginView');
+  const { result } = renderHook(() => useAuth());
+  await waitFor(() => expect(result.current.config).not.toBeNull());
+  act(() => { window.dispatchEvent(new StorageEvent('storage', { key: 'yggdrasil-auth', newValue: JSON.stringify({ access_token: 'refreshed' }) })); });
+  expect(result.current.session).not.toBeNull(); // another tab's refresh is not a sign-out
+  localStorage.removeItem('yggdrasil-auth');
+  act(() => { window.dispatchEvent(new StorageEvent('storage', { key: 'yggdrasil-auth', newValue: null })); });
+  expect(result.current.session).toBeNull();
+});
