@@ -30,7 +30,7 @@ const titles = async (response: Response) => (await response.json() as { title: 
 const dataRoutes = ['/api/documents', '/api/goals', '/api/issues', '/api/epics', '/api/projects', '/api/milestones', '/api/activities',
   '/api/planning/tree', '/api/todos/today', '/api/ticket-prefixes', '/api/search?q=x', '/api/calendar?from=2026-12-01&to=2026-12-02'];
 const personalOnly: [string, string, unknown?][] = [['GET', '/api/captures'], ['POST', '/api/captures', { text: 'x' }], ['GET', '/api/pats'], ['POST', '/api/pats', { label: 'x' }],
-  ['GET', '/api/github/repos'], ['GET', '/api/briefing/settings'], ['GET', '/api/review/week'], ['POST', '/api/todos/bulk', { ids: [], action: 'archive' }],
+  ['GET', '/api/github/repos'], ['GET', '/api/briefing/settings'], ['GET', '/api/review/week'],
   ['POST', `/api/delivery-plan-proposals/${crypto.randomUUID()}/accept`], ['GET', `/api/captures/${crypto.randomUUID()}/suggestions`]];
 
 describe('spaces', () => {
@@ -143,6 +143,19 @@ describe('spaces', () => {
     expect((await mcp(B)).status).toBe(404);
     expect((await mcp(A)).status).toBe(200);
     expect((await mcp()).status).toBe(200);
+  });
+
+  it('opens bulk todo edits to the space owner only', async () => {
+    const shared = await createSpace(tokenA, 'bulk 공간');
+    const id = (await (await call(tokenA, '/api/todos', { space: shared, method: 'POST', body: { title: 'bulk 할 일' } })).json()).id;
+    const status = async () => (await (await call(tokenA, `/api/issues/${id}`, { space: shared })).json()).status;
+    const bulk = (token: string, space?: string) => call(token, '/api/todos/bulk', { space, method: 'POST', body: { action: 'complete', ids: [id] } });
+    await pool.query("INSERT INTO space_members (space_id, user_id, email, role, scope) VALUES ($1, $2, '', 'editor', 'all')", [shared, B]);
+    expect((await bulk(tokenB, shared)).status).toBe(404);
+    expect((await bulk(tokenA)).status).toBe(404); // from the personal space the shared todo does not exist
+    expect(await status()).not.toBe('done');
+    expect((await bulk(tokenA, shared)).status).toBe(200);
+    expect(await status()).toBe('done');
   });
 
   it('records the acting user on activity and the space as owner', async () => {

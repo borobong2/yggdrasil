@@ -18,11 +18,11 @@ const PERSONAL_NAME = '개인 공간';
 /** The authenticated actor of the current request; activity rows record it (owner_id records the space). */
 export const requestActor = new AsyncLocalStorage<string>();
 
-// Personal-only: inbox and AI planning, PATs, GitHub, briefing, review, bulk todo edits. Their handlers use user.id, and
+// Personal-only: inbox and AI planning, PATs, GitHub, briefing, review. Their handlers use user.id, and
 // they run only in the actor's own personal space, so a shared-space header (or a member of someone's personal space)
 // gets 404 here. /mcp checks the same in its own route (it authenticates PATs itself).
 const PERSONAL_ONLY = [/^\/api\/captures(\/|$)/, /^\/api\/delivery-plan-proposals\//, /^\/api\/pats(\/|$)/, /^\/api\/github\//,
-  /^\/api\/briefing\//, /^\/api\/review\//, /^\/api\/todos\/bulk$/];
+  /^\/api\/briefing\//, /^\/api\/review\//];
 // Default deny: only these accept a member that is not the space's owner. Every other data route serves owners only,
 // until a route checks a member's role and scope itself and is added here.
 const SPACE_AWARE = new Set(['GET /api/spaces/current']);

@@ -11,7 +11,7 @@
 
 - `X-Yggdrasil-Space: <uuid>`. 없으면 개인 공간. 활성 멤버 행(미회수, 공간 미보관)이 없거나 uuid가 아니면 **404**(존재 비노출).
 - 응답: `Cache-Control: private, no-store`, `Vary: Authorization, X-Yggdrasil-Space`, `X-Yggdrasil-Space: <해석된 공간>`.
-- 개인 전용(captures·제안·delivery plan·plan 수락, PAT, GitHub, briefing, review, todo bulk, `/mcp`): 행위자 자신의 개인 공간(`id = 행위자`, 활성 owner)에서만. 그 외 → 404.
+- 개인 전용(captures·제안·delivery plan·plan 수락, PAT, GitHub, briefing, review, `/mcp`): 행위자 자신의 개인 공간(`id = 행위자`, 활성 owner)에서만. 그 외 → 404.
 - PAT: 모든 라우트에서 소유자 개인 공간만. 다른 공간 헤더 → 404. `/api/spaces*`는 세션 전용.
 - 기본 거부: 데이터 라우트는 공간 owner만. owner가 아닌 멤버는 `SPACE_AWARE`(`GET /api/spaces/current`) 밖에서 전부 404.
 - `GET /api/spaces`(내 공간 목록, 개인 먼저), `POST /api/spaces {name}`은 사용자 수준: 공간 헤더를 보지 않는다.

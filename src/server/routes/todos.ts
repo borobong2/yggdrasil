@@ -39,7 +39,7 @@ export function registerTodoRoutes(app: Hono<AppEnv>): void {
   });
   app.post('/api/todos/bulk', async (c) => {
     const input = bulkInput.safeParse(await c.req.json().catch(() => undefined));
-    return input.success ? run(c, () => bulkUpdateTodos(c.get('user').id, input.data, 'ui')) : c.json({ error: 'Invalid bulk action' }, 400);
+    return input.success ? run(c, () => bulkUpdateTodos(c.get('space').id, input.data, 'ui')) : c.json({ error: 'Invalid bulk action' }, 400);
   });
   app.patch('/api/todos/:id', async (c) => {
     const id = z.uuid().safeParse(c.req.param('id'));
