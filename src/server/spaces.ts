@@ -50,7 +50,8 @@ export const SPACE_AWARE = new Map<string, 'owner' | 'member'>([
     'GET /api/documents/:id/issue-links', 'POST /api/documents/:id/issue-links', 'POST /api/documents/:id/files', 'GET /files/:id',
     'POST /api/documents/:id/databases', 'GET /api/databases/:id', 'PATCH /api/databases/:id', 'POST /api/databases/:id/properties',
     'PATCH /api/databases/:id/properties/:propertyId', 'DELETE /api/databases/:id/properties/:propertyId',
-    'POST /api/databases/:id/rows', 'PATCH /api/databases/:id/rows/:rowId'
+    'POST /api/databases/:id/rows', 'PATCH /api/databases/:id/rows/:rowId',
+    'GET /api/space-grants/preview', 'GET /api/space-grants/:userId', 'PUT /api/space-grants/:userId'
   ] as const).map((route): [string, 'owner'] => [route, 'owner'])
 ]);
 // User-level, not tied to the current space: they must work even when the header names a space the user cannot open

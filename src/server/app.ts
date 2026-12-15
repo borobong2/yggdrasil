@@ -22,6 +22,7 @@ import { registerReviewRoutes } from './routes/review.js';
 import { registerShareRoutes } from './routes/share.js';
 import { registerDocumentFileRoutes } from './routes/document-files.js';
 import { registerDatabaseRoutes } from './routes/databases.js';
+import { registerSpaceGrantRoutes } from './routes/space-grants.js';
 import { registerSpaceRoutes } from './routes/spaces.js';
 import { type FileStorage, storageFromEnv } from './storage.js';
 
@@ -40,6 +41,7 @@ export function createApp(provider?: SuggestionProvider, deliveryPlanProvider?: 
   registerPatRoutes(app);
   registerDocumentRoutes(app);
   registerDocumentFileRoutes(app, storage);
+  registerSpaceGrantRoutes(app);
   registerDatabaseRoutes(app);
   registerPlanningRoutes(app);
   registerBoardRoutes(app);

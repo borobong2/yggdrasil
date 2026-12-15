@@ -29,7 +29,7 @@ function describe(entry: AuditEntry): string {
  * The owner's member management for the current space: invite by link (copied and passed on by the owner; nothing is
  * sent), roles, scope, revoking members and invites, and the change log. Opening a space to everything needs a confirmation.
  */
-export function SpaceMembers({ token, space }: { token: string; space: SpaceSummary }) {
+export function SpaceMembers({ token, space, onChange }: { token: string; space: SpaceSummary; onChange?: () => void }) {
   const headers: Record<string, string> = { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
   const [members, setMembers] = useState<Member[]>([]);
   const [invites, setInvites] = useState<Invite[]>([]);
@@ -66,6 +66,7 @@ export function SpaceMembers({ token, space }: { token: string; space: SpaceSumm
     }
     setPending(null);
     await load();
+    onChange?.(); // YG-138: the scope panel follows role, scope and revocation changes
   }
 
   function invite(event: FormEvent) {
