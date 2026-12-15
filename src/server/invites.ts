@@ -82,11 +82,11 @@ const unusable = () => new SpaceRequestError('Invite not found', 404);
 
 /**
  * Accepts an invite for the signed-in user, atomically: only an unused, unrevoked, unexpired invite of a live space
- * whose email is the user's verified email. The user becomes a member with the invite's role and scope, and gets the
+ * whose email is the user's email, verified by the provider (allowlisted or not). The user becomes a member with the invite's role and scope, and gets the
  * invite's grants that still exist in the space. A revoked member comes back; an active member is left as is.
  */
 export async function acceptInvite(user: User, token: string): Promise<SpaceSummary> {
-  if (!user.email || !token || token.length > 200) throw unusable();
+  if (!user.email || !user.emailVerified || !token || token.length > 200) throw unusable();
   return getDb().transaction(async (tx) => {
     const [invite] = await tx.update(spaceInvites).set({ acceptedAt: new Date(), acceptedBy: user.id })
       .where(and(eq(spaceInvites.tokenHash, hash(token)), eq(spaceInvites.email, user.email!), isNull(spaceInvites.acceptedAt), isNull(spaceInvites.revokedAt),

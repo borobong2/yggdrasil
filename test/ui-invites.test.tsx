@@ -99,3 +99,24 @@ it('manages members: invite link once, opening everything only after confirming,
   fireEvent.click(within(screen.getByText('wait@example.com').closest('li')!).getByText('폐기'));
   await waitFor(() => expect(calls.some((call) => call.method === 'DELETE' && call.path.endsWith('/invites/i'))).toBe(true));
 });
+
+it('signs out on any 401 from the API, once, so the login screen replaces every view', async () => {
+  const { renderHook } = await import('@testing-library/react');
+  const session = { access_token: 'gone', refresh_token: 'r', expires_at: Math.floor(Date.now() / 1000) + 3600, user: { email: 'b@example.com' } };
+  localStorage.setItem('yggdrasil-auth', JSON.stringify(session));
+  const fetcher = vi.fn(async (input: RequestInfo | URL) => String(input) === '/api/config'
+    ? json({ supabaseUrl: 'https://example.supabase.co', supabaseAnonKey: 'anon' }) : json({ error: 'Unauthorized' }, 401));
+  vi.stubGlobal('fetch', fetcher);
+  history.replaceState(null, '', '/');
+  const space = await import('../src/client/space');
+  space.installSpace();
+  const { useAuth } = await import('../src/client/LoginView');
+  const { result } = renderHook(() => useAuth());
+  await waitFor(() => expect(result.current.config).not.toBeNull());
+  expect(result.current.session).not.toBeNull();
+  await Promise.all([fetch('/api/spaces/current'), fetch('/api/documents')]);
+  await waitFor(() => expect(result.current.session).toBeNull());
+  expect(localStorage.getItem('yggdrasil-auth')).toBeNull();
+  expect(result.current.error).toContain('다시 로그인하세요');
+  expect(fetcher.mock.calls.map(([input]) => String(input)).filter((path) => path.startsWith('/api/spaces') || path === '/api/documents')).toHaveLength(2); // nothing retried
+});

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { LogOut } from 'lucide-react';
+import { UNAUTHORIZED } from './space.js';
 
 // Supabase Auth over plain REST with PKCE: no supabase-js dependency, tokens never appear in the URL.
 type Config = { supabaseUrl: string; supabaseAnonKey: string };
@@ -76,6 +77,19 @@ export function useAuth() {
         setError(caught instanceof Error ? caught.message : '로그인하지 못했습니다.');
       }
     })();
+  }, []);
+
+  // A 401 from the API: sign-in no longer holds (session expired, or access ended, e.g. a guest's last membership was
+  // revoked). Drop the session once, so every view unmounts and the login screen shows; nothing retries on its own.
+  useEffect(() => {
+    const ended = () => {
+      if (!readSession()) return;
+      storeSession(null);
+      setSession(null);
+      setError('로그인이 끝났거나 접근 권한이 없어졌습니다. 다시 로그인하세요.');
+    };
+    window.addEventListener(UNAUTHORIZED, ended);
+    return () => window.removeEventListener(UNAUTHORIZED, ended);
   }, []);
 
   // Refresh one minute before expiry (immediately if already expired).

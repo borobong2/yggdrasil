@@ -66,6 +66,9 @@ export function takeInvite() {
 export function pendingInvite(): string | null { try { return sessionStorage.getItem(INVITE_KEY); } catch { return null; } }
 export function clearInvite() { try { sessionStorage.removeItem(INVITE_KEY); } catch { /* nothing kept */ } }
 
+/** Fired on any 401 from the app's API: the sign-in is gone (expired, or no longer allowed). useAuth signs out. */
+export const UNAUTHORIZED = 'yggdrasil:unauthorized';
+
 /** Call once before rendering the signed-in app. */
 export function installSpace() {
   spaceId = initialSpace();
@@ -106,6 +109,7 @@ export function installSpace() {
       headers.set(SPACE_HEADER, space);
       response = await original(input, { ...init, headers });
     } else response = await original(input, init);
+    if (response.status === 401) window.dispatchEvent(new Event(UNAUTHORIZED));
     const answered = response.headers.get(SPACE_HEADER)?.toLowerCase() ?? null;
     if (!space && !personalId && url.pathname === '/api/spaces/current' && response.ok) personalId = answered;
     const expected = space ?? personalId;

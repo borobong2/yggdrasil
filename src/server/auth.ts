@@ -5,8 +5,9 @@ import { type Space, spaceAuth } from './spaces.js';
 /**
  * The authenticated actor. `email` (lowercase) is known for Supabase sessions (and test users given one). `guest`: not
  * on YGGDRASIL_ALLOWED_EMAILS, signed in only as an invitee or member: no personal space, no new spaces, no PATs.
+ * `emailVerified`: the provider confirmed the email (Supabase email_confirmed_at); accepting any invite requires it.
  */
-export type User = { id: string; email?: string; guest?: true };
+export type User = { id: string; email?: string; emailVerified?: true; guest?: true };
 export type AppEnv = { Variables: { user: User; space: Space } };
 
 const testOwners = new Map<string, { user: User; confirmed: boolean }>();
@@ -49,9 +50,11 @@ export async function requireUser(request: Request): Promise<User> {
 
 // Allowed emails sign in as before. Anyone else needs a verified email that a live invite names, or an active
 // membership; they sign in as a guest. Checked on every request (no session cache): a revoke or expiry applies at once.
+// Losing the last invite or membership ends sign-in (401 on every request), stricter than a 404 for one space.
 async function admit(id: string, email: string, confirmed: boolean): Promise<User> {
-  if (isAllowedEmail(email)) return { id, email };
-  if (confirmed && await isInvitedOrMember(id, email)) return { id, email, guest: true };
+  const verified = confirmed ? { emailVerified: true as const } : {};
+  if (isAllowedEmail(email)) return { id, email, ...verified };
+  if (confirmed && await isInvitedOrMember(id, email)) return { id, email, ...verified, guest: true };
   throw new UnauthorizedError();
 }
 

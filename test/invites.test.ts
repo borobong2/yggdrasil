@@ -10,7 +10,7 @@ const json = { 'content-type': 'application/json' };
 const run = crypto.randomUUID().slice(0, 8);
 const allowed = `owner-${run}@example.test`;
 let previous: string | undefined;
-beforeAll(() => { previous = process.env.YGGDRASIL_ALLOWED_EMAILS; process.env.YGGDRASIL_ALLOWED_EMAILS = `${allowed},other-owner-${run}@example.test`; });
+beforeAll(() => { previous = process.env.YGGDRASIL_ALLOWED_EMAILS; process.env.YGGDRASIL_ALLOWED_EMAILS = `${allowed},other-owner-${run}@example.test,listed-${run}@example.test`; });
 afterAll(async () => {
   if (previous === undefined) delete process.env.YGGDRASIL_ALLOWED_EMAILS; else process.env.YGGDRASIL_ALLOWED_EMAILS = previous;
   await pool.end();
@@ -210,7 +210,9 @@ describe('space invites and members', () => {
     expect(audit.find((row) => row.kind === 'member.role')).toMatchObject({ payload: { from: 'editor', to: 'viewer' } });
   });
 
-  it('shuts a guest out entirely once their last membership is revoked', async () => {
+  // Contract v1.2: outside the allowlist, losing the last membership (and having no live invite) ends sign-in: every
+  // request is 401, stricter than a 404 for one space. Whoever stays signed in gets 404 for the revoked space (below).
+  it('ends sign-in (401) for a guest whose last membership is revoked', async () => {
     const leaver = user('leaver');
     const { token } = await invite(owner, owner.id, { email: leaver.email });
     expect((await accept(leaver, token)).status).toBe(200);
@@ -240,6 +242,39 @@ describe('space invites and members', () => {
       expect(await admitted.json()).toEqual([]);
       expect((await supabase({ id: crypto.randomUUID(), email: allowed })).status).toBe(200);
     });
+  });
+
+  it('answers 404 for the revoked space to whoever stays signed in (allowlisted, or with another membership)', async () => {
+    const listed = user('listed', { email: `listed-${run}@example.test` });
+    const space = await createSpace(owner, `revoked ${run}`);
+    const { token } = await invite(owner, space, { email: listed.email, role: 'editor' });
+    expect((await accept(listed, token)).status).toBe(200);
+    expect((await call(listed, '/api/spaces/current', { space })).status).toBe(200);
+    expect((await call(owner, `/api/spaces/current/members/${listed.id}`, { space, method: 'DELETE' })).status).toBe(204);
+    for (const [method, path] of [['GET', '/api/spaces/current'], ['GET', '/api/documents'], ['POST', '/api/documents']]) {
+      expect((await call(listed, path, { space, method, body: method === 'POST' ? { title: 'after revoke' } : undefined })).status).toBe(404);
+    }
+    const spaces = await (await call(listed, '/api/spaces')).json() as { id: string }[];
+    expect(spaces.map((row) => row.id)).toEqual([listed.id]); // still signed in, own personal space only
+    expect((await pool.query('SELECT 1 FROM documents WHERE owner_id = $1', [space])).rowCount).toBe(0);
+  });
+
+  it('requires a verified email to accept, allowlisted or not; the invite is untouched until then', async () => {
+    const email = `listed-${run}@example.test`;
+    const unverified = { id: crypto.randomUUID(), email, token: `yg137-unverified-listed-${run}` };
+    installTestOwner(unverified.token, { id: unverified.id, email }, { confirmed: false });
+    const space = await createSpace(owner, `verify ${run}`);
+    const created = await invite(owner, space, { email });
+    expect((await call(unverified, '/api/spaces')).status).toBe(200); // the allowlist still signs them in
+    await expectUnusable(await accept(unverified, created.token));
+    expect((await pool.query('SELECT accepted_at, accepted_by, revoked_at FROM space_invites WHERE id = $1', [created.invite.id])).rows)
+      .toEqual([{ accepted_at: null, accepted_by: null, revoked_at: null }]);
+    expect((await pool.query('SELECT 1 FROM space_members WHERE space_id = $1 AND user_id = $2', [space, unverified.id])).rowCount).toBe(0);
+    expect(await kinds(owner, space)).toEqual(['invite.create']);
+    const verified = { ...unverified, token: `yg137-verified-listed-${run}` };
+    installTestOwner(verified.token, { id: verified.id, email });
+    expect((await accept(verified, created.token)).status).toBe(200);
+    expect(await kinds(owner, space)).toEqual(['invite.accept', 'invite.create']);
   });
 
   it('refuses invites to an archived space', async () => {
