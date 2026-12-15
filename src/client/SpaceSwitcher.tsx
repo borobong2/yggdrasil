@@ -81,7 +81,8 @@ export function SpaceSwitcher({ token, space, compact = false }: { token: string
       </select>
     </label>
     <p className="px-1 text-xs text-muted" data-testid="space-role">{label}</p>
-    {creating
+    {/* A guest (signed in only by invite or membership) has no personal space and cannot create spaces. */}
+    {!spaces.some((item) => item.personal) ? null : creating
       ? <form onSubmit={create} className="space-y-1.5">
           <input autoFocus className="field w-full text-sm" aria-label="새 공간 이름" maxLength={100} value={name} onChange={(event) => setName(event.target.value)} placeholder="새 공간 이름" />
           {error && <p role="alert" className="alert">{error}</p>}
