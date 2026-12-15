@@ -9,10 +9,11 @@ import { RowProperties } from './RowProperties.js';
 import { onCellStatus, retryUnsaved, unsavedCells, updateRowValue } from './database-api.js';
 import type { PropertyValue } from '../contracts/databases.js';
 import type { DatabaseContext } from './BlockEditor.js';
-import { statusLabels } from './format.js';
+import { formatDateTime, statusLabels } from './format.js';
 import { FileToken, reportUpload, startUpload, useUploadFailure } from './files.js';
 import { ACCESS_LOST_TEXT, accessLost, appHash, isSpaceOwner, isViewer, replaceHash, spaceHash } from './space.js';
 import { DatabaseTable } from './DatabaseTable.js';
+import { draftFor, dropDraft, keepDraft } from './drafts.js';
 import { ReadOnlyBody } from './PublicShare.js';
 
 type Props = { token: string };
@@ -54,6 +55,7 @@ export function DocumentsWorkspace({ token }: Props) {
   const toggleWide = () => { setWide(!wide); try { localStorage.setItem(wideKey, wide ? '0' : '1'); } catch { /* private mode */ } };
   const [newFormat, setNewFormat] = useState<DocumentFormat>('markdown');
   const [status, setStatus] = useState<Status>('idle');
+  const [restored, setRestored] = useState(0); // remounts the editor with a restored draft
   const [error, setError] = useState('');
   const uploadFailure = useUploadFailure();
   const [loading, setLoading] = useState(true);
@@ -111,8 +113,8 @@ export function DocumentsWorkspace({ token }: Props) {
     };
     const onLeave = () => {
       commitDraft();
-      const send = (path: string, body: unknown) => void fetch(path, { method: 'PATCH', headers: { ...headers, ...json }, body: JSON.stringify(body), keepalive: true }).catch(() => {});
-      for (const job of pending.current.values()) send(`/api/documents/${job.id}`, job.changes);
+      const send = (path: string, body: unknown, saved?: () => void) => void fetch(path, { method: 'PATCH', headers: { ...headers, ...json }, body: JSON.stringify(body), keepalive: true }).then((response) => { if (response.ok) saved?.(); }, () => {});
+      for (const job of pending.current.values()) send(`/api/documents/${job.id}`, job.changes, () => dropDraft(`document:${job.id}`));
       const open = valuesOf.current;
       if (open) for (const cell of unsavedCells(open.databaseId)) if (cell.rowId === open.rowId && cell.propertyId !== 'title') send(`/api/databases/${open.databaseId}/rows/${open.rowId}`, { values: { [cell.propertyId]: cell.value } });
     };
@@ -145,6 +147,7 @@ export function DocumentsWorkspace({ token }: Props) {
         setStatus(accessLost(response?.status) ? 'denied' : 'error'); return false;
       }
       const saved: Document = await response.json();
+      if (!pending.current.has(job.id)) dropDraft(`document:${job.id}`);
       setDocuments((all) => all.map((d) => d.id === saved.id ? { ...d, updatedAt: saved.updatedAt } : d));
       if (!pending.current.size) setStatus('saved');
       return true;
@@ -159,6 +162,7 @@ export function DocumentsWorkspace({ token }: Props) {
     const saveable = changes.title !== undefined && !changes.title.trim() ? { ...changes, title: undefined } : changes; // a blank title stays local until typed
     if (Object.values(saveable).every((value) => value === undefined)) return;
     pending.current.set(id, { id, changes: { ...pending.current.get(id)?.changes, ...saveable } });
+    keepDraft(`document:${id}`, saveable);
     setStatus('dirty');
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => void flush(), 700);
@@ -353,6 +357,11 @@ export function DocumentsWorkspace({ token }: Props) {
   const rowDatabases: DatabaseContext | undefined = openRowDoc ? { documentId: openRowDoc.id, headers, onOpenRow: (id) => void open(openRowDoc.id, id), onEditTitle: (id, title) => edit(id, { title }), titles } : undefined;
   const saveStatus = status === 'error' || status === 'denied' ? <button type="button" className="underline text-danger" onClick={() => void retry()}>{statusText[status]}</button> : statusText[status];
   const viewer = isViewer();
+  // An edit this browser kept but the server never took (signed out, or access lost then): offered back, not applied.
+  const kept = selected && !viewer && !pending.current.has(selected.id) ? draftFor(`document:${selected.id}`) : null;
+  const offered = kept && Object.entries(kept.changes).some(([key, value]) => selected![key as keyof Document] !== value) ? kept : null;
+  function restoreDraft() { if (!selected || !offered) return; edit(selected.id, offered.changes); setRestored((n) => n + 1); }
+  function discardDraft() { if (!selected) return; dropDraft(`document:${selected.id}`); setRestored((n) => n + 1); }
   const pages = documents.filter((d) => !d.databaseId); // database rows live in their table, not the page list
   const recent = [...pages].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 4);
   const linked = issues.filter((issue) => links.includes(issue.id));
@@ -394,7 +403,11 @@ export function DocumentsWorkspace({ token }: Props) {
       {error && <p role="alert" className="alert">{error}</p>}
       {uploadFailure && <p role="alert" className="alert flex items-start gap-2"><span className="min-w-0 flex-1 break-all">{uploadFailure}</span><button type="button" aria-label="업로드 오류 닫기" onClick={() => reportUpload('')}>×</button></p>}
       {!selected ? <div className="card empty py-20">{selectedId && !loading ? '페이지를 찾을 수 없습니다 (404). 휴지통에 있거나 볼 수 있는 범위 밖일 수 있습니다.' : '왼쪽에서 페이지를 고르거나 새 페이지를 만드세요.'}</div>
-        : <article className="card min-h-[70dvh]" aria-label={selected.title}>
+        : <>{offered && <p role="status" className="alert flex flex-wrap items-center gap-2">
+          <span className="min-w-0 flex-1">저장하지 못한 초안이 이 브라우저에 남아 있습니다 ({formatDateTime(offered.at)}).</span>
+          <button type="button" className="btn h-7 px-2 text-xs" onClick={restoreDraft}>초안 복원</button>
+          <button type="button" className="btn btn-ghost h-7 px-2 text-xs" onClick={discardDraft}>버리기</button></p>}
+        <article className="card min-h-[70dvh]" aria-label={selected.title}>
           <div className="flex h-11 items-center gap-1 border-b border-line px-2 text-sm text-faint md:px-4">
             <button type="button" className={`btn btn-ghost h-8 px-2 ${htmlSelected ? 'xl:hidden' : 'md:hidden'}`} onClick={() => void open(null)}><ArrowLeft />페이지</button>
             <nav aria-label="경로" className="flex min-w-0 flex-1 items-center gap-1 max-md:hidden">
@@ -434,8 +447,8 @@ export function DocumentsWorkspace({ token }: Props) {
             <div className="mt-4 md:ml-0">
               {viewer ? <FileToken value={token}><ReadOnlyBody format={selected.format} body={selected.body} database={(id) => <DatabaseTable databaseId={id} {...pageDatabases} />} /></FileToken>
                 : selected.format === 'html'
-                ? <HtmlDocument key={selected.id} body={selected.body} onChange={body => edit(selected.id, { body })} />
-                : <FileToken value={token}><BlockEditor key={selected.id} initial={selected.body} issues={issues} onChange={(body) => edit(selected.id, { body })} onMention={(issueId) => void mention(issueId)} onUpload={(file) => startUpload(selected.id, file, headers)} database={pageDatabases} /></FileToken>}
+                ? <HtmlDocument key={`${selected.id}-${restored}`} body={selected.body} onChange={body => edit(selected.id, { body })} />
+                : <FileToken value={token}><BlockEditor key={`${selected.id}-${restored}`} initial={selected.body} issues={issues} onChange={(body) => edit(selected.id, { body })} onMention={(issueId) => void mention(issueId)} onUpload={(file) => startUpload(selected.id, file, headers)} database={pageDatabases} /></FileToken>}
             </div>
             {children(selected.id).length > 0 && <ul aria-label="하위 페이지" className="mb-6 space-y-0.5">{children(selected.id).map((doc) => <li key={doc.id}>
               <button type="button" className="flex items-center gap-2 rounded-md px-1 py-1 text-[15px] underline decoration-line-strong underline-offset-4 hover:bg-sunken" onClick={() => void open(doc.id)}>
@@ -450,7 +463,7 @@ export function DocumentsWorkspace({ token }: Props) {
                 : <p className="text-xs text-faint">{viewer ? '연결된 할 일이 없습니다.' : '본문에서 ‘@’를 입력하거나 ‘/할 일 언급’으로 할 일을 연결하세요.'}</p>}
             </section>
           </div>
-        </article>}
+        </article></>}
     </div>
     {selected && rowId && !loading && <RowDrawer row={openRowDoc} full={full} token={token} issues={issues} status={saveStatus}
       onEdit={(changes) => openRowDoc && edit(openRowDoc.id, changes)} onMention={(issueId) => openRowDoc && void mention(issueId, openRowDoc.id)} onUpload={(file) => startUpload(openRowDoc!.id, file, headers)}

@@ -30,7 +30,7 @@ export const MAX_DOCUMENT_DEPTH = 64;
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const db = () => getDb();
-const whole = (ctx: SpaceCtx) => ctx.role === 'owner' || ctx.scope === 'all';
+export const whole = (ctx: SpaceCtx) => ctx.role === 'owner' || ctx.scope === 'all';
 
 /** A grant source: a subquery yielding (subject_type, subject_id) rows. */
 export type GrantSource = SQL;

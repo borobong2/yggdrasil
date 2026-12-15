@@ -19,6 +19,7 @@ import { CalendarView } from './CalendarView.js';
 import { ReviewView } from './ReviewView.js';
 import { PublicShare } from './PublicShare.js';
 import { ACCESS_LOST, ACCESS_LOST_TEXT, appHash, installSpace, pendingInvite, setRole, takeInvite } from './space.js';
+import { setDraftUser } from './drafts.js';
 import { InviteAccept, SpaceMembers } from './SpaceMembers.js';
 import { type CurrentSpace, SpaceSwitcher, SpaceUnavailable, useCurrentSpace } from './SpaceSwitcher.js';
 
@@ -84,6 +85,7 @@ function SignedIn({ auth, tab, activityRevision, refreshActivity }: { auth: Retu
   if (current.status !== 'ok') return <SpaceUnavailable status={current.status} />;
   const { space } = current;
   setRole(space.role); // fixed for the page: views read it while rendering
+  setDraftUser(auth.session?.user?.email ?? ''); // YG-139: kept drafts are this user's only
   const shown = tabs.filter((item) => space.personal || !personalTabs.includes(item.id));
   if (!shown.some((item) => item.id === tab)) tab = 'today';
 

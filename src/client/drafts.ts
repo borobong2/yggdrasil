@@ -1,0 +1,27 @@
+import { spaceId } from './space.js';
+
+// YG-139 (contract §8): an edit stays in this browser, per user, space and item, until the server has it. A save
+// refused with 401 (signed out: every tab closes its editors), 403 or 404 (access gone) leaves it here; opening the same
+// item again after signing back in or regaining access offers it back. Signing in as someone else discards it.
+// ponytail: written on every edit (pages up to 100 KB); debounce here if typing in long pages ever lags.
+export type Draft = { user: string; space: string | null; key: string; changes: Record<string, unknown>; at: string };
+const STORE = 'yggdrasil.drafts';
+let user = '';
+
+function all(): Draft[] { try { return JSON.parse(localStorage.getItem(STORE) ?? '[]') as Draft[]; } catch { return []; } }
+function write(list: Draft[]) { try { if (list.length) localStorage.setItem(STORE, JSON.stringify(list)); else localStorage.removeItem(STORE); } catch { /* without storage only the screen keeps it */ } }
+const mine = (draft: Draft, key: string) => draft.user === user && draft.space === spaceId && draft.key === key;
+
+/** The signed-in user (their email): another user's drafts are discarded. */
+export function setDraftUser(value: string) {
+  user = value;
+  const list = all();
+  if (list.some((draft) => draft.user !== value)) write(list.filter((draft) => draft.user === value));
+}
+export function keepDraft(key: string, changes: Record<string, unknown>) {
+  const list = all();
+  const old = list.find((draft) => mine(draft, key));
+  write([...list.filter((draft) => !mine(draft, key)), { user, space: spaceId, key, changes: { ...old?.changes, ...changes }, at: new Date().toISOString() }]);
+}
+export function draftFor(key: string): Draft | null { return all().find((draft) => mine(draft, key)) ?? null; }
+export function dropDraft(key: string) { write(all().filter((draft) => !mine(draft, key))); }

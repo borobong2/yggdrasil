@@ -4,7 +4,8 @@ import { archiveDocument, createDocument, DocumentValidationError, getDocument, 
 import { canCreateUnder, canRead, readableDocumentIds } from '../access.js';
 import { NotFoundError } from '../work.js';
 import { ownerOrPat } from './pats.js';
-import { allow, bodyOf as cachedBody, createsUnder, ctxOf, limited, reads, subject, writes } from './scope.js';
+import { allow, bodyOf as cachedBody, createsUnder, ctxOf, isMember, limited, reads, subject, writes } from './scope.js';
+import type { Document } from '../../contracts/items.js';
 
 type AppContext = Context<AppEnv>;
 
@@ -61,7 +62,22 @@ async function readable<T extends { id: string }>(c: AppContext, docs: T[]): Pro
 }
 async function bodyOf(c: AppContext): Promise<Record<string, unknown>> { return c.req.json<Record<string, unknown>>().catch(() => ({})); }
 async function byId(c: AppContext, operation: (id: string) => Promise<unknown>) { const id = uuid(c.req.param('id')); return !id ? c.json({ error: 'Invalid ID' }, 400) : execute(c, () => operation(id), 200); }
-async function execute(c: AppContext, operation: () => Promise<unknown>, status: 200 | 201) { try { return c.json(await operation(), status); } catch (error) { if (error instanceof NotFoundError) return c.json({ error: 'Not found' }, 404); if (error instanceof DocumentValidationError) return c.json({ error: error.message }, 400); throw error; } }
+/**
+ * What a member gets of the pages in a response (YG-139): never a public link's token (sharing is the owner's; a token
+ * would let a member re-share past their scope), and no parent they cannot read: that page is a root for them.
+ */
+async function shown(c: AppContext, value: unknown): Promise<unknown> {
+  if (!isMember(c)) return value;
+  const pages = (Array.isArray(value) ? value : [value]).filter((item): item is Document => !!item && typeof item === 'object' && 'shareToken' in item);
+  if (!pages.length) return value;
+  const ids = limited(c) ? await readableDocumentIds(ctxOf(c)) : 'all';
+  for (const page of pages) {
+    page.shareToken = null;
+    if (ids !== 'all' && page.parentId && !ids.has(page.parentId)) page.parentId = null;
+  }
+  return value;
+}
+async function execute(c: AppContext, operation: () => Promise<unknown>, status: 200 | 201) { try { return c.json(await shown(c, await operation()), status); } catch (error) { if (error instanceof NotFoundError) return c.json({ error: 'Not found' }, 404); if (error instanceof DocumentValidationError) return c.json({ error: error.message }, 400); throw error; } }
 function text(value: unknown): string | null { return typeof value === 'string' && value.trim() && value.trim().length <= 200 ? value.trim() : null; }
 function bodyText(value: unknown): string | null { return typeof value === 'string' && value.length <= 100_000 ? value : null; }
 function uuid(value: unknown): string | null { return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value) ? value : null; }

@@ -199,6 +199,33 @@ describe('YG-139 member access on every data route', () => {
     expect((await call('c', `/api/documents/${inS.D2}`, { method: 'PATCH', body: { parentId: null } })).status).toBe(200);
   });
 
+  it('gives members no public link token, no parent they cannot read, and no out-of-scope names in activity', async () => {
+    const token = (await (await call('a', `/api/documents/${inS.D}/share`, { method: 'POST' })).json()).shareToken as string;
+    expect(token).toBeTruthy();
+    expect((await json('a', `/api/documents/${inS.D}`)).shareToken).toBe(token);
+    for (const who of ['b', 'e', 'c'] as const) for (const path of [`/api/documents/${inS.D}`, '/api/documents', `/api/documents?issueId=${inS.I}`]) {
+      const body = JSON.stringify(await json(who, path));
+      expect(body.includes(token), `${who} ${path}`).toBe(false);
+    }
+    // A page granted without its parent is a root for the member; scope all keeps the real parent.
+    await pool.query(`INSERT INTO space_grants (space_id, user_id, subject_type, subject_id) VALUES ($1, $2, 'document', $3)`, [S, B, outS.D2]);
+    expect((await json('b', `/api/documents/${outS.D2}`)).parentId).toBeNull();
+    expect((await json('b', '/api/documents')).find((doc: { id: string }) => doc.id === outS.D2).parentId).toBeNull();
+    expect((await json('c', `/api/documents/${outS.D2}`)).parentId).toBe(outS.D);
+    await pool.query(`DELETE FROM space_grants WHERE space_id = $1 AND user_id = $2 AND subject_id = $3`, [S, B, outS.D2]);
+    // An in-scope todo that once sat in an out-of-scope area: its history names that area only for those who can see it.
+    for (const w of [outS, inS]) expect((await call('a', `/api/todos/${inS.I}`, { method: 'PATCH', body: { area: w.area, epic: w.epic } })).status).toBe(200);
+    const moves = async (who: Who) => JSON.stringify((await json(who, '/api/activities')).filter((event: { subjectId: string }) => event.subjectId === inS.I));
+    expect(await moves('a')).toContain(outS.area);
+    expect(await moves('c')).toContain(outS.area);
+    for (const who of ['b', 'e'] as const) {
+      const seen = await moves(who);
+      expect(seen, who).not.toContain('공부');
+      expect(seen, who).toContain('(접근 불가)');
+      expect(seen, who).toContain(inS.area); // names in scope stay
+    }
+  });
+
   it('keeps sharing to the owner and answers 404 to a member the moment access is revoked', async () => {
     for (const method of ['POST', 'DELETE']) expect((await call('c', `/api/documents/${inS.D}/share`, { method })).status).toBe(404);
     for (const path of ['/api/ticket-prefixes', '/api/captures', '/api/pats']) expect((await call('c', path)).status, path).toBe(404);

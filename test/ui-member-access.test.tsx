@@ -7,6 +7,7 @@ import { TodoDetail } from '../src/client/TodoDetail';
 import { SpaceMembers } from '../src/client/SpaceMembers';
 import { SpaceScopes } from '../src/client/SpaceScopes';
 import { setRole } from '../src/client/space';
+import { draftFor, keepDraft, setDraftUser } from '../src/client/drafts';
 import { todo } from './ui-fixtures';
 import type { Document } from '../src/contracts/items';
 
@@ -94,3 +95,51 @@ function Wired() {
   return <><SpaceMembers token="" space={{ id: 's', kind: 'shared', name: '팀', role: 'owner', personal: false }} revision={grants} />
     <SpaceScopes token="" onSaved={() => setGrants((value) => value + 1)} /></>;
 }
+
+it('keeps a page edit refused with 401 in this browser and offers it back after signing in again', async () => {
+  setDraftUser('editor@x');
+  let signedOut = true;
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
+    if (init?.method === 'PATCH') return signedOut ? json({ error: 'Unauthorized' }, 401) : json({ ...docs[0], ...JSON.parse(String(init.body)) });
+    return json(path === '/api/issues' ? [] : path.endsWith('/issue-links') ? [] : docs);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const first = render(<DocumentsWorkspace token="" />);
+  fireEvent.click(within(await screen.findByLabelText('페이지 트리')).getByText('받은 문서'));
+  fireEvent.change(await screen.findByLabelText('제목'), { target: { value: '로그아웃 직전 입력' } });
+  await waitFor(() => expect(fetcher.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(true), { timeout: 3000 });
+  first.unmount(); // the session is gone: every view closes
+  expect(draftFor('document:granted')?.changes).toEqual({ title: '로그아웃 직전 입력' });
+  // Signed in again, the same page: offered, not applied.
+  signedOut = false;
+  render(<DocumentsWorkspace token="" />);
+  fireEvent.click(within(await screen.findByLabelText('페이지 트리')).getByText('받은 문서'));
+  await screen.findByText(/저장하지 못한 초안이 이 브라우저에 남아 있습니다/);
+  expect((screen.getByLabelText('제목') as HTMLInputElement).value).toBe('받은 문서');
+  fireEvent.click(screen.getByText('초안 복원'));
+  expect((screen.getByLabelText('제목') as HTMLInputElement).value).toBe('로그아웃 직전 입력');
+  await screen.findByText('저장됨', {}, { timeout: 3000 });
+  expect(draftFor('document:granted')).toBeNull();
+  expect(screen.queryByText('초안 복원')).toBeNull();
+});
+
+it('discards kept drafts when someone else signs in', () => {
+  setDraftUser('a@x');
+  keepDraft('document:granted', { title: 'A의 초안' });
+  setDraftUser('b@x');
+  expect(draftFor('document:granted')).toBeNull();
+  setDraftUser('a@x');
+  expect(draftFor('document:granted')).toBeNull();
+});
+
+it('keeps a todo dialog\'s typing when the session closes it, and offers it back', async () => {
+  setDraftUser('editor@x');
+  setRole('editor');
+  const first = render(<TodoDetail issue={todo()} area="게임" headers={{}} onClose={() => {}} onSaved={() => {}} />);
+  fireEvent.change(screen.getByLabelText('제목'), { target: { value: '닫히기 전 입력' } });
+  first.unmount();
+  render(<TodoDetail issue={todo()} area="게임" headers={{}} onClose={() => {}} onSaved={() => {}} />);
+  expect((screen.getByLabelText('제목') as HTMLInputElement).value).not.toBe('닫히기 전 입력');
+  fireEvent.click(await screen.findByText('변경 복원'));
+  expect((screen.getByLabelText('제목') as HTMLInputElement).value).toBe('닫히기 전 입력');
+});
