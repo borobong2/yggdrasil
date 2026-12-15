@@ -3,6 +3,7 @@ import { Check, X } from 'lucide-react';
 import type { Hold, Issue, Priority, Recurrence, Weekday } from '../contracts/items.js';
 import { recurrenceLabel, weekdayLabels, weekdays } from '../contracts/recurrence.js';
 import { statusLabels } from './format.js';
+import { ACCESS_LOST_TEXT, accessLost, isViewer } from './space.js';
 import { TodoLinks } from './LinkChips.js';
 
 // Date inputs speak Asia/Seoul calendar days, matching how the server parses 'YYYY-MM-DD'.
@@ -72,6 +73,8 @@ export function TodoDetail({ issue, area, headers, onClose, onSaved }: { issue: 
         setFieldErrors(errors);
         throw new Error('입력값을 확인하고 다시 저장하세요.');
       }
+      // YG-139: refused as a member (revoked, or out of scope now): say so and keep the dialog, with what was typed, open.
+      if (accessLost(response.status)) throw new Error(`${ACCESS_LOST_TEXT}. 입력한 내용은 이 창에 남아 있습니다.`);
       if (!response.ok) throw new Error('저장하지 못했습니다. 다시 시도하세요.');
       onSaved(await response.json());
       onClose();
@@ -118,7 +121,7 @@ export function TodoDetail({ issue, area, headers, onClose, onSaved }: { issue: 
         </div>
         <button type="button" className="btn btn-ghost size-8 p-0" aria-label="상세 닫기" disabled={busy} onClick={close}><X /></button>
       </header>
-      <fieldset disabled={busy} className="min-w-0 flex-1 space-y-3 px-4 py-4">
+      <fieldset disabled={busy || isViewer()} className="min-w-0 flex-1 space-y-3 px-4 py-4">
         <label className="block"><span className="label" id="todo-label-title">제목</span>
           <input className="field" required maxLength={200} {...field('title', 'title')} value={draft.title} onChange={(event) => set({ title: event.target.value })} />{fieldError('title')}</label>
         {!issue.key && <div className="flex items-end gap-2">
@@ -192,10 +195,10 @@ export function TodoDetail({ issue, area, headers, onClose, onSaved }: { issue: 
         {error && <p ref={errorSummary} role="alert" tabIndex={-1} className="alert">{error}</p>}
       </fieldset>
       <footer className="sticky bottom-0 flex items-center gap-2 border-t border-line bg-surface px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-        {issue.status !== 'done' && <button type="button" className="btn" disabled={busy} onClick={() => { if (mayDiscard()) void send(`/api/todos/${issue.id}/complete`, { method: 'POST' }); }}><Check />완료 처리</button>}
+        {issue.status !== 'done' && !isViewer() && <button type="button" className="btn" disabled={busy} onClick={() => { if (mayDiscard()) void send(`/api/todos/${issue.id}/complete`, { method: 'POST' }); }}><Check />완료 처리</button>}
         <span className="flex-1" />
         <button type="button" className="btn btn-ghost" disabled={busy} onClick={close}>취소</button>
-        <button type="submit" className="btn btn-primary" disabled={busy}>저장</button>
+        {!isViewer() && <button type="submit" className="btn btn-primary" disabled={busy}>저장</button>}
       </footer>
     </form>
   </dialog>;

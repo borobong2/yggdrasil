@@ -29,7 +29,8 @@ function describe(entry: AuditEntry): string {
  * The owner's member management for the current space: invite by link (copied and passed on by the owner; nothing is
  * sent), roles, scope, revoking members and invites, and the change log. Opening a space to everything needs a confirmation.
  */
-export function SpaceMembers({ token, space, onChange }: { token: string; space: SpaceSummary; onChange?: () => void }) {
+/** `revision` changes when grants are saved in the scope panel: the list (with each member's item count) reloads. */
+export function SpaceMembers({ token, space, onChange, revision = 0 }: { token: string; space: SpaceSummary; onChange?: () => void; revision?: number }) {
   const headers: Record<string, string> = { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
   const [members, setMembers] = useState<Member[]>([]);
   const [invites, setInvites] = useState<Invite[]>([]);
@@ -56,7 +57,7 @@ export function SpaceMembers({ token, space, onChange }: { token: string; space:
       setMembers(m); setInvites(i); setAudit(a);
     } catch { setError('멤버 정보를 불러오지 못했습니다.'); }
   }
-  useEffect(() => { void load(); }, [token, space.id]);
+  useEffect(() => { void load(); }, [token, space.id, revision]);
 
   async function act(run: () => Promise<unknown>, failure: string) {
     setError('');

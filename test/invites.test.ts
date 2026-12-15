@@ -115,8 +115,10 @@ describe('space invites and members', () => {
     const current = await call(guest, '/api/spaces/current', { space: owner.id });
     expect(current.status).toBe(200);
     expect(await current.json()).toMatchObject({ id: owner.id, role: 'viewer', personal: false });
-    // Member data and the owner's personal-only routes stay closed; member management is the owner's only.
-    for (const path of ['/api/documents', '/api/captures', '/api/pats', '/api/spaces/current/members', '/api/spaces/current/invites', '/api/spaces/current/audit']) {
+    // The invite's scope (selected, nothing granted) opens no data (YG-139); personal-only routes and member management stay closed.
+    const documents = await call(guest, '/api/documents', { space: owner.id });
+    expect([documents.status, await documents.json()]).toEqual([200, []]);
+    for (const path of ['/api/captures', '/api/pats', '/api/spaces/current/members', '/api/spaces/current/invites', '/api/spaces/current/audit']) {
       expect((await call(guest, path, { space: owner.id })).status).toBe(404);
     }
     expect((await call(guest, `/api/spaces/current/members/${guest.id}`, { space: owner.id, method: 'PATCH', body: { role: 'editor' } })).status).toBe(404);

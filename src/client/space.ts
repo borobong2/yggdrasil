@@ -69,6 +69,18 @@ export function clearInvite() { try { sessionStorage.removeItem(INVITE_KEY); } c
 /** Fired on any 401 from the app's API: the sign-in is gone (expired, or no longer allowed). useAuth signs out. */
 export const UNAUTHORIZED = 'yggdrasil:unauthorized';
 
+// YG-139. The user's role in this tab's space, fixed for the page (switching reloads). A viewer's views offer no
+// editing (the server refuses it anyway, 403). A member's write answered 403/404 means the access is gone (revoked, or
+// the item left their scope): ACCESS_LOST tells the app to say so; each editor keeps what was typed on screen.
+let role: Role = 'owner';
+export function setRole(value: Role) { role = value; }
+export const isViewer = () => role === 'viewer';
+export const isSpaceOwner = () => role === 'owner';
+export const ACCESS_LOST = 'yggdrasil:access-lost';
+export const ACCESS_LOST_TEXT = '접근 권한이 없어졌습니다';
+/** A refused write as a member: the status says access, not a failure to retry. */
+export const accessLost = (status: number | undefined) => role !== 'owner' && (status === 403 || status === 404);
+
 /** Call once before rendering the signed-in app. */
 export function installSpace() {
   spaceId = initialSpace();
@@ -110,6 +122,7 @@ export function installSpace() {
       response = await original(input, { ...init, headers });
     } else response = await original(input, init);
     if (response.status === 401) window.dispatchEvent(new Event(UNAUTHORIZED));
+    if ((init?.method ?? 'GET') !== 'GET' && accessLost(response.status)) window.dispatchEvent(new Event(ACCESS_LOST));
     const answered = response.headers.get(SPACE_HEADER)?.toLowerCase() ?? null;
     if (!space && !personalId && url.pathname === '/api/spaces/current' && response.ok) personalId = answered;
     const expected = space ?? personalId;

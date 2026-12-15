@@ -30,8 +30,9 @@ async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-/** `revision` changes when members change elsewhere (role, scope, revocation): the list reloads. */
-export function SpaceScopes({ token, revision = 0 }: { token: string; revision?: number }) {
+/** `revision` changes when members change elsewhere (role, scope, revocation): the list reloads. `onSaved`: a member's
+ *  grants were saved (the member list shows their count). */
+export function SpaceScopes({ token, revision = 0, onSaved }: { token: string; revision?: number; onSaved?: () => void }) {
   const headers = useMemo((): Record<string, string> => token ? { authorization: `Bearer ${token}` } : {}, [token]);
   const [members, setMembers] = useState<Member[] | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -65,13 +66,13 @@ export function SpaceScopes({ token, revision = 0 }: { token: string; revision?:
               {open === member.userId ? '닫기' : '범위 편집'}</button>}
         </div>
         {member.scope === 'all' && <p className="mt-1 text-xs text-faint">이 공간의 모든 자료를 봅니다. 지정 항목만 보이게 하려면 멤버 설정에서 범위를 '지정 항목만'으로 바꾸세요.</p>}
-        {open === member.userId && member.scope === 'selected' && <ScopeEditor key={member.userId} member={member} headers={headers} />}
+        {open === member.userId && member.scope === 'selected' && <ScopeEditor key={member.userId} member={member} headers={headers} onSaved={onSaved} />}
       </li>)}
     </ul>
   </section>;
 }
 
-function ScopeEditor({ member, headers }: { member: Member; headers: Record<string, string> }) {
+function ScopeEditor({ member, headers, onSaved }: { member: Member; headers: Record<string, string>; onSaved?: () => void }) {
   const [candidates, setCandidates] = useState<Candidate[] | null>(null);
   const [saved, setSaved] = useState<string[]>([]);
   const [selected, setSelected] = useState<string[] | null>(null);
@@ -118,6 +119,7 @@ function ScopeEditor({ member, headers }: { member: Member; headers: Record<stri
       const result = await getJson<{ grants: Grant[]; preview: Preview }>(`/api/space-grants/${member.userId}`, { method: 'PUT', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ grants }) });
       const keys = result.grants.map(key);
       setSaved(keys); setSelected(keys); setPreview(result.preview); setStatus('저장했습니다.');
+      onSaved?.();
     } catch (reason) { setError(reason instanceof Error ? reason.message : '저장하지 못했습니다.'); }
   }
 

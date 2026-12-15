@@ -5,6 +5,7 @@ import { createDocumentFile, getDocumentFile } from '../document-files.js';
 import { DocumentValidationError } from '../documents.js';
 import { type FileStorage, isAllowedFile, MAX_FILE_BYTES } from '../storage.js';
 import { NotFoundError } from '../work.js';
+import { reads, writes } from './scope.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const unavailable = { error: 'File storage is not configured' };
@@ -14,7 +15,8 @@ export function registerDocumentFileRoutes(app: Hono<AppEnv>, storage?: FileStor
   app.use('/files/*', ownerAuth);
 
   // ownerAuth comes from the document routes' `/api/documents/*`. The extra 64 KB covers multipart framing.
-  app.post('/api/documents/:id/files', bodyLimit({ maxSize: MAX_FILE_BYTES + 64 * 1024, onError: (c) => c.json(tooLarge, 413) }), async (c) => {
+  // YG-139: uploading is writing to the page; a member downloads only files of pages in scope.
+  app.post('/api/documents/:id/files', writes('document'), bodyLimit({ maxSize: MAX_FILE_BYTES + 64 * 1024, onError: (c) => c.json(tooLarge, 413) }), async (c) => {
     if (!storage) return c.json(unavailable, 503);
     const id = c.req.param('id');
     const { file, id: fileId = crypto.randomUUID() } = await c.req.parseBody().catch(() => ({} as Record<string, unknown>));
@@ -31,7 +33,7 @@ export function registerDocumentFileRoutes(app: Hono<AppEnv>, storage?: FileStor
     }
   });
 
-  app.get('/files/:id', async (c) => {
+  app.get('/files/:id', reads('file'), async (c) => {
     if (!storage) return c.json(unavailable, 503);
     const id = c.req.param('id');
     const row = uuid.test(id) ? await getDocumentFile(c.get('space').id, id).catch((error) => { if (error instanceof NotFoundError) return null; throw error; }) : null;

@@ -10,7 +10,7 @@ import { BulkActions, SelectBox, plusDays, useSelection, type Selection } from '
 import { seoulMinutes } from './calendar-dates.js';
 import { TriageDialog } from './TriageDialog.js';
 import { TodoDates } from './TodoDates.js';
-import { appHash, replaceHash } from './space.js';
+import { appHash, isViewer, replaceHash } from './space.js';
 
 // YG-34 오늘 작업대: 타임라인 | 오늘 할 일 | 밀린 일 레일. ≥1200px three columns, 720–1199 two (timeline on top), <720 segmented tabs.
 // Data is one GET /api/todos/today; 밀린 일 (server-merged 마감 지남 ∪ 방치) is shown only there, never twice.
@@ -131,10 +131,10 @@ export function TodayView({ token, onActivity }: { token: string; onActivity?: (
     {loading && <p role="status" className="text-sm text-muted">최신 내용을 불러오는 중…</p>}
     <div className="flex items-center gap-2">
       <p className="flex-1 text-sm text-muted">{date}</p>
-      <button type="button" className="btn btn-ghost" aria-pressed={selection.mode} onClick={() => selection.mode ? selection.clear() : selection.setMode(true)}>
-        <ListChecks />{selection.mode ? '선택 끝내기' : '선택'}</button>
+      {!isViewer() && <button type="button" className="btn btn-ghost" aria-pressed={selection.mode} onClick={() => selection.mode ? selection.clear() : selection.setMode(true)}>
+        <ListChecks />{selection.mode ? '선택 끝내기' : '선택'}</button>}
     </div>
-    <form onSubmit={(event) => void addTodo(event)} className="card space-y-2 p-3">
+    <form onSubmit={(event) => void addTodo(event)} className="card space-y-2 p-3" hidden={isViewer()}>
       <div className="flex gap-2">
         <input className="field min-w-0 flex-1" aria-label="새 할 일 제목" required maxLength={200} placeholder="할 일 추가 · 날짜는 나중에" value={newTitle} onChange={(event) => setNewTitle(event.target.value)} />
         <button type="submit" className="btn shrink-0" aria-label="할 일 추가" disabled={adding || !newTitle.trim()}>{adding ? '추가 중…' : '추가'}</button>
@@ -214,14 +214,14 @@ function Row({ todo, date, selection, order, onOpen, onComplete, onTomorrow }: {
   const toggle = (range: boolean) => selection.toggle(todo.id, range, order);
   // Long-press (touch) enters select mode with this row selected.
   const start = (event: React.PointerEvent) => {
-    if (event.pointerType !== 'touch') return;
+    if (event.pointerType !== 'touch' || isViewer()) return;
     press.current = { timer: setTimeout(() => { press.current.fired = true; selection.setMode(true); if (!checked) toggle(false); navigator.vibrate?.(10); }, 450) };
   };
   const cancel = () => clearTimeout(press.current.timer);
   return <li data-todo-id={todo.id} className={`group flex min-h-9 items-center gap-2 min-[720px]:max-[1023px]:flex-wrap border-b border-line px-3 last:border-b-0 hover:bg-sunken/70 ${checked ? 'bg-accent-soft' : ''}`}>
     {selection.mode
       ? <SelectBox label={todo.title} checked={checked} onToggle={toggle} />
-      : <Checkbox checked={false} aria-label={`${todo.title} 완료`} title="완료 처리"
+      : <Checkbox checked={false} aria-label={`${todo.title} 완료`} title="완료 처리" disabled={isViewer()}
           onCheckedChange={(checked) => { if (checked === true) onComplete(todo); }} />}
 
     <button type="button" className="min-w-0 flex-1 select-none py-2 text-left text-sm [-webkit-touch-callout:none]" onPointerDown={start} onPointerUp={cancel} onPointerLeave={cancel} onPointerCancel={cancel}
@@ -230,7 +230,7 @@ function Row({ todo, date, selection, order, onOpen, onComplete, onTomorrow }: {
       <TodoDates todo={todo} />
     </button>
     <span className="flex shrink-0 items-center gap-1 min-[720px]:max-[1023px]:w-full min-[720px]:max-[1023px]:justify-end">
-      {onTomorrow && !selection.mode && <span className="hidden gap-1 md:group-focus-within:flex md:group-hover:flex">
+      {onTomorrow && !selection.mode && !isViewer() && <span className="hidden gap-1 md:group-focus-within:flex md:group-hover:flex">
         <button type="button" className="btn h-6 px-1.5 text-xs" onClick={onTomorrow}>내일</button>
         <button type="button" className="btn h-6 px-1.5 text-xs" onClick={() => onComplete(todo)}>완료</button>
       </span>}
@@ -265,8 +265,8 @@ function LatePanel({ late, className, onOpen, onBacklog, onTriage }: { late: Lat
       </div>;
     })}
     <div className="flex gap-2 p-3">
-      <button type="button" className="btn flex-1" disabled={!late.length} onClick={onBacklog}>전부 백로그로</button>
-      <button type="button" className="btn btn-primary flex-1" disabled={!late.length} onClick={onTriage}>하나씩 정리</button>
+      <button type="button" className="btn flex-1" disabled={!late.length || isViewer()} onClick={onBacklog}>전부 백로그로</button>
+      <button type="button" className="btn btn-primary flex-1" disabled={!late.length || isViewer()} onClick={onTriage}>하나씩 정리</button>
     </div>
   </Panel>;
 }

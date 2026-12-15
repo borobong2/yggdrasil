@@ -18,7 +18,7 @@ import { TodayView } from './TodayView.js';
 import { CalendarView } from './CalendarView.js';
 import { ReviewView } from './ReviewView.js';
 import { PublicShare } from './PublicShare.js';
-import { appHash, installSpace, pendingInvite, takeInvite } from './space.js';
+import { ACCESS_LOST, ACCESS_LOST_TEXT, appHash, installSpace, pendingInvite, setRole, takeInvite } from './space.js';
 import { InviteAccept, SpaceMembers } from './SpaceMembers.js';
 import { type CurrentSpace, SpaceSwitcher, SpaceUnavailable, useCurrentSpace } from './SpaceSwitcher.js';
 
@@ -71,11 +71,19 @@ function SignedIn({ auth, tab, activityRevision, refreshActivity }: { auth: Retu
   const { token } = auth;
   const current: CurrentSpace = useCurrentSpace(token, Boolean(auth.config || auth.session));
   const [membersRevision, setMembersRevision] = useState(0); // a member change in SpaceMembers reloads SpaceScopes
+  const [grantsRevision, setGrantsRevision] = useState(0); // saved grants in SpaceScopes reload SpaceMembers' counts
+  const [accessLost, setAccessLost] = useState(false);
+  useEffect(() => {
+    const lost = () => setAccessLost(true);
+    window.addEventListener(ACCESS_LOST, lost);
+    return () => window.removeEventListener(ACCESS_LOST, lost);
+  }, []);
   if (!auth.config && !auth.session || current.status === 'loading') return <main className="grid min-h-dvh place-items-center text-sm text-muted">
     {auth.error ? <p role="alert" className="alert">{auth.error}</p> : <p role="status">불러오는 중…</p>}
   </main>;
   if (current.status !== 'ok') return <SpaceUnavailable status={current.status} />;
   const { space } = current;
+  setRole(space.role); // fixed for the page: views read it while rendering
   const shown = tabs.filter((item) => space.personal || !personalTabs.includes(item.id));
   if (!shown.some((item) => item.id === tab)) tab = 'today';
 
@@ -97,6 +105,9 @@ function SignedIn({ auth, tab, activityRevision, refreshActivity }: { auth: Retu
       </header>
       {/* YG-47: views use the full content width (cap 2000px for ultra-wide), left-aligned with the header; no centered column. */}
       <main className="w-full max-w-[2000px] px-4 py-5 md:px-6 md:py-6 xl:px-8">
+        {space.role === 'viewer' && <p role="note" className="mb-4 text-sm text-muted">보기 전용 멤버입니다. 내용을 읽을 수 있고 편집할 수는 없습니다.</p>}
+        {accessLost && <div role="alert" className="alert mb-4 flex items-start gap-2"><span className="min-w-0 flex-1">{ACCESS_LOST_TEXT}. 저장하지 못한 내용은 화면에 그대로 남아 있으니 필요하면 복사해 두세요.</span>
+          <button type="button" aria-label="알림 닫기" onClick={() => setAccessLost(false)}>×</button></div>}
         {tab === 'today' && <TodayView token={token} onActivity={refreshActivity} />}
         {tab === 'calendar' && <CalendarView token={token} onActivity={refreshActivity} />}
         {tab === 'inbox' && <InboxView token={token} onActivity={refreshActivity} />}
@@ -105,7 +116,7 @@ function SignedIn({ auth, tab, activityRevision, refreshActivity }: { auth: Retu
         {tab === 'board' && <div className="space-y-6"><BoardView token={token} onActivity={refreshActivity} /><EvidenceList token={token} onActivity={refreshActivity} /></div>}
         {tab === 'activity' && <ActivityTimeline token={token} revision={activityRevision} />}
         {tab === 'review' && <ReviewView token={token} onActivity={refreshActivity} />}
-        {tab === 'settings' && <div className="max-w-2xl space-y-4"><SessionPanel auth={auth} />{space.role === 'owner' && <SpaceMembers token={token} space={space} onChange={() => setMembersRevision((value) => value + 1)} />}{space.role === 'owner' && <SpaceScopes token={token} revision={membersRevision} />}{space.personal && <><PatSettings token={token} /><GitHubSettings token={token} /></>}<TicketPrefixSettings token={token} />{space.personal && <BriefingSettings token={token} />}</div>}
+        {tab === 'settings' && <div className="max-w-2xl space-y-4"><SessionPanel auth={auth} />{space.role === 'owner' && <SpaceMembers token={token} space={space} revision={grantsRevision} onChange={() => setMembersRevision((value) => value + 1)} />}{space.role === 'owner' && <SpaceScopes token={token} revision={membersRevision} onSaved={() => setGrantsRevision((value) => value + 1)} />}{space.personal && <><PatSettings token={token} /><GitHubSettings token={token} /></>}{space.role === 'owner' && <TicketPrefixSettings token={token} />}{space.personal && <BriefingSettings token={token} />}</div>}
       </main>
     </div>
     <MobileNav tab={tab} shown={shown} more={<SpaceSwitcher token={token} space={space} />} />

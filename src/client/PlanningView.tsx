@@ -4,6 +4,10 @@ import { Plus } from 'lucide-react';
 import { PlanningTree, shortDay, type PlanningItem } from './PlanningTree.js';
 import { formatDue, HoldBadge, PriorityBadge, ProgressBar, statusLabels } from './format.js';
 import { TodoDates } from './TodoDates.js';
+import { appHash, isViewer } from './space.js';
+
+// `#issue-<id>` (and goal/project/milestone/epic) opens that item, e.g. from a page's linked todos.
+const hashed = () => appHash().match(/^#(?:goal|project|milestone|epic|issue)-([0-9a-f-]{36})$/)?.[1];
 import { GitHubChips } from './GitHubChips.js';
 
 type Kind = 'goal' | 'project' | 'milestone' | 'epic' | 'issue';
@@ -32,7 +36,12 @@ export function PlanningView({ token }: { token: string }) {
   const [goals, setGoals] = useState<PlanningGoal[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [selectedId, setSelectedId] = useState<string>();
+  const [selectedId, setSelectedId] = useState<string | undefined>(hashed);
+  useEffect(() => {
+    const onHash = () => { const id = hashed(); if (id) setSelectedId(id); };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
   const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
 
   async function load(current = () => true) {
@@ -83,7 +92,7 @@ export function PlanningView({ token }: { token: string }) {
   const updateStatus = (id: string, status: 'backlog' | 'todo' | 'doing' | 'done') => void send(`/api/issues/${id}`, 'PATCH', { status }, '이슈 상태를 바꾸지 못했습니다.');
   const parents = kind === 'project' ? of('goal') : kind === 'milestone' ? of('project') : kind === 'issue' ? of('epic') : [];
   return <section aria-label="기획" className="space-y-4">
-    <form onSubmit={create} className="card flex flex-col gap-2 p-3 sm:flex-row sm:flex-wrap sm:items-end">
+    <form onSubmit={create} hidden={isViewer()} className="card flex flex-col gap-2 p-3 sm:flex-row sm:flex-wrap sm:items-end">
       <label className="sm:w-28"><span className="label">유형</span><select name="kind" className="field" value={kind} onChange={(event) => { setKind(event.target.value as Kind); setTicket({ on: false, prefix: '' }); }}>{(Object.keys(kindLabels) as Kind[]).map((value) => <option key={value} value={value}>{kindLabels[value]}</option>)}</select></label>
       <label className="min-w-0 flex-1"><span className="label">제목</span><input name="title" className="field" required maxLength={200} placeholder={`새 ${kindLabels[kind]} 제목`} /></label>
       {kind !== 'goal' && <label className="min-w-0 sm:w-64"><span className="label">상위 항목</span><select key={kind} name="parentId" className="field" required onChange={(event) => { if (kind === 'issue') pickEpic(event.target.value); }}>
@@ -100,7 +109,8 @@ export function PlanningView({ token }: { token: string }) {
     <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_280px] 2xl:grid-cols-[minmax(0,1fr)_360px]">
       <div className="min-w-0">{loading ? <p role="status" className="empty">기획을 불러오는 중…</p> : error ? <p role="alert" className="alert">{error}</p> : goals.length ? <PlanningTree goals={goals} selectedId={selectedId} onSelect={(item) => setSelectedId(item.id)} onStatusChange={updateStatus} /> : <p className="card empty">아직 기획 항목이 없습니다. 목표부터 만들어 보세요.</p>}</div>
       <aside aria-label="선택 항목" className="card p-4 lg:sticky lg:top-16">
-        {!selected ? <p className="text-sm text-faint">항목을 선택하면 상세가 표시됩니다.</p> : <Detail key={`${selected.item.id}-${selected.item.updatedAt}`} node={selected} places={[...of('project'), ...of('milestone')]} save={(body) => send(`${paths[selected.kind]}/${selected.item.id}`, 'PATCH', body, `${kindLabels[selected.kind]}을(를) 저장하지 못했습니다.`)} />}
+        {!selected ? selectedId && !loading && !error ? <p role="alert" className="text-sm text-muted">항목을 찾을 수 없습니다 (404). 삭제되었거나 볼 수 있는 범위 밖일 수 있습니다.</p>
+          : <p className="text-sm text-faint">항목을 선택하면 상세가 표시됩니다.</p> : <Detail key={`${selected.item.id}-${selected.item.updatedAt}`} node={selected} places={[...of('project'), ...of('milestone')]} save={(body) => send(`${paths[selected.kind]}/${selected.item.id}`, 'PATCH', body, `${kindLabels[selected.kind]}을(를) 저장하지 못했습니다.`)} />}
       </aside>
     </div>
   </section>;
@@ -130,7 +140,7 @@ function Detail({ node, places, save }: { node: Node; places: Node[]; save: (bod
     {'progress' in item && <ProgressBar {...item.progress} />}
     {milestone?.targetDate && <p className="text-sm text-muted">목표일 {shortDay(milestone.targetDate)}</p>}
     {'status' in item && <IssueFacts item={item} />}
-    <form onSubmit={submit} className="space-y-2 border-t border-line pt-3">
+    <form onSubmit={submit} hidden={isViewer()} className="space-y-2 border-t border-line pt-3">
       <label className="block"><span className="label">제목</span><input name="title" className="field" required maxLength={200} defaultValue={item.title} /></label>
       {milestone && <label className="block"><span className="label">목표일</span><input name="targetDate" type="date" className="field" defaultValue={milestone.targetDate ?? ''} /></label>}
       {epic && <label className="block"><span className="label">배치</span><select name="place" className="field" defaultValue={placeOf(epic)}>

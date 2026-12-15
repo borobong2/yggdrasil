@@ -8,6 +8,7 @@ import { DueBadge, HoldBadge, PriorityBadge, RecurrenceBadge, statusLabels } fro
 import { GitHubChips } from './GitHubChips.js';
 import { LinkChips } from './LinkChips.js';
 import { TodoDetail } from './TodoDetail.js';
+import { isViewer } from './space.js';
 import { BulkActions, SelectBox, useSelection, type Selection } from './BulkActions.js';
 
 // Backlog sits last so the first column on a phone is the work that matters now.
@@ -165,12 +166,12 @@ export function BoardView({ token, onActivity }: { token: string; onActivity?: (
         <option value="">보류 전체</option><option value="none">보류 없음</option><option value="waiting">대기</option><option value="blocked">막힘</option><option value="scheduled">예정</option>
       </select>
       {filtering && <button type="button" className="btn btn-ghost h-8" onClick={() => setFilters(noFilters)}><X />필터 해제</button>}
-      <button type="button" className="btn btn-ghost ml-auto h-8" aria-pressed={selection.mode} onClick={() => selection.mode ? selection.clear() : selection.setMode(true)}><ListChecks />{selection.mode ? '선택 끝내기' : '선택'}</button>
+      {!isViewer() && <button type="button" className="btn btn-ghost ml-auto h-8" aria-pressed={selection.mode} onClick={() => selection.mode ? selection.clear() : selection.setMode(true)}><ListChecks />{selection.mode ? '선택 끝내기' : '선택'}</button>}
     </div>
     {actionError && <p role="alert" className="alert flex items-center gap-2"><span className="flex-1">{actionError}</span>
       <button type="button" className="btn btn-ghost size-6 p-0 text-danger" aria-label="오류 닫기" onClick={() => setActionError('')}><X /></button></p>}
     {all.length === 0 ? <p className="card empty">백로그나 보드에 이슈가 없습니다.</p> :
-      <DndContext sensors={sensors} collisionDetection={closestCorners} accessibility={{ announcements, screenReaderInstructions: { draggable: '스페이스를 누르면 카드를 듭니다. 방향키로 옮기고 스페이스로 놓으며, Esc로 취소합니다. Enter는 상세를 엽니다.' } }}
+      <DndContext sensors={isViewer() ? [] : sensors} collisionDetection={closestCorners} accessibility={{ announcements, screenReaderInstructions: { draggable: '스페이스를 누르면 카드를 듭니다. 방향키로 옮기고 스페이스로 놓으며, Esc로 취소합니다. Enter는 상세를 엽니다.' } }}
         onDragStart={({ active }) => { snapshot.current = board; setActiveId(String(active.id)); setActionError(''); }}
         onDragOver={onDragOver} onDragEnd={onDragEnd}
         onDragCancel={() => { if (snapshot.current) setBoard(snapshot.current); snapshot.current = null; setActiveId(null); }}>

@@ -70,7 +70,7 @@ it.each(['load', 'create', 'archive'])('reports document %s failure', async fail
 it('shows missing pages and handles corrupt stored expansion state', async () => {
   localStorage.setItem('yggdrasil-docs-expanded', '{'); history.replaceState(null, '', `#document-${id}`);
   vi.stubGlobal('fetch', vi.fn(async path => json(path === '/api/issues' ? [] : [])));
-  render(<DocumentsWorkspace token="" />); await screen.findByText('페이지를 찾을 수 없습니다. 휴지통에 있는지 확인하세요.');
+  render(<DocumentsWorkspace token="" />); await screen.findByText('페이지를 찾을 수 없습니다 (404). 휴지통에 있거나 볼 수 있는 범위 밖일 수 있습니다.');
 });
 it('moves a page using native drag and refuses a move into its own descendant', async () => {
   const fetcher = server(); vi.stubGlobal('fetch', fetcher); const { container } = render(<DocumentsWorkspace token="" />);

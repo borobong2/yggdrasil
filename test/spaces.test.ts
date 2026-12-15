@@ -99,16 +99,16 @@ describe('spaces', () => {
     expect(listed.map((space) => space.id)).not.toContain(sB);
   });
 
-  it('keeps data closed to members who are not the owner (shared and personal spaces): only the current space answers', async () => {
+  it('opens data to members by role (YG-139); owner-only and personal-only routes stay closed, in shared and personal spaces', async () => {
     const shared = await createSpace(tokenA, '멤버 공간');
     await pool.query("INSERT INTO space_members (space_id, user_id, email, role, scope) VALUES ($1, $2, '', 'editor', 'all'), ($3, $2, '', 'viewer', 'all') ON CONFLICT DO NOTHING", [shared, B, A]);
     await createDocument(tokenA, 'owner doc', shared);
-    for (const space of [shared, A]) {
+    for (const [space, role] of [[shared, 'editor'], [A, 'viewer']] as const) {
       const current = await call(tokenB, '/api/spaces/current', { space });
       expect(current.status).toBe(200);
-      expect(await current.json()).toMatchObject({ id: space, personal: false });
-      for (const path of dataRoutes) expect((await call(tokenB, path, { space })).status, path).toBe(404);
-      expect((await call(tokenB, '/api/documents', { space, method: 'POST', body: { title: 'x' } })).status).toBe(404);
+      expect(await current.json()).toMatchObject({ id: space, personal: false, role });
+      for (const path of dataRoutes) expect((await call(tokenB, path, { space })).status, path).toBe(path === '/api/ticket-prefixes' ? 404 : 200);
+      expect((await call(tokenB, '/api/documents', { space, method: 'POST', body: { title: 'x' } })).status).toBe(role === 'editor' ? 201 : 403);
       expect((await call(tokenB, `/files/${crypto.randomUUID()}`, { space })).status).toBe(404);
       // Personal-only routes need the actor's own personal space: being a member of A's personal space is not enough.
       for (const [method, path, body] of personalOnly) expect((await call(tokenB, path, { space, method, body })).status, path).toBe(404);
@@ -160,16 +160,19 @@ describe('spaces', () => {
     } finally { await pool.query('UPDATE space_members SET revoked_at = NULL WHERE space_id = $1 AND user_id = $1', [A]); }
   });
 
-  it('opens bulk todo edits to the space owner only', async () => {
+  it('opens bulk todo edits to members who may write (YG-139)', async () => {
     const shared = await createSpace(tokenA, 'bulk 공간');
     const id = (await (await call(tokenA, '/api/todos', { space: shared, method: 'POST', body: { title: 'bulk 할 일' } })).json()).id;
     const status = async () => (await (await call(tokenA, `/api/issues/${id}`, { space: shared })).json()).status;
     const bulk = (token: string, space?: string) => call(token, '/api/todos/bulk', { space, method: 'POST', body: { action: 'complete', ids: [id] } });
     await pool.query("INSERT INTO space_members (space_id, user_id, email, role, scope) VALUES ($1, $2, '', 'editor', 'all')", [shared, B]);
-    expect((await bulk(tokenB, shared)).status).toBe(404);
     expect((await bulk(tokenA)).status).toBe(404); // from the personal space the shared todo does not exist
     expect(await status()).not.toBe('done');
-    expect((await bulk(tokenA, shared)).status).toBe(200);
+    await pool.query("UPDATE space_members SET role = 'viewer' WHERE space_id = $1 AND user_id = $2", [shared, B]);
+    expect((await bulk(tokenB, shared)).status).toBe(403);
+    expect(await status()).not.toBe('done');
+    await pool.query("UPDATE space_members SET role = 'editor' WHERE space_id = $1 AND user_id = $2", [shared, B]);
+    expect((await bulk(tokenB, shared)).status).toBe(200);
     expect(await status()).toBe('done');
   });
 

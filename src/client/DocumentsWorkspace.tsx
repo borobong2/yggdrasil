@@ -11,10 +11,12 @@ import type { PropertyValue } from '../contracts/databases.js';
 import type { DatabaseContext } from './BlockEditor.js';
 import { statusLabels } from './format.js';
 import { FileToken, reportUpload, startUpload, useUploadFailure } from './files.js';
-import { appHash, replaceHash, spaceHash } from './space.js';
+import { ACCESS_LOST_TEXT, accessLost, appHash, isSpaceOwner, isViewer, replaceHash, spaceHash } from './space.js';
+import { DatabaseTable } from './DatabaseTable.js';
+import { ReadOnlyBody } from './PublicShare.js';
 
 type Props = { token: string };
-type Status = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
+type Status = 'idle' | 'dirty' | 'saving' | 'saved' | 'error' | 'denied';
 type SaveJob = { id: string; changes: Record<string, unknown> };
 type Zone = 'before' | 'after' | 'inside';
 const visualRoute = () => appHash() === '#/documents/visuals' || appHash().startsWith('#/documents/visuals/');
@@ -22,7 +24,7 @@ const StudyVisuals = lazy(() => import('./StudyVisuals.js').catch(() => ({ defau
 const json = { 'content-type': 'application/json' };
 const untitled = '제목 없음';
 const emojis = ['📄', '📝', '📌', '💡', '🎯', '🚀', '🧭', '🗂️', '📚', '🧪', '🛠️', '🐛', '✅', '📅', '📈', '💬', '🔒', '🌱', '🌳', '⭐', '🔥', '🧩', '🎨', '⚙️', '📦', '🧠', '🗺️', '🔍', '❤️', '🏁'];
-const statusText: Record<Status, string> = { idle: '', dirty: '저장 대기…', saving: '저장 중…', saved: '저장됨', error: '저장 실패 · 다시 시도' };
+const statusText: Record<Status, string> = { idle: '', dirty: '저장 대기…', saving: '저장 중…', saved: '저장됨', error: '저장 실패 · 다시 시도', denied: `${ACCESS_LOST_TEXT} · 쓴 내용은 남아 있음` };
 const expandedKey = 'yggdrasil-docs-expanded';
 const wideKey = 'yggdrasil-docs-wide';
 // `#document-<page>` opens a page; `/row-<id>` adds one of its database rows in the side panel.
@@ -75,7 +77,9 @@ export function DocumentsWorkspace({ token }: Props) {
 
   const selected = documents.find((d) => d.id === selectedId) ?? null;
   const htmlSelected = selected?.format === 'html';
-  const children = (parentId: string | null) => documents.filter((d) => d.parentId === parentId && !d.databaseId); // database rows live in their table
+  // Database rows live in their table. A page whose parent is not listed (out of a member's scope) is a top-level page here.
+  const listed = new Set(documents.map((d) => d.id));
+  const children = (parentId: string | null) => documents.filter((d) => (d.parentId === parentId || parentId === null && !listed.has(d.parentId!)) && !d.databaseId);
   const ancestors = (doc: Document | null): Document[] => { const chain: Document[] = []; for (let d = doc; d?.parentId;) { d = documents.find((x) => x.id === d!.parentId) ?? null; if (d) chain.unshift(d); } return chain; };
   const isInside = (id: string, ancestorId: string) => ancestors(documents.find((d) => d.id === id) ?? null).some((d) => d.id === ancestorId);
 
@@ -138,7 +142,7 @@ export function DocumentsWorkspace({ token }: Props) {
       if (!response?.ok) {
         const newer = pending.current.get(job.id);
         pending.current.set(job.id, { id: job.id, changes: { ...job.changes, ...newer?.changes } });
-        setStatus('error'); return false;
+        setStatus(accessLost(response?.status) ? 'denied' : 'error'); return false;
       }
       const saved: Document = await response.json();
       setDocuments((all) => all.map((d) => d.id === saved.id ? { ...d, updatedAt: saved.updatedAt } : d));
@@ -316,7 +320,7 @@ export function DocumentsWorkspace({ token }: Props) {
     const isOpen = expanded.has(doc.id);
     const target = drag?.over === doc.id && drag.id !== doc.id ? drag.zone : undefined;
     return <li key={doc.id}>
-      <div draggable data-doc={doc.id} aria-current={doc.id === selectedId || undefined}
+      <div draggable={!viewer} data-doc={doc.id} aria-current={doc.id === selectedId || undefined}
         onDragStart={(event) => { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('application/x-yggdrasil-page', doc.id); setDrag({ id: doc.id }); }}
         onDragEnd={() => setDrag(null)} onDragOver={(event) => dragOver(doc.id, event)} onDrop={(event) => { event.preventDefault(); void drop(doc.id, drag?.zone ?? 'inside'); }}
         className={`group flex h-8 max-md:h-10 items-center gap-0.5 rounded-md pr-1 text-sm text-muted hover:bg-line/50 hover:text-ink aria-[current=true]:bg-accent-soft aria-[current=true]:font-medium aria-[current=true]:text-accent-ink
@@ -331,10 +335,10 @@ export function DocumentsWorkspace({ token }: Props) {
           <span className="grid w-4 shrink-0 place-items-center text-[13px]">{doc.icon ?? <FileText className="size-3.5" />}</span>
           <span className="truncate">{doc.title || untitled}</span>
         </button>
-        <span className="flex shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 max-md:opacity-100">
+        {!viewer && <span className="flex shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 max-md:opacity-100">
           <button type="button" aria-label={`${doc.title} 하위 페이지 추가`} className="grid size-6 max-md:size-9 place-items-center rounded text-faint hover:bg-line hover:text-ink" onClick={() => void create(doc.id)}><Plus className="size-3.5" /></button>
           <button type="button" aria-label={`${doc.title} 휴지통으로 이동`} className="grid size-6 max-md:size-9 place-items-center rounded text-faint hover:bg-line hover:text-danger" onClick={() => void archive(doc)}><Trash2 className="size-3.5" /></button>
-        </span>
+        </span>}
       </div>
       {isOpen && kids.length > 0 && <ul>{kids.map((kid) => row(kid, depth + 1))}</ul>}
     </li>;
@@ -347,7 +351,8 @@ export function DocumentsWorkspace({ token }: Props) {
   const pageDatabases: DatabaseContext | undefined = selected ? { documentId: selected.id, headers, onOpenRow: (id, trigger) => void openRow(id, trigger), openRowId: rowId, onEditTitle: (id, title) => edit(id, { title }), titles } : undefined;
   // A database inside the open row: its rows open with that row promoted to the page.
   const rowDatabases: DatabaseContext | undefined = openRowDoc ? { documentId: openRowDoc.id, headers, onOpenRow: (id) => void open(openRowDoc.id, id), onEditTitle: (id, title) => edit(id, { title }), titles } : undefined;
-  const saveStatus = status === 'error' ? <button type="button" className="underline text-danger" onClick={() => void retry()}>{statusText.error}</button> : statusText[status];
+  const saveStatus = status === 'error' || status === 'denied' ? <button type="button" className="underline text-danger" onClick={() => void retry()}>{statusText[status]}</button> : statusText[status];
+  const viewer = isViewer();
   const pages = documents.filter((d) => !d.databaseId); // database rows live in their table, not the page list
   const recent = [...pages].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 4);
   const linked = issues.filter((issue) => links.includes(issue.id));
@@ -366,8 +371,8 @@ export function DocumentsWorkspace({ token }: Props) {
       <div>
         <div className="flex items-center justify-between px-2 pb-1" onDragOver={(event) => { if (drag) { event.preventDefault(); if (drag.over !== null) setDrag({ ...drag, over: null }); } }} onDrop={(event) => { event.preventDefault(); void drop(null, 'after'); }}>
           <h2 className="eyebrow">페이지 {pages.length}</h2>
-          <label className="ml-auto mr-1"><span className="sr-only">새 페이지 형식</span><select aria-label="새 페이지 형식" value={newFormat} onChange={event => setNewFormat(event.target.value as DocumentFormat)} className="h-8 rounded border border-line bg-surface px-1 text-xs"><option value="markdown">Markdown</option><option value="html">HTML</option></select></label>
-          <button type="button" className="btn btn-ghost h-7 px-2" onClick={() => void create(null)}><Plus />새 페이지</button>
+          {!viewer && <><label className="ml-auto mr-1"><span className="sr-only">새 페이지 형식</span><select aria-label="새 페이지 형식" value={newFormat} onChange={event => setNewFormat(event.target.value as DocumentFormat)} className="h-8 rounded border border-line bg-surface px-1 text-xs"><option value="markdown">Markdown</option><option value="html">HTML</option></select></label>
+          <button type="button" className="btn btn-ghost h-7 px-2" onClick={() => void create(null)}><Plus />새 페이지</button></>}
         </div>
         {loading && <p role="status" className="px-2 py-1 text-xs text-faint">불러오는 중…</p>}
         {!loading && !pages.length ? <p className="empty">아직 페이지가 없습니다.<br />‘새 페이지’로 생각을 적어 보세요.</p>
@@ -379,15 +384,16 @@ export function DocumentsWorkspace({ token }: Props) {
         </button>
         {trash && (!trash.length ? <p className="px-2 py-2 text-xs text-faint">휴지통이 비어 있습니다.</p> : <ul aria-label="휴지통">{trash.map((doc) => <li key={doc.id} className="flex h-7 items-center gap-1.5 pl-7 pr-1 text-sm text-faint">
           <span className="min-w-0 flex-1 truncate">{doc.icon} {doc.title}</span>
-          <button type="button" aria-label={`${doc.title} 복원`} className="grid size-6 place-items-center rounded hover:bg-line hover:text-ink" onClick={() => void restore(doc)}><RotateCcw className="size-3.5" /></button>
+          {!viewer && <button type="button" aria-label={`${doc.title} 복원`} className="grid size-6 place-items-center rounded hover:bg-line hover:text-ink" onClick={() => void restore(doc)}><RotateCcw className="size-3.5" /></button>}
         </li>)}</ul>)}
       </div>
     </aside>
 
-    <div className={`min-w-0 space-y-3 ${selected ? '' : 'max-md:hidden'}`}>
+    {/* A link to a page that is gone or out of scope: on a phone the 404 shows above the list. */}
+    <div className={`min-w-0 space-y-3 ${selected || selectedId && !loading ? '' : 'max-md:hidden'} max-md:order-first`}>
       {error && <p role="alert" className="alert">{error}</p>}
       {uploadFailure && <p role="alert" className="alert flex items-start gap-2"><span className="min-w-0 flex-1 break-all">{uploadFailure}</span><button type="button" aria-label="업로드 오류 닫기" onClick={() => reportUpload('')}>×</button></p>}
-      {!selected ? <div className="card empty py-20">{selectedId && !loading ? '페이지를 찾을 수 없습니다. 휴지통에 있는지 확인하세요.' : '왼쪽에서 페이지를 고르거나 새 페이지를 만드세요.'}</div>
+      {!selected ? <div className="card empty py-20">{selectedId && !loading ? '페이지를 찾을 수 없습니다 (404). 휴지통에 있거나 볼 수 있는 범위 밖일 수 있습니다.' : '왼쪽에서 페이지를 고르거나 새 페이지를 만드세요.'}</div>
         : <article className="card min-h-[70dvh]" aria-label={selected.title}>
           <div className="flex h-11 items-center gap-1 border-b border-line px-2 text-sm text-faint md:px-4">
             <button type="button" className={`btn btn-ghost h-8 px-2 ${htmlSelected ? 'xl:hidden' : 'md:hidden'}`} onClick={() => void open(null)}><ArrowLeft />페이지</button>
@@ -396,16 +402,16 @@ export function DocumentsWorkspace({ token }: Props) {
               <span className="truncate text-muted">{selected.title || untitled}</span>
             </nav>
             <button type="button" className="btn btn-ghost h-8 px-2 text-xs" onClick={() => void openVisuals()}>시각화 모음</button>
-            <span role="status" aria-live="polite" data-save-status className={`ml-auto shrink-0 text-xs ${status === 'error' ? 'text-danger' : ''}`}>
+            <span role="status" aria-live="polite" data-save-status className={`ml-auto shrink-0 text-xs ${status === 'error' || status === 'denied' ? 'text-danger' : ''}`}>
               {saveStatus}
             </span>
-            <button type="button" className="btn btn-ghost h-8 shrink-0 px-2 text-xs aria-pressed:text-accent-ink" aria-pressed={!!selected.shareToken} title="로그인 없이 볼 수 있는 읽기 전용 링크 (하위 페이지 포함)" onClick={() => void share(selected)}><Globe />공유</button>
-            {selected.shareToken && <button type="button" className="btn btn-ghost h-8 shrink-0 px-2 text-xs" onClick={() => void copyLink(selected.shareToken!)}><Link />{copied === selected.shareToken ? '복사됨' : '링크 복사'}</button>}
+            {isSpaceOwner() && <button type="button" className="btn btn-ghost h-8 shrink-0 px-2 text-xs aria-pressed:text-accent-ink" aria-pressed={!!selected.shareToken} title="로그인 없이 볼 수 있는 읽기 전용 링크 (하위 페이지 포함)" onClick={() => void share(selected)}><Globe />공유</button>}
+            {isSpaceOwner() && selected.shareToken && <button type="button" className="btn btn-ghost h-8 shrink-0 px-2 text-xs" onClick={() => void copyLink(selected.shareToken!)}><Link />{copied === selected.shareToken ? '복사됨' : '링크 복사'}</button>}
             <button type="button" className="btn btn-ghost h-8 px-2 max-lg:hidden" aria-pressed={wide} title="편집기를 영역 전체 폭으로" onClick={toggleWide}><MoveHorizontal />전체 폭</button>
           </div>
           <div data-editor-measure className={`mx-auto ${htmlSelected ? 'px-3 pb-6 pt-6 md:px-6 md:pt-8' : 'px-5 pb-10 pt-8 md:px-14 md:pt-14'} ${wide ? '' : 'max-w-[920px]'}`}>
             <div className="group/head">
-              <button type="button" popoverTarget="icon-picker" aria-label="페이지 아이콘 선택"
+              <button type="button" popoverTarget="icon-picker" aria-label="페이지 아이콘 선택" disabled={viewer} hidden={viewer && !selected.icon}
                 className={selected.icon ? 'mb-2 rounded-md p-1 text-[44px] leading-none hover:bg-sunken' : 'btn btn-ghost mb-1 h-7 px-1.5 text-xs opacity-100 md:opacity-0 md:group-hover/head:opacity-100 md:focus-visible:opacity-100'}>
                 {selected.icon ?? <><SmilePlus />아이콘 추가</>}
               </button>
@@ -415,7 +421,7 @@ export function DocumentsWorkspace({ token }: Props) {
                 {selected.icon && <button type="button" className="btn btn-ghost mt-1 w-full" onClick={() => { edit(selected.id, { icon: null }); iconPicker.current?.hidePopover(); }}>아이콘 제거</button>}
               </div>
               <label className="sr-only" htmlFor="document-title">제목</label>
-              <input id="document-title" ref={titleInput} value={selected.title} placeholder={untitled} maxLength={200} autoComplete="off"
+              <input id="document-title" ref={titleInput} value={selected.title} placeholder={untitled} maxLength={200} autoComplete="off" readOnly={viewer}
                 className="w-full bg-transparent text-[30px] font-bold leading-10 tracking-tight outline-none placeholder:text-line-strong md:text-[36px] md:leading-[44px]"
                 onChange={(event) => edit(selected.id, { title: event.target.value })}
                 onKeyDown={(event) => {
@@ -426,7 +432,8 @@ export function DocumentsWorkspace({ token }: Props) {
                 }} />
             </div>
             <div className="mt-4 md:ml-0">
-              {selected.format === 'html'
+              {viewer ? <FileToken value={token}><ReadOnlyBody format={selected.format} body={selected.body} database={(id) => <DatabaseTable databaseId={id} {...pageDatabases} />} /></FileToken>
+                : selected.format === 'html'
                 ? <HtmlDocument key={selected.id} body={selected.body} onChange={body => edit(selected.id, { body })} />
                 : <FileToken value={token}><BlockEditor key={selected.id} initial={selected.body} issues={issues} onChange={(body) => edit(selected.id, { body })} onMention={(issueId) => void mention(issueId)} onUpload={(file) => startUpload(selected.id, file, headers)} database={pageDatabases} /></FileToken>}
             </div>
@@ -440,7 +447,7 @@ export function DocumentsWorkspace({ token }: Props) {
                   <span className={`badge ${issue.status === 'done' ? 'bg-accent-soft text-accent-ink' : ''}`}>{statusLabels[issue.status]}</span>
                   <span className={`min-w-0 truncate ${issue.status === 'done' ? 'text-faint line-through' : ''}`}>{issue.title}</span>
                 </a></li>)}</ul>
-                : <p className="text-xs text-faint">본문에서 ‘@’를 입력하거나 ‘/할 일 언급’으로 할 일을 연결하세요.</p>}
+                : <p className="text-xs text-faint">{viewer ? '연결된 할 일이 없습니다.' : '본문에서 ‘@’를 입력하거나 ‘/할 일 언급’으로 할 일을 연결하세요.'}</p>}
             </section>
           </div>
         </article>}
@@ -449,7 +456,7 @@ export function DocumentsWorkspace({ token }: Props) {
       onEdit={(changes) => openRowDoc && edit(openRowDoc.id, changes)} onMention={(issueId) => openRowDoc && void mention(issueId, openRowDoc.id)} onUpload={(file) => startUpload(openRowDoc!.id, file, headers)}
       database={rowDatabases} onClose={() => void closeRow()} onToggleFull={() => setFull(!full)}
       properties={openRowDoc?.databaseId && <RowProperties key={openRowDoc.id} databaseId={openRowDoc.databaseId} rowId={openRowDoc.id} auth={{ headers }}
-        onChange={(propertyId, value) => editValue(openRowDoc.databaseId!, openRowDoc.id, propertyId, value)}
+        onChange={viewer ? undefined : (propertyId, value) => editValue(openRowDoc.databaseId!, openRowDoc.id, propertyId, value)}
         onPresence={(live) => {
           if (live) { if (goneRow.current === openRowDoc.id) goneRow.current = null; return; }
           goneRow.current = openRowDoc.id;

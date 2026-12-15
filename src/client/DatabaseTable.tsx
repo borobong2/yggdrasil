@@ -4,6 +4,7 @@ import { ArrowUpDown, ArrowUpRight, Calendar, CheckSquare, CircleDot, EyeOff, Ha
 import { applyView, cleanView, type DatabaseView, emptyView, type FilterOperator, groupable, isEmptyView, matchesFilter, maxFilters, maxSorts, needsValue, operatorsFor, type ViewFilter } from '../contracts/database-view.js';
 import { type Database, type DatabaseProperty, type DatabaseRow, optionColors, type PropertyOption, type PropertyType, propertyTypes, type PropertyValue } from '../contracts/databases.js';
 import { type Auth, loadDatabase, localView, notifyDatabaseChanged, onCellStatus, onDatabaseChanged, retryUnsaved, saveView, send, unsavedCells, updateRowValue, viewLoaded, viewMark, withUnsaved } from './database-api.js';
+import { isViewer } from './space.js';
 
 // A real database table, unlike the GFM `table` block: each row is a document (title = that document's title),
 // cells are typed. Clicking or Enter on a cell edits it; opening the row is the separate 열기 button or Ctrl/Cmd+Enter.
@@ -27,7 +28,7 @@ const groupLabels = { todo: '할 일', doing: '진행 중', done: '완료' } as 
 
 export function DatabaseTable({ databaseId, headers, shareToken, onOpenRow, openRowId, onEditTitle, titles }: DatabaseTableProps) {
   const auth: Auth = shareToken ? { shareToken } : { headers: headers ?? {} };
-  const owner = !shareToken && headers ? { headers } : null;
+  const owner = !shareToken && headers && !isViewer() ? { headers } : null; // a viewer member reads like the public link
   const [db, setDb] = useState<Database | null | undefined>(undefined);
   const [trash, setTrash] = useState<DatabaseRow[] | null>(null);
   const [editing, setEditing] = useState<{ row: string; col: string } | null>(null);

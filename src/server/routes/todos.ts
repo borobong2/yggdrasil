@@ -5,8 +5,10 @@ import { calendarView, createTodo, DEFAULT_TODO_AREA, todoName, completeTodo, co
 import { listEpicPrefixes, setEpicPrefix } from '../ticket-keys.js';
 import { bulkInput, bulkUpdateTodos } from '../todo-bulk.js';
 import { NotFoundError } from '../work.js';
+import { writes } from './scope.js';
 
 // UI todo writes: same validation as the MCP tools, logged with payload.via = 'ui'.
+// YG-139: reads, bulk edits and name resolution keep to a member's scope inside todos.ts (todoRows, resolveEpics).
 export function registerTodoRoutes(app: Hono<AppEnv>): void {
   app.use('/api/todos', ownerAuth);
   app.use('/api/todos/*', ownerAuth);
@@ -25,7 +27,7 @@ export function registerTodoRoutes(app: Hono<AppEnv>): void {
   app.get('/api/todos/today', (c) => run(c, () => todayView(c.get('space').id)));
   app.get('/api/todos/stale', (c) => run(c, () => staleView(c.get('space').id))); // YG-41
   // YG-36 「티켓으로 승격」: optional { prefix }; without it the epic's default is used (400 when the epic has none).
-  app.post('/api/todos/:id/promote', async (c) => {
+  app.post('/api/todos/:id/promote', writes('issue'), async (c) => {
     const id = z.uuid().safeParse(c.req.param('id'));
     const body = promoteBody.safeParse(await c.req.json().catch(() => ({})));
     return id.success && body.success ? run(c, () => promoteTodo(c.get('space').id, id.data, body.data.prefix, 'ui')) : c.json({ error: 'Invalid todo' }, 400);
@@ -41,19 +43,19 @@ export function registerTodoRoutes(app: Hono<AppEnv>): void {
     const input = bulkInput.safeParse(await c.req.json().catch(() => undefined));
     return input.success ? run(c, () => bulkUpdateTodos(c.get('space').id, input.data, 'ui')) : c.json({ error: 'Invalid bulk action' }, 400);
   });
-  app.patch('/api/todos/:id', async (c) => {
+  app.patch('/api/todos/:id', writes('issue'), async (c) => {
     const id = z.uuid().safeParse(c.req.param('id'));
     const changes = todoChanges.safeParse(await c.req.json().catch(() => undefined));
     if (!id.success || !changes.success) return c.json({ error: 'Invalid todo', ...(!changes.success ? { issues: changes.error.issues.map(({ path, message }) => ({ path, message })) } : {}) }, 400);
     return run(c, () => updateTodo(c.get('space').id, id.data, changes.data, 'ui'));
   });
   // YG-39 보관 for the UI (YG-34 정리 모드): hides the todo; unarchive brings it back. Nothing is deleted.
-  for (const [path, archived] of [['archive', true], ['unarchive', false]] as const) app.post(`/api/todos/:id/${path}`, (c) => {
+  for (const [path, archived] of [['archive', true], ['unarchive', false]] as const) app.post(`/api/todos/:id/${path}`, writes('issue'), (c) => {
     const id = z.uuid().safeParse(c.req.param('id'));
     return id.success ? run(c, () => setArchived(c.get('space').id, id.data, archived, 'ui')) : c.json({ error: 'Invalid todo' }, 400);
   });
   // Optional body { completedAt (YG-37), actualMinutes (YG-43) }; no body completes now.
-  app.post('/api/todos/:id/complete', async (c) => {
+  app.post('/api/todos/:id/complete', writes('issue'), async (c) => {
     const id = z.uuid().safeParse(c.req.param('id'));
     const body = completeBody.safeParse(await c.req.json().catch(() => ({})));
     return id.success && body.success ? run(c, () => completeTodo(c.get('space').id, id.data, 'ui', body.data.completedAt, body.data.actualMinutes)) : c.json({ error: 'Invalid todo' }, 400);
