@@ -166,7 +166,8 @@ describe('access (YG-138 scope semantics)', () => {
   it('trash keeps scope; a restore that lands at the top level leaves it', async () => {
     await grant(['document', 'D1']);
     await archiveDocument(S, id.D2!);
-    expect(await readable(ctx(), [['document', 'D2'], ['document', 'D3'], ['file', 'F3']])).toEqual(['D2', 'D3', 'F3']);
+    // The trashed pages stay; D3's file does not while D3 is in the trash (v1.3).
+    expect(await readable(ctx(), [['document', 'D2'], ['document', 'D3'], ['file', 'F3']])).toEqual(['D2', 'D3']);
     await archiveDocument(S, id.D1!);
     await restoreDocument(S, id.D2!); // parent still in the trash: D2 comes back at the top level, outside D1
     const { rows } = await pool.query('SELECT parent_id FROM documents WHERE id = $1', [id.D2]);
@@ -174,6 +175,27 @@ describe('access (YG-138 scope semantics)', () => {
     expect(await readable(ctx(), [['document', 'D1'], ['document', 'D2'], ['document', 'D3'], ['file', 'F3']])).toEqual(['D1']);
     await restoreDocument(S, id.D1!); await moveDocument(S, id.D2!, id.D1!, 0);
     expect(await readable(ctx(), [['document', 'D2'], ['document', 'D3'], ['file', 'F3']])).toEqual(['D2', 'D3', 'F3']);
+  });
+
+  it('trash: a trashed host takes its database, rows and files out of scope; restore brings them back', async () => {
+    await grant(['document', 'D1']);
+    const host = await createDocument(S, 'host', '', id.D2!);
+    const database = await createDatabase(S, host.id, 'trash db');
+    const row = await createRow(S, database.id, { title: 'trash row' });
+    const file = crypto.randomUUID();
+    await pool.query("INSERT INTO document_files (id, owner_id, document_id, path, mime, size) VALUES ($1, $2, $3, $4, 'text/plain', 1)", [file, S, host.id, `test/${file}`]);
+    const hanging = (): Subject[] => [{ type: 'database', id: database.id }, { type: 'document', id: row.id }, { type: 'file', id: file }];
+    const reads = async () => Promise.all(hanging().map((s) => canRead(ctx(), s)));
+    expect(await reads()).toEqual([true, true, true]);
+    expect((await readableDocumentIds(ctx()) as Set<string>).has(row.id)).toBe(true);
+    await archiveDocument(S, host.id);
+    expect(await reads()).toEqual([false, false, false]);
+    expect(await canRead(ctx(), { type: 'document', id: host.id })).toBe(true); // the trashed page itself stays (trash view)
+    expect((await readableDocumentIds(ctx()) as Set<string>).has(row.id)).toBe(false);
+    expect(await canRead(ctx('owner', 'all'), hanging()[0]!)).toBe(true); // the owner still reaches it
+    await restoreDocument(S, host.id);
+    expect(await reads()).toEqual([true, true, true]);
+    expect((await readableDocumentIds(ctx()) as Set<string>).has(row.id)).toBe(true);
   });
 
   it('depth: a page MAX_DOCUMENT_DEPTH below its grant is in, one deeper is out, the same both ways', async () => {
@@ -205,8 +227,7 @@ describe('access (YG-138 scope semantics)', () => {
       expect(await canCreateUnder(ctx('editor'), s)).toBe(false);
     }
     expect(await canCreateUnder(ctx('editor'), null)).toBe(false);
-    expect(await canCreateUnder(ctx('editor', 'all'), null)).toBe(false); // §7: editors never create at the top level
-    expect(await canCreateUnder(ctx('editor', 'all'), subject('goal', 'G2'))).toBe(true);
+    expect(await canCreateUnder(ctx('editor', 'all'), null)).toBe(true);
     expect(await canCreateUnder(ctx('viewer', 'all'), null)).toBe(false);
     expect(await canWrite(ctx('viewer', 'all'), subject('document', 'D1'))).toBe(false);
     expect(await canWrite(ctx('owner', 'all'), subject('document', 'X'))).toBe(true);

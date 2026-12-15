@@ -53,8 +53,9 @@ describe('space grants API (owner only)', () => {
     expect(included.issues.items.map((item: { title: string }) => item.title)).toEqual(['I1']);
     expect(included.documents.items.map((item: { title: string }) => item.title)).toEqual(['D1', 'D2']);
     expect(body.preview.publicLinks).toEqual([{ id: id.D2, title: 'D2' }]); // X has a link too but is out of scope
-    expect(body.preview.excludedLinks).toBe(2); // X (linked to I1) and I4 (linked to D2): counted, never named
-    expect(JSON.stringify(body.preview)).not.toMatch(new RegExp(`${id.X}|${id.I4}|"X"|"I4"`));
+    // Owner-only: the linked items outside are named so the owner sees what is not followed (contract v1.3).
+    expect(body.preview.excludedLinks.items).toEqual(expect.arrayContaining([{ id: id.X, title: 'X' }, { id: id.I4, title: 'I4' }]));
+    expect(body.preview.excludedLinks.count).toBe(2);
     expect(await saved()).toEqual([{ subject_type: 'document', subject_id: id.D1 }, { subject_type: 'project', subject_id: id.P1 }]);
     const audit = await pool.query("SELECT actor_id, target_user_id, payload FROM space_audit WHERE space_id = $1 AND kind = 'member.grant'", [S]);
     expect(audit.rows.at(-1)).toMatchObject({ actor_id: A, target_user_id: B });

@@ -9,7 +9,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 const G = '10000000-0000-4000-8000-000000000001', P1 = '10000000-0000-4000-8000-000000000002', P2 = '10000000-0000-4000-8000-000000000003';
 const E = '10000000-0000-4000-8000-000000000004', D1 = '10000000-0000-4000-8000-000000000005', D2 = '10000000-0000-4000-8000-000000000006';
 const empty = { count: 0, items: [] };
-const preview = (over: Record<string, unknown> = {}) => ({ subjects: [], included: { goals: empty, projects: empty, milestones: empty, epics: empty, issues: empty, documents: empty, rows: 0, databases: 0, files: 0 }, publicLinks: [], excludedLinks: 0, ...over });
+const preview = (over: Record<string, unknown> = {}) => ({ subjects: [], included: { goals: empty, projects: empty, milestones: empty, epics: empty, issues: empty, documents: empty, rows: 0, databases: 0, files: 0 }, publicLinks: [], excludedLinks: empty, ...over });
 const tree = [{ id: G, title: '게임', projects: [
   { id: P1, title: '같은 이름', milestones: [], epics: [{ id: E, title: '에픽', issues: [] }] }, { id: P2, title: '같은 이름', milestones: [], epics: [] }], epics: [] }];
 const docs = [{ id: D1, title: '문서', parentId: null, position: 0, databaseId: null, archivedAt: null }, { id: D2, title: '하위', parentId: D1, position: 0, databaseId: null, archivedAt: null },
@@ -26,7 +26,7 @@ function server(saved: { type: string; id: string }[] = []) {
     if (url.startsWith('/api/space-grants/preview')) return json(preview({
       subjects: [{ type: 'project', id: P1, title: '같은 이름', path: ['게임'] }],
       included: { ...preview().included, projects: { count: 1, items: [{ id: P1, title: '같은 이름' }] }, epics: { count: 1, items: [{ id: E, title: '에픽' }] } },
-      publicLinks: [{ id: D2, title: '하위' }], excludedLinks: 1 }));
+      publicLinks: [{ id: D2, title: '하위' }], excludedLinks: { count: 1, items: [{ id: 'x', title: '연결 문서' }] } }));
     return json({ error: 'unexpected' }, 500);
   });
 }
@@ -51,7 +51,7 @@ it('lists members, edits only selected ones, and saves the chosen stable ids wit
   expect(screen.getByText('상위 선택에 포함')).toBeTruthy();
   expect(screen.getByText('프로젝트 · 게임 › 같은 이름')).toBeTruthy(); // the picked one, with its path
   expect(screen.getByText(/범위와 별개로 공개 링크로 노출 중/)).toBeTruthy();
-  expect(screen.getByText(/연결만 된 자료는 포함되지 않음/)).toBeTruthy();
+  expect(screen.getByText(/연결만 된 자료는 따라가지 않음/)).toBeTruthy();
   expect(fetcher.mock.calls.some(([url]) => url === `/api/space-grants/preview?subjects=${encodeURIComponent(`project:${P1}`)}`)).toBe(true);
   fireEvent.click(screen.getByRole('button', { name: '범위 저장' }));
   await screen.findByText('저장했습니다.');

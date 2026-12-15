@@ -14,8 +14,10 @@ import { issues } from './schema.js';
  * - document: the page and every page below it (database rows are child pages), their databases and files.
  * Title-only ancestors (breadcrumbs) are not readable here: canRead says false for them.
  * Links are not followed: an issue in scope does not open the documents linked to it, nor the reverse.
- * Trash does not change scope: an archived page under a granted page stays in scope (the trash shows it, an editor
- * can restore it); a restore that puts a page back at the top level takes it out of scope.
+ * Trash (contract v1.3): an archived page under a granted page stays in scope (the trash shows it, an editor can
+ * restore it), but what hangs off a page (databases with their properties and rows, files) counts only while its host
+ * page is live: trashing the host takes them out, restoring brings them back. A restore that puts a page back at the
+ * top level takes it out of scope.
  */
 export type SpaceCtx = { spaceId: string; userId: string; role: 'owner' | 'editor' | 'viewer'; scope: 'all' | 'selected' };
 export type SubjectType = 'goal' | 'project' | 'milestone' | 'epic' | 'issue' | 'document' | 'database' | 'file';
@@ -54,11 +56,15 @@ const planning = {
 export type PlanningType = keyof typeof planning;
 
 /** The pages in scope for a grant source: granted pages and everything below them, archived ones included. */
+// A row page whose database's host page is in the trash (the row went with it).
+const trashedRow = (page: SQL) => sql`EXISTS (SELECT 1 FROM database_rows r JOIN databases b ON b.id = r.database_id JOIN documents h ON h.id = b.document_id
+  WHERE r.document_id = ${page} AND h.archived_at IS NOT NULL)`;
+
 function documentTree(spaceId: string, source: GrantSource): SQL {
   return sql`WITH RECURSIVE tree(id, depth) AS (
       SELECT d.id, 0 FROM documents d WHERE d.owner_id = ${spaceId} AND ${granted(source, 'document', sql`d.id`)}
       UNION SELECT d.id, t.depth + 1 FROM documents d JOIN tree t ON d.parent_id = t.id WHERE d.owner_id = ${spaceId} AND t.depth < ${MAX_DOCUMENT_DEPTH}
-    ) SELECT DISTINCT id FROM tree`;
+    ) SELECT DISTINCT t.id FROM tree t WHERE NOT ${trashedRow(sql`t.id`)}`;
 }
 
 /** A WHERE condition on the `issues` table (unaliased) for the issues this member may read; undefined = no limit. */
@@ -96,8 +102,10 @@ export async function canRead(ctx: SpaceCtx, subject: Subject): Promise<boolean>
   }
   if (type === 'database' || type === 'file') {
     const table = sql.raw(type === 'database' ? 'databases' : 'document_files');
-    const { rows } = await db().execute<{ document_id: string }>(sql`SELECT document_id FROM ${table} WHERE id = ${id} AND owner_id = ${ctx.spaceId}`);
-    return rows[0] ? canRead(ctx, { type: 'document', id: rows[0].document_id }) : false;
+    const { rows } = await db().execute<{ document_id: string; live: boolean }>(sql`SELECT x.document_id, h.archived_at IS NULL AS live
+      FROM ${table} x JOIN documents h ON h.id = x.document_id WHERE x.id = ${id} AND x.owner_id = ${ctx.spaceId}`);
+    if (!rows[0] || !all && !rows[0].live) return false;
+    return canRead(ctx, { type: 'document', id: rows[0].document_id });
   }
   if (type !== 'document') return false;
   if (all) return exists(sql`SELECT 1 FROM documents WHERE id = ${id} AND owner_id = ${ctx.spaceId}`);
@@ -105,7 +113,7 @@ export async function canRead(ctx: SpaceCtx, subject: Subject): Promise<boolean>
   return exists(sql`WITH RECURSIVE up(id, parent_id, depth) AS (
       SELECT id, parent_id, 0 FROM documents WHERE id = ${id} AND owner_id = ${ctx.spaceId}
       UNION ALL SELECT d.id, d.parent_id, u.depth + 1 FROM documents d JOIN up u ON d.id = u.parent_id WHERE d.owner_id = ${ctx.spaceId} AND u.depth < ${MAX_DOCUMENT_DEPTH}
-    ) SELECT 1 FROM up WHERE ${granted(source, 'document', sql`up.id`)}`);
+    ) SELECT 1 FROM up WHERE ${granted(source, 'document', sql`up.id`)} AND NOT ${trashedRow(sql`${id}::uuid`)}`);
 }
 
 /** Read access plus a writing role: a viewer never writes. A move needs canWrite(subject) and canCreateUnder(target). */
@@ -116,12 +124,11 @@ export async function canWrite(ctx: SpaceCtx, subject: Subject): Promise<boolean
 /**
  * Whether the member may create something under `parent` (a project under a goal, an epic under a project or milestone,
  * an issue under an epic, a page, database or file under a page, a row in a database), or at the top level (null):
- * the owner only (contract §7: an editor never creates at the top level, even with scope all). Moving out of scope or
- * to the top level is creating there, so it is refused too.
+ * only with the whole space. Moving out of scope is creating under a parent outside it, so it is refused too.
  */
 export async function canCreateUnder(ctx: SpaceCtx, parent: Subject | null): Promise<boolean> {
   if (ctx.role === 'viewer') return false;
-  return parent === null ? ctx.role === 'owner' : canRead(ctx, parent);
+  return parent === null ? whole(ctx) : canRead(ctx, parent);
 }
 
 async function exists(query: SQL): Promise<boolean> {

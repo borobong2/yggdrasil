@@ -14,9 +14,8 @@ export type GrantPreview = {
   included: Record<'goals' | 'projects' | 'milestones' | 'epics' | 'issues' | 'documents', Listed> & { rows: number; databases: number; files: number };
   /** Pages in scope that already have a public link: anyone with the link can read them, whatever the scope. */
   publicLinks: Item[];
-  /** How many items are linked across the scope boundary and stay out (links are not followed). A count only: no
-   * id or title of anything outside the scope goes into the preview. */
-  excludedLinks: number;
+  /** Linked across the scope boundary: the other side stays out of scope (links are not followed). Owner-only response. */
+  excludedLinks: Listed;
 };
 
 const db = () => getDb();
@@ -76,22 +75,22 @@ export async function previewGrants(spaceId: string, grants: GrantTarget[]): Pro
       rows: pages.filter((page) => page.row).length, databases: await count(databases), files: await count(documentFiles)
     },
     publicLinks: pages.filter((page) => page.shareToken).map(({ id, title }) => ({ id, title })),
-    excludedLinks: (await excludedLinks(spaceId, new Set(ids), new Set((await planningRows(spaceId, 'issue', source)).map((row) => row.id)))).length
+    excludedLinks: listed(await excludedLinks(spaceId, new Set(ids), new Set((await planningRows(spaceId, 'issue', source)).map((row) => row.id))))
   };
 }
 
 /** Each link with one side in scope and the other outside: the outside side, which the member will not get. */
-async function excludedLinks(spaceId: string, pages: Set<string>, inIssues: Set<string>): Promise<string[]> {
+async function excludedLinks(spaceId: string, pages: Set<string>, inIssues: Set<string>): Promise<Item[]> {
   if (!pages.size && !inIssues.size) return [];
-  const links = await db().select({ documentId: documents.id, issueId: issues.id })
+  const links = await db().select({ documentId: documents.id, documentTitle: documents.title, issueId: issues.id, issueTitle: issues.title })
     .from(documentIssueLinks).innerJoin(documents, eq(documents.id, documentIssueLinks.documentId)).innerJoin(issues, eq(issues.id, documentIssueLinks.issueId))
     .where(and(eq(documents.ownerId, spaceId), eq(issues.ownerId, spaceId), isNull(documents.archivedAt), isNull(issues.archivedAt)));
-  const out = new Set<string>();
+  const out = new Map<string, Item>();
   for (const link of links) {
-    if (pages.has(link.documentId) && !inIssues.has(link.issueId)) out.add(`issue:${link.issueId}`);
-    if (inIssues.has(link.issueId) && !pages.has(link.documentId)) out.add(`document:${link.documentId}`);
+    if (pages.has(link.documentId) && !inIssues.has(link.issueId)) out.set(`issue:${link.issueId}`, { id: link.issueId, title: link.issueTitle });
+    if (inIssues.has(link.issueId) && !pages.has(link.documentId)) out.set(`document:${link.documentId}`, { id: link.documentId, title: link.documentTitle });
   }
-  return [...out];
+  return [...out.values()];
 }
 
 /** Each grant's current title and breadcrumb (goal › project, or the page's ancestors); a vanished subject has title null. */
