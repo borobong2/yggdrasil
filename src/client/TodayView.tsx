@@ -10,6 +10,7 @@ import { BulkActions, SelectBox, plusDays, useSelection, type Selection } from '
 import { seoulMinutes } from './calendar-dates.js';
 import { TriageDialog } from './TriageDialog.js';
 import { TodoDates } from './TodoDates.js';
+import { appHash, replaceHash } from './space.js';
 
 // YG-34 오늘 작업대: 타임라인 | 오늘 할 일 | 밀린 일 레일. ≥1200px three columns, 720–1199 two (timeline on top), <720 segmented tabs.
 // Data is one GET /api/todos/today; 밀린 일 (server-merged 마감 지남 ∪ 방치) is shown only there, never twice.
@@ -38,7 +39,7 @@ export function TodayView({ token, onActivity }: { token: string; onActivity?: (
     media.addEventListener('change', change);
     return () => media.removeEventListener('change', change);
   }, []);
-  const [pane, setPane] = useState<Pane>(() => location.hash === '#/today/stale' ? 'late' : 'today');
+  const [pane, setPane] = useState<Pane>(() => appHash() === '#/today/stale' ? 'late' : 'today');
   const [triage, setTriage] = useState<LateTodo[] | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const selection = useSelection();
@@ -54,7 +55,7 @@ export function TodayView({ token, onActivity }: { token: string; onActivity?: (
       const next: Today = await response.json();
       if (id !== request.current || before !== revision.current) return;
       setView(next); setHidden(new Set()); setError('');
-      if (location.hash === '#/today/stale') { history.replaceState(null, '', '#/today'); if (next.late.length) setTriage(next.late); }
+      if (appHash() === '#/today/stale') { replaceHash('#/today'); if (next.late.length) setTriage(next.late); }
     } catch { if (id === request.current && before === revision.current) setError('오늘 할 일을 불러오지 못했습니다.'); }
     finally { if (id === request.current) setLoading(false); }
   }

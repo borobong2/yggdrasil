@@ -3,6 +3,7 @@ import type { AppEnv } from '../auth.js';
 import { BlockedRepoError, connectRepo, disconnectRepo, handleGitHubEvent, InvalidRepoError, listRepos, verifySignature } from '../github.js';
 import { ownerOrPat } from './pats.js';
 import { NotFoundError } from '../work.js';
+import { SPACE_HEADER } from '../spaces.js';
 
 type AppContext = Context<AppEnv>;
 
@@ -23,6 +24,7 @@ export function registerGitHubRoutes(app: Hono<AppEnv>): void {
 
   // Public: GitHub authenticates with the shared-secret HMAC, not a user session.
   app.post('/api/webhooks/github', async (c) => {
+    if (c.req.header(SPACE_HEADER) !== undefined) return c.json({ error: 'Not found' }, 404); // no user, no space
     const secret = process.env.GITHUB_WEBHOOK_SECRET;
     if (!secret) return c.json({ error: 'GitHub webhook is not configured' }, 503);
     const body = await c.req.text();

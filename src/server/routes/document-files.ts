@@ -23,7 +23,7 @@ export function registerDocumentFileRoutes(app: Hono<AppEnv>, storage?: FileStor
     const bytes = new Uint8Array(await file.arrayBuffer());
     if (!isAllowedFile(file.type, bytes)) return c.json({ error: 'Unsupported file type' }, 415);
     try {
-      return c.json(await createDocumentFile(storage, c.get('user').id, id, fileId, file.type, bytes), 201);
+      return c.json(await createDocumentFile(storage, c.get('space').id, id, fileId, file.type, bytes), 201);
     } catch (error) {
       if (error instanceof NotFoundError) return c.json({ error: 'Not found' }, 404);
       if (error instanceof DocumentValidationError) return c.json({ error: error.message }, 400);
@@ -34,7 +34,7 @@ export function registerDocumentFileRoutes(app: Hono<AppEnv>, storage?: FileStor
   app.get('/files/:id', async (c) => {
     if (!storage) return c.json(unavailable, 503);
     const id = c.req.param('id');
-    const row = uuid.test(id) ? await getDocumentFile(c.get('user').id, id).catch((error) => { if (error instanceof NotFoundError) return null; throw error; }) : null;
+    const row = uuid.test(id) ? await getDocumentFile(c.get('space').id, id).catch((error) => { if (error instanceof NotFoundError) return null; throw error; }) : null;
     return sendFile(c, storage, row, 'private, no-store');
   });
 }

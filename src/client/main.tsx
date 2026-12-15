@@ -17,6 +17,8 @@ import { TodayView } from './TodayView.js';
 import { CalendarView } from './CalendarView.js';
 import { ReviewView } from './ReviewView.js';
 import { PublicShare } from './PublicShare.js';
+import { appHash, installSpace } from './space.js';
+import { type CurrentSpace, SpaceSwitcher, SpaceUnavailable, useCurrentSpace } from './SpaceSwitcher.js';
 
 const tabs = [
   { id: 'today', label: '오늘', icon: CalendarCheck },
@@ -30,10 +32,12 @@ const tabs = [
   { id: 'settings', label: '설정', icon: Settings },
 ] as const;
 type Tab = typeof tabs[number]['id'];
+// Inbox (captures, AI planning) and review run only in the user's own personal space.
+const personalTabs: readonly Tab[] = ['inbox', 'review'];
 
 // Hash routing: `#/board` selects a tab; record anchors (`#document-…`, `#issue-…`) jump to the owning tab.
 function tabFromHash(current: Tab): Tab {
-  const hash = location.hash.slice(1);
+  const hash = appHash().slice(1);
   const direct = tabs.find((tab) => hash === `/${tab.id}` || hash.startsWith(`/${tab.id}/`)); // #/calendar/week/2026-10-13
   if (direct) return direct.id;
   if (hash.startsWith('document-')) return 'documents';
@@ -44,7 +48,6 @@ function tabFromHash(current: Tab): Tab {
 
 function App() {
   const auth = useAuth();
-  const { token } = auth;
   const [tab, setTab] = useState<Tab>(() => tabFromHash('today'));
   const [activityRevision, setActivityRevision] = useState(0);
   const refreshActivity = () => setActivityRevision((revision) => revision + 1);
@@ -57,22 +60,34 @@ function App() {
   useEffect(() => { window.scrollTo(0, 0); }, [tab]);
 
   if (auth.config?.supabaseUrl && !auth.session) return <LoginScreen auth={auth} />;
-  if (!auth.config && !auth.session) return <main className="grid min-h-dvh place-items-center text-sm text-muted">
+  return <SignedIn auth={auth} tab={tab} activityRevision={activityRevision} refreshActivity={refreshActivity} />;
+}
+
+function SignedIn({ auth, tab, activityRevision, refreshActivity }: { auth: ReturnType<typeof useAuth>; tab: Tab; activityRevision: number; refreshActivity: () => void }) {
+  const { token } = auth;
+  const current: CurrentSpace = useCurrentSpace(token, Boolean(auth.config || auth.session));
+  if (!auth.config && !auth.session || current.status === 'loading') return <main className="grid min-h-dvh place-items-center text-sm text-muted">
     {auth.error ? <p role="alert" className="alert">{auth.error}</p> : <p role="status">불러오는 중…</p>}
   </main>;
+  if (current.status !== 'ok') return <SpaceUnavailable status={current.status} />;
+  const { space } = current;
+  const shown = tabs.filter((item) => space.personal || !personalTabs.includes(item.id));
+  if (!shown.some((item) => item.id === tab)) tab = 'today';
 
   const active = tabs.find((item) => item.id === tab)!;
   return <div className="min-h-dvh md:grid md:grid-cols-[208px_minmax(0,1fr)]">
     <aside className="hidden border-r border-line bg-sunken/60 md:block">
       <div className="sticky top-0 flex h-dvh flex-col gap-1 p-3">
         <div className="mb-3 flex items-center gap-2 px-2 pt-1"><TreeMark className="size-6" /><span className="font-semibold tracking-tight">Yggdrasil</span></div>
-        <Nav tab={tab} />
+        <SpaceSwitcher token={token} space={space} />
+        <Nav tab={tab} shown={shown} />
       </div>
     </aside>
     <div className="min-w-0 pb-20 md:pb-0">
       <header className="sticky top-0 z-20 flex h-12 items-center gap-3 border-b border-line bg-canvas/90 px-4 backdrop-blur md:px-6 xl:px-8">
         <TreeMark className="size-6 md:hidden" />
         <h1 className="min-w-0 flex-1 truncate font-semibold">{active.label}</h1>
+        <div className="md:hidden"><SpaceSwitcher token={token} space={space} compact /></div>
         <SearchCommand token={token} />
       </header>
       {/* YG-47: views use the full content width (cap 2000px for ultra-wide), left-aligned with the header; no centered column. */}
@@ -85,18 +100,18 @@ function App() {
         {tab === 'board' && <div className="space-y-6"><BoardView token={token} onActivity={refreshActivity} /><EvidenceList token={token} onActivity={refreshActivity} /></div>}
         {tab === 'activity' && <ActivityTimeline token={token} revision={activityRevision} />}
         {tab === 'review' && <ReviewView token={token} onActivity={refreshActivity} />}
-        {tab === 'settings' && <div className="max-w-2xl space-y-4"><SessionPanel auth={auth} /><PatSettings token={token} /><GitHubSettings token={token} /><TicketPrefixSettings token={token} /><BriefingSettings token={token} /></div>}
+        {tab === 'settings' && <div className="max-w-2xl space-y-4"><SessionPanel auth={auth} />{space.personal && <><PatSettings token={token} /><GitHubSettings token={token} /></>}<TicketPrefixSettings token={token} />{space.personal && <BriefingSettings token={token} />}</div>}
       </main>
     </div>
-    <MobileNav tab={tab} />
+    <MobileNav tab={tab} shown={shown} more={<SpaceSwitcher token={token} space={space} />} />
   </div>;
 }
 
 const mobileTabs = ['today', 'board', 'calendar'] as const;
 
-function MobileNav({ tab }: { tab: Tab }) {
+function MobileNav({ tab, shown, more: spaceMenu }: { tab: Tab; shown: readonly (typeof tabs)[number][]; more: React.ReactNode }) {
   const more = useRef<HTMLDivElement>(null);
-  const secondary = tabs.filter((item) => !mobileTabs.some((id) => id === item.id));
+  const secondary = shown.filter((item) => !mobileTabs.some((id) => id === item.id));
   const active = secondary.find((item) => item.id === tab);
   useEffect(() => {
     const close = () => more.current?.hidePopover();
@@ -123,6 +138,7 @@ function MobileNav({ tab }: { tab: Tab }) {
     </button>
     <div ref={more} id="mobile-more" popover="auto" className="mobile-nav-more" aria-label="더보기 메뉴">
       <p className="px-3 py-2 text-sm font-semibold">더보기</p>
+      {spaceMenu}
       <div className="grid grid-cols-2 gap-1">
         {secondary.map((item) => <a key={item.id} href={`#/${item.id}`} aria-current={item.id === tab ? 'page' : undefined}
           onClick={() => more.current?.hidePopover()} className="mobile-nav-more-link">
@@ -133,9 +149,9 @@ function MobileNav({ tab }: { tab: Tab }) {
   </nav>;
 }
 
-function Nav({ tab }: { tab: Tab }) {
+function Nav({ tab, shown }: { tab: Tab; shown: readonly (typeof tabs)[number][] }) {
   return <nav aria-label="주 메뉴" className="flex flex-col gap-0.5">
-    {tabs.map((item) => <a key={item.id} href={`#/${item.id}`} aria-current={item.id === tab ? 'page' : undefined}
+    {shown.map((item) => <a key={item.id} href={`#/${item.id}`} aria-current={item.id === tab ? 'page' : undefined}
       className="flex h-8 items-center gap-2.5 rounded-md px-2 text-sm font-medium text-muted hover:bg-line/60 hover:text-ink aria-[current=page]:bg-surface aria-[current=page]:text-ink aria-[current=page]:shadow-card">
       <item.icon className="size-4" strokeWidth={1.75} />{item.label}
     </a>)}
@@ -143,4 +159,6 @@ function Nav({ tab }: { tab: Tab }) {
 }
 
 // `/s/<token>` is the anonymous read-only view (YG-113): no sign-in, navigation or editor.
-createRoot(document.getElementById('root')!).render(location.pathname.startsWith('/s/') ? <PublicShare /> : <App />);
+const isPublic = location.pathname.startsWith('/s/');
+if (!isPublic) installSpace();
+createRoot(document.getElementById('root')!).render(isPublic ? <PublicShare /> : <App />);

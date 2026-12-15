@@ -28,9 +28,11 @@ try {
   await client.query('BEGIN');
 
   // Owner columns are discovered from the live schema, so tables added later are covered automatically.
+  // Space tables (spaces, space_members, space_audit …) are keyed by space_id/user_id and are not remapped: the
+  // --to user's personal space row is created on its first request, over the data moved here.
   const { rows: columns } = await client.query<{ table: string; column: string }>(`
     SELECT table_name AS table, column_name AS column FROM information_schema.columns
-    WHERE table_schema = current_schema() AND column_name IN ('owner_id', 'actor_id') AND table_name <> 'app_owners'
+    WHERE table_schema = current_schema() AND column_name IN ('owner_id', 'actor_id') AND table_name NOT IN ('app_owners', 'space_audit')
     ORDER BY table_name, column_name`);
   const tables = new Map<string, string[]>();
   for (const { table, column } of columns) tables.set(table, [...(tables.get(table) ?? []), column]);

@@ -8,6 +8,7 @@ import { formatDue, HoldBadge, isOverdue, PriorityBadge } from './format.js';
 import { calendarBlockMinutes, timeLanes } from './calendar-layout.js';
 import { CalendarCreate } from './CalendarCreate.js';
 import { TodoDetail } from './TodoDetail.js';
+import { appHash, replaceHash, spaceHash } from './space.js';
 
 // YG-30 calendar. Position lives in the hash (#/calendar/<mode>/<day>); data comes from GET /api/calendar for the visible range.
 const modeLabels: Record<CalendarMode, string> = { month: '월', week: '주', '3day': '3일', day: '일', list: '목록' };
@@ -23,7 +24,7 @@ type Entry = { kind: 'todo'; todo: Todo; minutes: number; allDay: boolean; plann
 type Toast = { text: string; undo?: () => void; error?: boolean };
 
 function readHash() {
-  const { view, day } = parseCalendarHash(location.hash);
+  const { view, day } = parseCalendarHash(appHash());
   return { mode: view ?? 'week', day: day ?? today() };
 }
 
@@ -83,9 +84,9 @@ export function CalendarView({ token, onActivity }: { token: string; onActivity?
   );
 
   // Keep the full position in the URL so reload lands on the same view and date.
-  useEffect(() => { if (location.hash !== `#/calendar/${mode}/${day}`) history.replaceState(null, '', `#/calendar/${mode}/${day}`); }, [mode, day]);
+  useEffect(() => { if (appHash() !== `#/calendar/${mode}/${day}`) replaceHash(`#/calendar/${mode}/${day}`); }, [mode, day]);
   useEffect(() => {
-    const onHash = () => { if (location.hash.startsWith('#/calendar')) setLocation(readHash()); };
+    const onHash = () => { if (appHash().startsWith('#/calendar')) setLocation(readHash()); };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -109,7 +110,7 @@ export function CalendarView({ token, onActivity }: { token: string; onActivity?
   reload.current = load;
   useEffect(() => { void load(); return () => { request.current++; }; }, [queryKey]);
 
-  const go = (nextMode: CalendarMode, nextDay: string) => { location.hash = `#/calendar/${nextMode}/${nextDay}`; };
+  const go = (nextMode: CalendarMode, nextDay: string) => { location.hash = spaceHash(`#/calendar/${nextMode}/${nextDay}`); };
 
   // Places a todo in the right list for the current range after a local or server change.
   const place = (view: Calendar, todo: Todo): Calendar => {

@@ -14,7 +14,7 @@ export function registerBoardRoutes(app: Hono<AppEnv>): void {
     const status = typeof body.status === 'string' && statuses.includes(body.status as IssueStatus) ? body.status as IssueStatus : null;
     const position = typeof body.position === 'number' && Number.isInteger(body.position) && body.position >= 0 ? body.position : null;
     if (!id || !status || position === null) return c.json({ error: 'Invalid move' }, 400);
-    try { return c.json(await moveIssue(c.get('user').id, id, status, position)); }
+    try { return c.json(await moveIssue(c.get('space').id, id, status, position)); }
     catch (error) { if (error instanceof NotFoundError) return c.json({ error: 'Not found' }, 404); throw error; }
   });
 }
