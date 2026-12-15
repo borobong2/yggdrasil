@@ -6,6 +6,7 @@ import { LoginScreen, SessionPanel, TreeMark, useAuth } from './LoginView.js';
 import { PatSettings } from './PatSettings.js';
 import { GitHubSettings, TicketPrefixSettings } from './GitHubSettings.js';
 import { BriefingSettings } from './BriefingSettings.js';
+import { SpaceScopes } from './SpaceScopes.js';
 import { DocumentsWorkspace } from './DocumentsWorkspace.js';
 import { EvidenceList } from './EvidenceList.js';
 import { PlanningView } from './PlanningView.js';
@@ -103,7 +104,7 @@ function SignedIn({ auth, tab, activityRevision, refreshActivity }: { auth: Retu
         {tab === 'board' && <div className="space-y-6"><BoardView token={token} onActivity={refreshActivity} /><EvidenceList token={token} onActivity={refreshActivity} /></div>}
         {tab === 'activity' && <ActivityTimeline token={token} revision={activityRevision} />}
         {tab === 'review' && <ReviewView token={token} onActivity={refreshActivity} />}
-        {tab === 'settings' && <div className="max-w-2xl space-y-4"><SessionPanel auth={auth} />{space.role === 'owner' && <SpaceMembers token={token} space={space} />}{space.personal && <><PatSettings token={token} /><GitHubSettings token={token} /></>}<TicketPrefixSettings token={token} />{space.personal && <BriefingSettings token={token} />}</div>}
+        {tab === 'settings' && <div className="max-w-2xl space-y-4"><SessionPanel auth={auth} />{space.role === 'owner' && <SpaceMembers token={token} space={space} />}{space.role === 'owner' && <SpaceScopes token={token} />}{space.personal && <><PatSettings token={token} /><GitHubSettings token={token} /></>}<TicketPrefixSettings token={token} />{space.personal && <BriefingSettings token={token} />}</div>}
       </main>
     </div>
     <MobileNav tab={tab} shown={shown} more={<SpaceSwitcher token={token} space={space} />} />
