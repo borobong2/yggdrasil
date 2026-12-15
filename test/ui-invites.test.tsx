@@ -120,3 +120,19 @@ it('signs out on any 401 from the API, once, so the login screen replaces every 
   expect(result.current.error).toContain('다시 로그인하세요');
   expect(fetcher.mock.calls.map(([input]) => String(input)).filter((path) => path.startsWith('/api/spaces') || path === '/api/documents')).toHaveLength(2); // nothing retried
 });
+
+it('signs this tab out on a 401 even when another tab already cleared the shared storage', async () => {
+  const { renderHook } = await import('@testing-library/react');
+  localStorage.setItem('yggdrasil-auth', JSON.stringify({ access_token: 'gone', refresh_token: 'r', expires_at: Math.floor(Date.now() / 1000) + 3600, user: { email: 'b@example.com' } }));
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input) === '/api/config'
+    ? json({ supabaseUrl: 'https://example.supabase.co', supabaseAnonKey: 'anon' }) : json({ error: 'Unauthorized' }, 401)));
+  history.replaceState(null, '', '/');
+  (await import('../src/client/space')).installSpace();
+  const { useAuth } = await import('../src/client/LoginView');
+  const { result } = renderHook(() => useAuth());
+  await waitFor(() => expect(result.current.config).not.toBeNull());
+  localStorage.removeItem('yggdrasil-auth'); // the other tab got its 401 first
+  await fetch('/api/spaces/current');
+  await waitFor(() => expect(result.current.session).toBeNull());
+  expect(result.current.error).toContain('다시 로그인하세요');
+});
