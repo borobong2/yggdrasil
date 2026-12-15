@@ -2,15 +2,16 @@ import type { Context, Hono } from 'hono';
 import { type AppEnv, ownerAuth } from '../auth.js';
 import { createEvidence, deleteEvidence, InvalidEvidenceError, listEvidence } from '../evidence.js';
 import { NotFoundError } from '../work.js';
+import { reads, writes } from './scope.js';
 
 type AppContext = Context<AppEnv>;
 
 export function registerEvidenceRoutes(app: Hono<AppEnv>): void {
   app.use('/api/issues/:issueId/evidence', ownerAuth);
   app.use('/api/issues/:issueId/evidence/*', ownerAuth);
-  app.post('/api/issues/:issueId/evidence', async (c) => { const issueId = uuid(c.req.param('issueId')); if (!issueId) return c.json({ error: 'Invalid ID' }, 400); const value = (await body(c)).url; return execute(c, () => createEvidence(c.get('space').id, issueId, value), 201); });
-  app.get('/api/issues/:issueId/evidence', (c) => { const issueId = uuid(c.req.param('issueId')); return !issueId ? c.json({ error: 'Invalid ID' }, 400) : execute(c, () => listEvidence(c.get('space').id, issueId), 200); });
-  app.delete('/api/issues/:issueId/evidence/:id', async (c) => {
+  app.post('/api/issues/:issueId/evidence', writes('issue', 'issueId'), async (c) => { const issueId = uuid(c.req.param('issueId')); if (!issueId) return c.json({ error: 'Invalid ID' }, 400); const value = (await body(c)).url; return execute(c, () => createEvidence(c.get('space').id, issueId, value), 201); });
+  app.get('/api/issues/:issueId/evidence', reads('issue', 'issueId'), (c) => { const issueId = uuid(c.req.param('issueId')); return !issueId ? c.json({ error: 'Invalid ID' }, 400) : execute(c, () => listEvidence(c.get('space').id, issueId), 200); });
+  app.delete('/api/issues/:issueId/evidence/:id', writes('issue', 'issueId'), async (c) => {
     const issueId = uuid(c.req.param('issueId')); const id = uuid(c.req.param('id'));
     if (!issueId || !id) return c.json({ error: 'Invalid ID' }, 400);
     try { await deleteEvidence(c.get('space').id, issueId, id); return c.body(null, 204); }

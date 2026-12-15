@@ -1,4 +1,5 @@
-import { type SQL, sql } from 'drizzle-orm';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { type AnyColumn, type SQL, sql } from 'drizzle-orm';
 import { getDb } from './db.js';
 import type { GrantTarget } from './grant-targets.js';
 import { issues } from './schema.js';
@@ -29,7 +30,7 @@ export const MAX_DOCUMENT_DEPTH = 64;
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const db = () => getDb();
-const whole = (ctx: SpaceCtx) => ctx.role === 'owner' || ctx.scope === 'all';
+export const whole = (ctx: SpaceCtx) => ctx.role === 'owner' || ctx.scope === 'all';
 
 /** A grant source: a subquery yielding (subject_type, subject_id) rows. */
 export type GrantSource = SQL;
@@ -130,6 +131,35 @@ export async function canWrite(ctx: SpaceCtx, subject: Subject): Promise<boolean
 export async function canCreateUnder(ctx: SpaceCtx, parent: Subject | null): Promise<boolean> {
   if (ctx.role === 'viewer') return false;
   return parent === null ? whole(ctx) : canRead(ctx, parent);
+}
+
+/**
+ * YG-139. The member context of the current request, set by spaceAuth for every space route. Code that reads issues by
+ * name or in bulk (todo lists, name resolution) narrows itself through it; outside a request (MCP, scripts) it is unset
+ * and nothing is narrowed (those run as the owner of a personal space only).
+ */
+export const requestScope = new AsyncLocalStorage<SpaceCtx>();
+/** The current request's context when it is narrower than the whole space (scope selected), else undefined. */
+export function limitedScope(): SpaceCtx | undefined {
+  const ctx = requestScope.getStore();
+  return ctx && !whole(ctx) ? ctx : undefined;
+}
+
+/**
+ * A WHERE condition: the `type` row whose id `column` holds is readable (canRead's rule, in SQL, for lists and joins).
+ * undefined = no limit (no context, the owner, scope all).
+ */
+export function readableWhere(ctx: SpaceCtx | undefined, type: PlanningType | 'document', column: SQL | AnyColumn): SQL | undefined {
+  if (!ctx || whole(ctx)) return undefined;
+  if (type === 'document') return sql`${column} IN (${documentTree(ctx.spaceId, memberGrants(ctx))})`;
+  const { from, in: inScope } = planning[type];
+  return sql`EXISTS (SELECT 1 FROM ${from} WHERE x.id = ${column} AND x.owner_id = ${ctx.spaceId} AND ${inScope(memberGrants(ctx))})`;
+}
+
+/** Ids of the readable rows of one planning type, or 'all'. */
+export async function readableIds(ctx: SpaceCtx, type: PlanningType): Promise<Set<string> | 'all'> {
+  if (whole(ctx)) return 'all';
+  return new Set((await planningRows(ctx.spaceId, type, memberGrants(ctx))).map((row) => row.id));
 }
 
 async function exists(query: SQL): Promise<boolean> {

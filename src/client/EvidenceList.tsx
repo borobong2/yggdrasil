@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useState } from 'react';
+import { isViewer } from './space.js';
 import type { EvidenceKind, Issue, IssueEvidence } from '../contracts/items.js';
 
 const kindLabels: Record<EvidenceKind, string> = { github_pr: 'PR', github_commit: '커밋', github_branch: '브랜치', deployment: '배포' };
@@ -59,7 +60,7 @@ export function EvidenceList({ token, onActivity }: { token: string; onActivity?
       <div className="grid gap-2 sm:grid-cols-[minmax(0,240px)_minmax(0,1fr)]">
         <div><label htmlFor="evidence-issue" className="label">이슈</label>
           <select id="evidence-issue" className="field" value={issueId} onChange={(event) => setIssueId(event.target.value)}>{issues.map((issue) => <option key={issue.id} value={issue.id}>{issue.title}</option>)}</select></div>
-        <form onSubmit={add}>
+        <form onSubmit={add} hidden={isViewer()}>
           <label htmlFor="evidence-url" className="label">GitHub PR, 커밋 또는 배포 URL</label>
           <div className="flex gap-2"><input id="evidence-url" className="field" type="url" placeholder="https://github.com/…" value={url} onChange={(event) => setUrl(event.target.value)} required />
             <button className="btn btn-primary h-8">근거 추가</button></div>
@@ -68,7 +69,7 @@ export function EvidenceList({ token, onActivity }: { token: string; onActivity?
       {items.length > 0 && <ul className="divide-y divide-line rounded-md border border-line">{items.map((item) => <li key={item.id} className="flex items-center gap-2 px-3 py-2 text-sm">
         <span className="badge">{kindLabels[item.kind]}</span>
         <a href={item.url} target="_blank" rel="noreferrer" className="min-w-0 flex-1 truncate text-accent-ink hover:underline">{item.url}</a>
-        <button type="button" className="btn btn-ghost btn-danger h-7 px-2" onClick={() => void remove(item.id)}>삭제</button>
+        {!isViewer() && <button type="button" className="btn btn-ghost btn-danger h-7 px-2" onClick={() => void remove(item.id)}>삭제</button>}
       </li>)}</ul>}
     </div>}
     {error && <p role="alert" className="alert mt-3">{error}</p>}

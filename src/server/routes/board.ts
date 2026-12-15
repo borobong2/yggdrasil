@@ -3,12 +3,13 @@ import type { IssueStatus } from '../../contracts/items.js';
 import { type AppEnv, ownerAuth } from '../auth.js';
 import { moveIssue } from '../board.js';
 import { NotFoundError } from '../work.js';
+import { writes } from './scope.js';
 
 const statuses: IssueStatus[] = ['backlog', 'todo', 'doing', 'done'];
 
 export function registerBoardRoutes(app: Hono<AppEnv>): void {
   app.use('/api/issues/:id/move', ownerAuth);
-  app.patch('/api/issues/:id/move', async (c) => {
+  app.patch('/api/issues/:id/move', writes('issue'), async (c) => {
     const id = uuid(c.req.param('id'));
     const body: Record<string, unknown> = await c.req.json<Record<string, unknown>>().catch(() => ({}));
     const status = typeof body.status === 'string' && statuses.includes(body.status as IssueStatus) ? body.status as IssueStatus : null;

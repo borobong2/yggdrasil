@@ -4,6 +4,7 @@ import type { CalendarDateBasis, CalendarGhost, CalendarView, Hold, IssueLink, I
 import { STALE_OVERDUE_DAYS, STALE_UNTOUCHED_DAYS, lateBucket } from '../contracts/stale.js';
 import { formatDay, seoulDay } from '../contracts/dates.js';
 import { recurrenceLabel } from '../contracts/recurrence.js';
+import { canRead, limitedScope, readableWhere, type SpaceCtx } from './access.js';
 import { appendActivity, type Transaction } from './activity.js';
 import { getDb } from './db.js';
 import { epics, goals, issues, milestones, projects, recurrences } from './schema.js';
@@ -324,10 +325,14 @@ export async function staleView(ownerId: string, now = new Date()): Promise<Stal
   };
 }
 
+/**
+ * Every todo read (lists, today, calendar, stale, bulk, and the row an update or completion starts from) goes through here,
+ * so a member with scope selected only ever gets the issues they may read (YG-139): anything else is "not found".
+ */
 export async function todoRows(where: SQL, executor: Transaction | typeof db = db, lock = false, order: SQL[] = []): Promise<Todo[]> {
   const query = executor.select({ issue: issues, area: goals.title, epic: epics.title, project: projects.title, milestone: milestones.title, recurrence: recurrences }).from(issues)
     .innerJoin(epics, eq(issues.epicId, epics.id)).innerJoin(goals, eq(epics.goalId, goals.id)).leftJoin(projects, eq(epics.projectId, projects.id)).leftJoin(milestones, eq(epics.milestoneId, milestones.id))
-    .leftJoin(recurrences, eq(issues.recurrenceId, recurrences.id)).where(where)
+    .leftJoin(recurrences, eq(issues.recurrenceId, recurrences.id)).where(and(where, readableWhere(limitedScope(), 'issue', issues.id)))
     .orderBy(...order, asc(issues.priority), sql`${issues.dueAt} ASC NULLS LAST`, asc(issues.position), asc(issues.id));
   return (await (lock ? query.for('update', { of: issues }) : query)).map((row) => ({ ...issue(row.issue), area: row.area, epic: row.epic, project: row.project, milestone: row.milestone, recurrence: toRecurrence(row.recurrence) }));
 }
@@ -344,14 +349,17 @@ type Place = { epicId: string; area: string; epic: string; project: string | nul
  */
 async function resolveEpics(tx: Transaction, ownerId: string, wants: Want[]): Promise<Place[]> {
   const wanted = wants.map((want) => ({ area: want.area.trim(), epic: want.epic.trim(), project: want.project?.trim(), milestone: want.milestone?.trim(), goalId: want.goalId }));
+  // YG-139, scope selected: names resolve only among what the member reads (a goal also by its readable projects or
+  // epics: the path they see), so an out-of-scope match is "not there" and its name is never echoed in an error.
+  const ctx = limitedScope();
   if (wanted.some((want) => want.milestone !== undefined && want.project === undefined)) throw new TodoValidationError('milestone needs project');
   const areas = [...new Set(wanted.map((want) => want.area))];
   const titles = [...new Set(wanted.map((want) => want.epic))];
   const lookup = async () => {
     const rows = await tx.select({ goalId: goals.id, area: goals.title, epicId: epics.id, epic: epics.title, keyPrefix: epics.keyPrefix, projectId: epics.projectId, project: projects.title, milestoneId: epics.milestoneId, milestone: milestones.title })
-      .from(goals).leftJoin(epics, and(eq(epics.goalId, goals.id), eq(epics.ownerId, ownerId), inArray(epics.title, titles)))
+      .from(goals).leftJoin(epics, and(eq(epics.goalId, goals.id), eq(epics.ownerId, ownerId), inArray(epics.title, titles), readableWhere(ctx, 'epic', epics.id)))
       .leftJoin(projects, eq(epics.projectId, projects.id)).leftJoin(milestones, eq(epics.milestoneId, milestones.id))
-      .where(and(eq(goals.ownerId, ownerId), inArray(goals.title, areas))).orderBy(asc(goals.createdAt), asc(goals.id), asc(epics.createdAt), asc(epics.id));
+      .where(and(eq(goals.ownerId, ownerId), inArray(goals.title, areas), ctx && seenGoal(ctx))).orderBy(asc(goals.createdAt), asc(goals.id), asc(epics.createdAt), asc(epics.id));
     const inArea = (want: typeof wanted[number]) => rows.filter((row) => row.area === want.area && (want.goalId === undefined || row.goalId === want.goalId));
     const found = wanted.map((want) => {
       const matches = inArea(want).filter((row) => row.epicId && row.epic === want.epic
@@ -373,7 +381,7 @@ async function resolveEpics(tx: Transaction, ownerId: string, wants: Want[]): Pr
   // Where each missing epic goes: the one project/milestone named, else the area's one goal (a new goal when there is none). Checked before anything is inserted.
   const named = [...new Set(missing.flatMap((want) => want.project === undefined ? [] : [want.project]))];
   const projectRows = named.length ? await tx.select({ id: projects.id, goalId: projects.goalId, title: projects.title, milestoneId: milestones.id, milestone: milestones.title }).from(projects)
-    .leftJoin(milestones, eq(milestones.projectId, projects.id)).where(and(eq(projects.ownerId, ownerId), inArray(projects.title, named))) : [];
+    .leftJoin(milestones, eq(milestones.projectId, projects.id)).where(and(eq(projects.ownerId, ownerId), inArray(projects.title, named), readableWhere(ctx, 'project', projects.id))) : [];
   const target = (want: typeof wanted[number]): { goalId: string | undefined; projectId: string | null; milestoneId: string | null } => {
     const goalIds = new Set(inArea(want).map((row) => row.goalId));
     if (want.project === undefined) {
@@ -392,6 +400,8 @@ async function resolveEpics(tx: Transaction, ownerId: string, wants: Want[]): Pr
   const targets = missing.map(target);
   const newGoals = new Map<string, string>();
   missing.forEach((want, i) => { if (!targets[i]!.goalId && !newGoals.has(want.area)) newGoals.set(want.area, crypto.randomUUID()); });
+  // A new area is top-level; a new epic straight in an area needs that goal itself (projects were narrowed above).
+  if (ctx && (newGoals.size || !(await everyReadable(ctx, targets)))) throw new NotFoundError();
   if (newGoals.size) await tx.insert(goals).values([...newGoals].map(([title, id]) => ({ id, ownerId, title })));
   const created = new Map<string, Place>();
   const newEpics: (typeof epics.$inferInsert)[] = [];
@@ -409,6 +419,16 @@ async function resolveEpics(tx: Transaction, ownerId: string, wants: Want[]): Pr
   if (newEpics.length) await tx.insert(epics).values(newEpics);
   let next = 0;
   return found.map((place) => place ?? created.get(keys[next++]!)!);
+}
+
+/** A goal a member sees by name: readable, or the path above a readable project or epic. */
+function seenGoal(ctx: SpaceCtx): SQL {
+  return or(readableWhere(ctx, 'goal', goals.id), sql`EXISTS (SELECT 1 FROM projects p2 WHERE p2.goal_id = ${goals.id} AND ${readableWhere(ctx, 'project', sql`p2.id`)})`,
+    sql`EXISTS (SELECT 1 FROM epics e2 WHERE e2.goal_id = ${goals.id} AND ${readableWhere(ctx, 'epic', sql`e2.id`)})`)!;
+}
+async function everyReadable(ctx: SpaceCtx, targets: { goalId: string | undefined; projectId: string | null }[]): Promise<boolean> {
+  for (const { goalId, projectId } of targets) if (goalId && !projectId && !await canRead(ctx, { type: 'goal', id: goalId })) return false;
+  return true;
 }
 
 /**

@@ -1,6 +1,7 @@
 import { ChevronRight, Flag, FolderKanban, Layers, Milestone } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { Issue, IssueStatus, PlanningEpic, PlanningGoal, PlanningMilestone, PlanningProject } from '../contracts/items.js';
+import { isViewer } from './space.js';
 import { DueBadge, HoldBadge, PriorityBadge, ProgressBar, statusLabels } from './format.js';
 
 export type PlanningItem = PlanningGoal | PlanningProject | PlanningMilestone | PlanningEpic | Issue;
@@ -33,7 +34,7 @@ export function PlanningTree({ goals, selectedId, onSelect, onStatusChange }: Pr
         <PriorityBadge priority={issue.priority} />
         {issue.hold && <HoldBadge hold={issue.hold} reason={issue.holdReason} />}
         <DueBadge issue={issue} />
-        <select aria-label={`${issue.title} status`} className="field h-7 w-auto text-xs" value={issue.status} onChange={(event) => onStatusChange(issue.id, event.target.value as IssueStatus)}>
+        <select aria-label={`${issue.title} status`} className="field h-7 w-auto text-xs" disabled={isViewer()} value={issue.status} onChange={(event) => onStatusChange(issue.id, event.target.value as IssueStatus)}>
           {(Object.keys(statusLabels) as IssueStatus[]).map((status) => <option key={status} value={status}>{statusLabels[status]}</option>)}
         </select>
       </span>

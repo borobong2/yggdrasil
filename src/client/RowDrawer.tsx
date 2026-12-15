@@ -4,6 +4,9 @@ import { Maximize2, Minimize2, X } from 'lucide-react';
 import type { Document, Issue } from '../contracts/items.js';
 import { BlockEditor, type DatabaseContext } from './BlockEditor.js';
 import { HtmlDocument } from './HtmlDocument.js';
+import { ReadOnlyBody } from './PublicShare.js';
+import { isViewer } from './space.js';
+import { DatabaseTable } from './DatabaseTable.js';
 import { FileToken, type Upload } from './files.js';
 
 type Props = {
@@ -58,7 +61,7 @@ export function RowDrawer({ row, full, token, issues, status, properties, databa
         : <div className={`mx-auto px-5 pb-10 pt-6 md:px-10 ${full ? 'max-w-[920px] md:pt-12' : ''}`}>
           {row.icon && <p aria-hidden className="mb-2 text-[40px] leading-none">{row.icon}</p>}
           <label className="sr-only" htmlFor="row-title">행 제목</label>
-          <input id="row-title" value={row.title} placeholder="제목 없음" maxLength={200} autoComplete="off"
+          <input id="row-title" value={row.title} placeholder="제목 없음" maxLength={200} autoComplete="off" readOnly={isViewer()}
             className="w-full bg-transparent text-[26px] font-bold leading-9 tracking-tight outline-none placeholder:text-line-strong md:text-[30px] md:leading-10"
             onChange={(event) => onEdit({ title: event.target.value })}
             onKeyDown={(event) => {
@@ -69,7 +72,8 @@ export function RowDrawer({ row, full, token, issues, status, properties, databa
             }} />
           {properties}
           <div className="mt-4">
-            {row.format === 'html'
+            {isViewer() ? <FileToken value={token}><ReadOnlyBody format={row.format} body={row.body} database={(id) => <DatabaseTable databaseId={id} {...database} />} /></FileToken>
+              : row.format === 'html'
               ? <HtmlDocument key={row.id} body={row.body} onChange={(body) => onEdit({ body })} />
               : <FileToken value={token}><BlockEditor key={row.id} initial={row.body} issues={issues} onChange={(body) => onEdit({ body })} onMention={onMention} onUpload={onUpload} database={database} /></FileToken>}
           </div>

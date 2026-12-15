@@ -8,7 +8,7 @@ import { formatDue, HoldBadge, isOverdue, PriorityBadge } from './format.js';
 import { calendarBlockMinutes, timeLanes } from './calendar-layout.js';
 import { CalendarCreate } from './CalendarCreate.js';
 import { TodoDetail } from './TodoDetail.js';
-import { appHash, replaceHash, spaceHash } from './space.js';
+import { appHash, isViewer, replaceHash, spaceHash } from './space.js';
 
 // YG-30 calendar. Position lives in the hash (#/calendar/<mode>/<day>); data comes from GET /api/calendar for the visible range.
 const modeLabels: Record<CalendarMode, string> = { month: '월', week: '주', '3day': '3일', day: '일', list: '목록' };
@@ -189,7 +189,7 @@ export function CalendarView({ token, onActivity }: { token: string; onActivity?
     onDragEnd: ({ active, over }) => over ? `${active.data.current?.todo.title}을(를) ${where(over.data.current as Drop)}에 놓았습니다.` : '놓지 않았습니다.',
     onDragCancel: ({ active }) => `이동을 취소했습니다. ${active.data.current?.todo.title}은(는) 원래 날짜에 있습니다.`
   };
-  const props = { entries, now, onOpen: setOpenId, onCreate: setCreateAt, onDay: (date: string) => go('day', date) };
+  const props = { entries, now, onOpen: setOpenId, onCreate: (at: string) => { if (!isViewer()) setCreateAt(at); }, onDay: (date: string) => go('day', date) };
 
   return <section aria-label="캘린더" className="calendar-view space-y-3 pb-28 md:pb-0">
     <div className="calendar-toolbar flex flex-wrap items-center gap-2">
@@ -211,7 +211,7 @@ export function CalendarView({ token, onActivity }: { token: string; onActivity?
     {saving && <p role="status" className="text-xs text-muted">작업 예정 저장 중…</p>}
     {error && <p role="alert" className="alert">{error} <button type="button" className="btn" onClick={() => void load()}>다시 시도</button></p>}
     {!data ? (!error && <p role="status" className="empty">캘린더를 불러오는 중…</p>) :
-      <DndContext sensors={saving ? [] : sensors} collisionDetection={collision} onDragEnd={onDragEnd} onDragCancel={() => setDragging(null)}
+      <DndContext sensors={saving || isViewer() ? [] : sensors} collisionDetection={collision} onDragEnd={onDragEnd} onDragCancel={() => setDragging(null)}
         onDragStart={({ active }) => { setDragging(active.data.current?.todo ?? null); document.querySelectorAll<HTMLElement>('[popover]').forEach((element) => element.matches(':popover-open') && element.hidePopover()); }}
         accessibility={{ announcements, screenReaderInstructions: { draggable: '스페이스를 누르면 일정을 듭니다. 방향키로 날짜·시간을 옮기고 스페이스로 놓으며, Esc로 취소합니다. Enter는 상세를 엽니다.' } }}>
         <div className="calendar-content">

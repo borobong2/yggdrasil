@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import type { Context, Next } from 'hono';
 import { matchedRoutes } from 'hono/route';
+import { requestScope, type SpaceCtx } from './access.js';
 import type { AppEnv, User } from './auth.js';
 import { getDb } from './db.js';
 import { appOwners, spaceMembers, spaces } from './schema.js';
@@ -33,26 +34,34 @@ export const SPACE_AWARE = new Map<string, 'owner' | 'member'>([
     'GET /api/spaces/current/members', 'PATCH /api/spaces/current/members/:userId', 'DELETE /api/spaces/current/members/:userId',
     'GET /api/spaces/current/invites', 'POST /api/spaces/current/invites', 'DELETE /api/spaces/current/invites/:id', 'GET /api/spaces/current/audit'
   ] as const).map((route): [string, 'owner'] => [route, 'owner']),
+  // Owner only: deleting a container, sharing publicly, ticket-key settings, and member scopes.
+  ...([
+    'DELETE /api/goals/:id', 'DELETE /api/epics/:id', 'DELETE /api/issues/:id',
+    'GET /api/ticket-prefixes', 'PUT /api/ticket-prefixes/:epicId',
+    'POST /api/documents/:id/share', 'DELETE /api/documents/:id/share',
+    'GET /api/space-grants/preview', 'GET /api/space-grants/:userId', 'PUT /api/space-grants/:userId'
+  ] as const).map((route): [string, 'owner'] => [route, 'owner']),
+  // YG-139 data routes for members. A viewer's write is 403 here (spaceAuth); each handler or its route guard
+  // (routes/scope.ts) checks the subject and every related id against access.ts, else 404.
   ...([
     'GET /api/activities',
     'GET /api/planning/tree', 'GET /api/search',
-    'POST /api/goals', 'GET /api/goals', 'GET /api/goals/:id', 'PATCH /api/goals/:id', 'DELETE /api/goals/:id',
+    'POST /api/goals', 'GET /api/goals', 'GET /api/goals/:id', 'PATCH /api/goals/:id',
     'POST /api/projects', 'GET /api/projects', 'PATCH /api/projects/:id',
     'POST /api/milestones', 'GET /api/milestones', 'PATCH /api/milestones/:id',
-    'POST /api/epics', 'GET /api/epics', 'GET /api/epics/:id', 'PATCH /api/epics/:id', 'DELETE /api/epics/:id',
-    'POST /api/issues', 'GET /api/issues', 'GET /api/issues/:id', 'PATCH /api/issues/:id', 'DELETE /api/issues/:id', 'PATCH /api/issues/:id/move',
+    'POST /api/epics', 'GET /api/epics', 'GET /api/epics/:id', 'PATCH /api/epics/:id',
+    'POST /api/issues', 'GET /api/issues', 'GET /api/issues/:id', 'PATCH /api/issues/:id', 'PATCH /api/issues/:id/move',
     'POST /api/issues/:issueId/evidence', 'GET /api/issues/:issueId/evidence', 'DELETE /api/issues/:issueId/evidence/:id',
     'POST /api/todos', 'PATCH /api/todos/:id', 'POST /api/todos/bulk', 'GET /api/todos/today', 'GET /api/todos/stale',
     'POST /api/todos/:id/promote', 'POST /api/todos/:id/archive', 'POST /api/todos/:id/unarchive', 'POST /api/todos/:id/complete',
-    'GET /api/calendar', 'GET /api/ticket-prefixes', 'PUT /api/ticket-prefixes/:epicId',
+    'GET /api/calendar',
     'POST /api/documents', 'GET /api/documents', 'GET /api/documents/:id', 'PATCH /api/documents/:id', 'POST /api/documents/:id/move',
-    'POST /api/documents/:id/archive', 'POST /api/documents/:id/restore', 'POST /api/documents/:id/share', 'DELETE /api/documents/:id/share',
+    'POST /api/documents/:id/archive', 'POST /api/documents/:id/restore',
     'GET /api/documents/:id/issue-links', 'POST /api/documents/:id/issue-links', 'POST /api/documents/:id/files', 'GET /files/:id',
     'POST /api/documents/:id/databases', 'GET /api/databases/:id', 'PATCH /api/databases/:id', 'POST /api/databases/:id/properties',
     'PATCH /api/databases/:id/properties/:propertyId', 'DELETE /api/databases/:id/properties/:propertyId',
-    'POST /api/databases/:id/rows', 'PATCH /api/databases/:id/rows/:rowId',
-    'GET /api/space-grants/preview', 'GET /api/space-grants/:userId', 'PUT /api/space-grants/:userId'
-  ] as const).map((route): [string, 'owner'] => [route, 'owner'])
+    'POST /api/databases/:id/rows', 'PATCH /api/databases/:id/rows/:rowId'
+  ] as const).map((route): [string, 'member'] => [route, 'member'])
 ]);
 // User-level, not tied to the current space: they must work even when the header names a space the user cannot open
 // (the client lists spaces on its "cannot open this space" screen) or when the user has no personal space.
@@ -97,7 +106,11 @@ export async function spaceAuth(c: Context<AppEnv>, next: Next, viaPat = false) 
   if (!space || !allows(`${c.req.method} ${handler}`, space, viaPat)) return c.json({ error: 'Not found' }, 404);
   c.set('space', space);
   c.header(SPACE_HEADER, space.id);
-  return requestActor.run(user.id, next);
+  // A viewer reads only: every data write answers 403, before anything about its subject is looked up. (Member
+  // management under /api/spaces/ is the owner's and answers 404 from its own handlers.)
+  if (space.role === 'viewer' && c.req.method !== 'GET' && !handler?.startsWith('/api/spaces/')) return c.json({ error: 'Forbidden' }, 403);
+  const ctx: SpaceCtx = { spaceId: space.id, userId: user.id, role: space.role, scope: space.scope };
+  return requestActor.run(user.id, () => requestScope.run(ctx, next));
 }
 
 function allows(route: string, space: Space, viaPat: boolean): boolean {

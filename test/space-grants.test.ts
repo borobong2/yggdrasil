@@ -112,7 +112,7 @@ describe('space grants API (owner only)', () => {
     expect(await saved()).toEqual(before);
   });
 
-  it('answers 404 to members, non-members, the owner row and unknown users; members still get no data before YG-139', async () => {
+  it('answers 404 to members, non-members, the owner row and unknown users; members get only their scope (YG-139)', async () => {
     await put([{ type: 'document', id: id.D1 }]);
     const before = await saved();
     for (const token of [tokenB, tokenC]) {
@@ -127,9 +127,16 @@ describe('space grants API (owner only)', () => {
     expect((await call(tokenA, '/api/space-grants/not-a-user', { space: S })).status).toBe(404);
     expect((await call(tokenA, `/api/space-grants/${B}`, { space: T })).status).toBe(404); // B is not a member of T
     expect(await saved()).toEqual(before);
-    // Granted or not, member data routes stay closed until YG-139 wires access.ts in.
-    for (const path of ['/api/documents', `/api/documents/${id.D1}`, '/api/issues', `/api/issues/${id.I1}`, '/api/planning/tree', '/api/search?q=D1'])
-      expect((await call(tokenB, path, { space: S })).status).toBe(404);
+    // B (editor, document D1 granted) reads D1's tree and nothing of the planning side; C (viewer, nothing granted) reads nothing.
+    expect((await (await call(tokenB, '/api/documents', { space: S })).json()).map((doc: { id: string }) => doc.id)).toEqual(expect.arrayContaining([id.D1, id.D2]));
+    expect((await (await call(tokenB, '/api/documents', { space: S })).json()).some((doc: { id: string }) => doc.id === id.X)).toBe(false);
+    expect((await call(tokenB, `/api/documents/${id.D1}`, { space: S })).status).toBe(200);
+    expect((await call(tokenB, `/api/documents/${id.X}`, { space: S })).status).toBe(404);
+    expect(await (await call(tokenB, '/api/issues', { space: S })).json()).toEqual([]);
+    expect((await call(tokenB, `/api/issues/${id.I1}`, { space: S })).status).toBe(404);
+    expect(await (await call(tokenB, '/api/planning/tree', { space: S })).json()).toEqual([]);
+    for (const path of ['/api/documents', '/api/issues', '/api/planning/tree', '/api/search?q=D'])
+      expect(await (await call(tokenC, path, { space: S })).json(), path).toEqual([]);
   });
 
   it('works in the owner\'s personal space for a member invited there (default selected, nothing granted)', async () => {
